@@ -1,10 +1,14 @@
 // ModernDisplay - Copyright (c) 2026 Softik Inquisitor (https://vk.ru/miurawr). All rights reserved.
 #include "d3d11_presenter.h"
 #include "blit_bc.h"
+#include "hud_restore_bc.h"
+#include "hud_coverage_bc.h"
 #include "road_puddles_bc.h"
 #include "ao_reuse_bc.h"
+#include "world_lighting_bc.h"
 #include "lut_loader.h"
 #include "../core/log.h"
+#include "../core/profiler.h"
 #include "../core/scheduler.h"
 
 #include <algorithm>
@@ -62,8 +66,9 @@ struct PostCBData {
 	float    camPitchZ;
 	float    compareSplitPx; // < 0 = off, >= 0 = exact swapchain pixel X of live Before/After wipe
 	float    padPost3;
+	float    radarBounds[4];
 };
-static_assert(sizeof(PostCBData) == 144, "PostCBData must match PostParams cbuffer");
+static_assert(offsetof(PostCBData, radarBounds) == 144, "Radar bounds must remain at c9");
 
 struct SsrCBData {
 	float    invViewProj[16];
@@ -84,6 +89,35 @@ struct SsrCBData {
 	float    actorCrop[4], actorGround[4];
 };
 static_assert(sizeof(SsrCBData) == 240, "SsrCBData must match SsrParams cbuffer");
+
+struct WorldLightCBData {
+	float    invViewProj[16];
+	float    viewProj[16];
+	float    camPosW[3];
+	float    nearZ;
+	float    invRes[2];
+	float    farZ;
+	float    cloudTurn;
+	float    sunDirW[3];
+	float    sunShadowStr;
+	float    sunColor[3];
+	float    pbrStr;
+	float    skyTop[3];
+	float    skyCloudStr;
+	float    skyBot[3];
+	float    dynLightStr;
+	float    rain;
+	float    weatherFog;
+	float    cloudCoverage;
+	float    compareSplitNorm;
+	uint32_t flags;
+	uint32_t pointLightCount;
+	float    wetRoads;
+	float    clockHours;
+	float    lightPosRad[16][4];
+	float    lightColInt[16][4];
+};
+static_assert(sizeof(WorldLightCBData) == 768, "WorldLightCBData must match WorldLightParams cbuffer");
 
 struct BloomCBData {
 	float    invSrcW;
@@ -400,8 +434,9 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	UINT vendorId = 0;
 	IDXGIDevice1 *dxgiDev = nullptr;
 	IDXGIAdapter *adapter = nullptr;
+	const UINT initMaxLat = (g_cfg.reflex != ReflexMode::Off) ? 1u : 2u;
 	if (SUCCEEDED(m_dev->QueryInterface(__uuidof(IDXGIDevice1), (void **)&dxgiDev)) && dxgiDev) {
-		dxgiDev->SetMaximumFrameLatency(2);
+		dxgiDev->SetMaximumFrameLatency(initMaxLat);
 		if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
 			DXGI_ADAPTER_DESC desc = {};
 			if (SUCCEEDED(adapter->GetDesc(&desc))) {
@@ -419,6 +454,11 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 
 	m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
 
+	// On NVIDIA GPUs, NvAPI_D3D_Sleep() is the sole pacing authority (do not attach an unwaited
+	// DXGI waitable latency object that can double-wait or interfere with Reflex Sleep).
+	// On AMD/Intel GPUs, attach FRAME_LATENCY_WAITABLE_OBJECT for Universal DX11 Low-Latency.
+	const bool wantWaitableObj = (vendorId != 0x10DE);
+
 	auto tryCreateSwap = [&](DXGI_FORMAT fmt) -> bool {
 		DXGI_SWAP_CHAIN_DESC1 scd = {};
 		scd.Width = m_swapW;
@@ -430,13 +470,15 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 		scd.Scaling = DXGI_SCALING_STRETCH;
 		scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 		scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-		scd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
-		            (m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
-		hr = m_factory->CreateSwapChainForHwnd(m_dev, m_hwnd, &scd, nullptr, nullptr, &m_swapChain);
-		if (SUCCEEDED(hr) && m_swapChain) {
-			m_hasWaitable = true;
-			m_swapFormat = fmt;
-			return true;
+		if (wantWaitableObj) {
+			scd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+			            (m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+			hr = m_factory->CreateSwapChainForHwnd(m_dev, m_hwnd, &scd, nullptr, nullptr, &m_swapChain);
+			if (SUCCEEDED(hr) && m_swapChain) {
+				m_hasWaitable = true;
+				m_swapFormat = fmt;
+				return true;
+			}
 		}
 		scd.Flags = m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
 		hr = m_factory->CreateSwapChainForHwnd(m_dev, m_hwnd, &scd, nullptr, nullptr, &m_swapChain);
@@ -460,7 +502,7 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	}
 
 	if (m_hasWaitable && SUCCEEDED(m_swapChain->QueryInterface(__uuidof(IDXGISwapChain2), (void **)&m_swapChain2)) && m_swapChain2) {
-		m_swapChain2->SetMaximumFrameLatency(2);
+		m_swapChain2->SetMaximumFrameLatency(initMaxLat);
 		m_waitableObj = m_swapChain2->GetFrameLatencyWaitableObject();
 	}
 
@@ -474,6 +516,7 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	bool ssgiReady  = CreateSsgiPipeline();  // Non-fatal
 	bool bloomReady = CreateBloomPipeline(); // Non-fatal
 	bool taaReady   = CreateTaaPipeline();   // Non-fatal
+	bool wlReady    = CreateWorldLightingPipeline(); // Non-fatal
 	bool hudReady   = CreateHudPipeline();   // Non-fatal
 	WarmupPipelines();
 	UpdateLutIfChanged();
@@ -499,11 +542,11 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	if (m_thread)
 		SetThreadPriority(m_thread, THREAD_PRIORITY_ABOVE_NORMAL);
 
-	Log("D3D11: Presenter ready on %s (vendor 0x%04X, FL 0x%X, %ux%u, %s, FLIP_DISCARD, tearing=%d, waitable=%d, async=%d, ao=%d, ssr=%d, ssgi=%d, bloom=%d, taa=%d, smaa=%d, hud=%d)",
+	Log("D3D11: Presenter ready on %s (vendor 0x%04X, FL 0x%X, %ux%u, %s, FLIP_DISCARD, tearing=%d, waitable=%d, async=%d, ao=%d, ssr=%d, ssgi=%d, bloom=%d, taa=%d, smaa=%d, wl=%d, hud=%d)",
 		gpuName.c_str(), vendorId, (unsigned)actualFl, m_swapW, m_swapH,
 		(m_swapFormat == DXGI_FORMAT_R10G10B10A2_UNORM) ? "10-bit" : "8-bit",
 		m_tearingSupported ? 1 : 0, m_hasWaitable ? 1 : 0, m_thread ? 1 : 0,
-		aoReady ? 1 : 0, ssrReady ? 1 : 0, ssgiReady ? 1 : 0, bloomReady ? 1 : 0, taaReady ? 1 : 0, smaaReady ? 1 : 0, hudReady ? 1 : 0);
+		aoReady ? 1 : 0, ssrReady ? 1 : 0, ssgiReady ? 1 : 0, bloomReady ? 1 : 0, taaReady ? 1 : 0, smaaReady ? 1 : 0, wlReady ? 1 : 0, hudReady ? 1 : 0);
 	return true;
 }
 
@@ -524,6 +567,7 @@ void D3D11Presenter::Shutdown()
 	if (m_waitableObj) { CloseHandle(m_waitableObj); m_waitableObj = nullptr; }
 
 	UnbindSharedTextures();
+	ReleaseWorldLightingTargets();
 	ReleaseTaaTargets();
 	ReleaseBloomTargets();
 	ReleaseSsgiTargets();
@@ -537,7 +581,11 @@ void D3D11Presenter::Shutdown()
 	SafeRelease(m_lutTex);
 	m_lutSize = 0.0f;
 	m_loadedLutName.clear();
+	m_loadedBrightness = 100;
 
+	SafeRelease(m_worldLightCB);
+	SafeRelease(m_skyLayersSrv);
+	SafeRelease(m_worldLightPS);
 	SafeRelease(m_taaCB);
 	SafeRelease(m_taaPS);
 	SafeRelease(m_bloomCB);
@@ -589,6 +637,7 @@ void D3D11Presenter::Shutdown()
 	SafeRelease(m_gammaTex);
 	SafeRelease(m_dsOff);
 	SafeRelease(m_bsAlpha);
+	SafeRelease(m_bsHudCoverage);
 	SafeRelease(m_bsOpaque);
 	SafeRelease(m_rsNoCull);
 	SafeRelease(m_smpPointMipLin);
@@ -596,6 +645,8 @@ void D3D11Presenter::Shutdown()
 	SafeRelease(m_smpLinear);
 	SafeRelease(m_postCB);
 	SafeRelease(m_postPS);
+	SafeRelease(m_hudRestorePS);
+	SafeRelease(m_hudCoveragePS);
 	SafeRelease(m_blitVS);
 	SafeRelease(m_swapChain2);
 	SafeRelease(m_swapChain);
@@ -612,6 +663,8 @@ bool D3D11Presenter::CreatePostPipeline()
 {
 	if (FAILED(m_dev->CreateVertexShader(kBlitVS, sizeof(kBlitVS), nullptr, &m_blitVS))) return false;
 	if (FAILED(m_dev->CreatePixelShader(kPostPS, sizeof(kPostPS), nullptr, &m_postPS))) return false;
+	if (FAILED(m_dev->CreatePixelShader(kHudRestorePS, sizeof(kHudRestorePS), nullptr, &m_hudRestorePS)))
+		Log("Graphics: raw HUD compositing unavailable; using the existing 2D protection");
 
 	D3D11_BUFFER_DESC cbd = {};
 	cbd.ByteWidth = sizeof(PostCBData);
@@ -653,6 +706,10 @@ bool D3D11Presenter::CreatePostPipeline()
 	bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
 	bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
 	if (FAILED(m_dev->CreateBlendState(&bd, &m_bsAlpha))) return false;
+	bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+	bd.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_ALPHA;
+	if (SUCCEEDED(m_dev->CreateBlendState(&bd, &m_bsHudCoverage)))
+		m_dev->CreatePixelShader(kHudCoveragePS, sizeof(kHudCoveragePS), nullptr, &m_hudCoveragePS);
 
 	D3D11_DEPTH_STENCIL_DESC dsd = {};
 	dsd.DepthEnable = FALSE;
@@ -959,13 +1016,14 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 	m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	m_ctx->VSSetShader(m_blitVS, nullptr, 0);
 
-	ID3D11SamplerState *aoSmps[2] = { m_smpPoint, m_smpPointMipLin };
+	ID3D11SamplerState *aoSmps[2] = { m_smpPoint, halfRes ? m_smpPointMipLin : m_smpLinear };
 	m_ctx->PSSetSamplers(0, 2, aoSmps);
 
 	const float baseMip = halfRes ? 1.0f : 0.0f;
 	const bool canTemporal = (m_aoTemporalPS != nullptr && m_aoTemporalCB != nullptr &&
 	                          m_aoHistSrv[0] != nullptr && m_aoHistSrv[1] != nullptr &&
 	                          m_aoPrevDepthSrv != nullptr && cam.hasViewProj);
+	useHist = useHist && m_aoFrameIdx != 0 && quality == m_prevRawQuality && strength == m_prevRawStrength;
 	if (SUCCEEDED(m_ctx->Map(m_aoCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 		auto *cb = (AoCBData *)ms.pData;
 		cb->invDepthW    = 1.0f / (float)aoW;
@@ -982,8 +1040,7 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 		cb->padAo        = 0.0f;
 		m_ctx->Unmap(m_aoCB, 0);
 	}
-	bool reuse = m_aoStencil && canTemporal && useHist && !halfRes &&
-	             quality == m_prevRawQuality && strength == m_prevRawStrength;
+	bool reuse = m_aoStencil && canTemporal && useHist && !halfRes;
 	if (reuse) {
 		reuse = SUCCEEDED(m_ctx->Map(m_aoTemporalCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms));
 		if (reuse) {
@@ -1112,9 +1169,9 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 		std::swap(m_aoRawTex, m_prevRawTex);
 		std::swap(m_aoRawRtv, m_prevRawRtv);
 		std::swap(m_aoRawSrv, m_prevRawSrv);
-		m_prevRawQuality = quality;
-		m_prevRawStrength = strength;
 	}
+	m_prevRawQuality = quality;
+	m_prevRawStrength = strength;
 }
 
 bool D3D11Presenter::CreateSsrPipeline()
@@ -1205,9 +1262,9 @@ bool D3D11Presenter::EnsurePuddleTarget()
 
 ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool use3dTex, bool rainFx, const FrameCameraParams &cam)
 {
-	if (!m_ssrPS || !m_ssrCB || !m_aoDepthSrv || !cam.hasViewProj || cam.inInterior || m_gameW == 0 || m_gameH == 0)
+	if (!use3dTex || !m_shared3dSrv[slot] || !m_ssrPS || !m_ssrCB || !m_aoDepthSrv || !cam.hasViewProj || cam.inInterior || m_gameW == 0 || m_gameH == 0)
 		return nullptr;
-	ID3D11ShaderResourceView *colSrv = (use3dTex && m_shared3dSrv[slot]) ? m_shared3dSrv[slot] : m_sharedSrv[slot];
+	ID3D11ShaderResourceView *colSrv = m_active3dSrv;
 	if (!colSrv) return nullptr;
 
 	UINT ssrW = (m_gameW / 2) > 320u ? (m_gameW / 2) : 320u;
@@ -1223,9 +1280,9 @@ ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool 
 
 	// Only wet asphalt during actual rain (prevents dry foggy/Halloween concrete from turning into mirrors!)
 	float wetAmt = 0.0f;
-	if (cam.rain > 0.05f && !cam.sheltered)
+	if (cam.rain > 0.05f)
 		wetAmt = (cam.rain > cam.wetRoads) ? cam.rain : cam.wetRoads;
-	else if (cam.wetRoads > 0.65f && !cam.sheltered)
+	else if (cam.wetRoads > 0.65f)
 		wetAmt = (cam.wetRoads - 0.65f) * 1.4f;
 	if (wetAmt > 1.0f) wetAmt = 1.0f;
 	const bool roadPuddles = rainFx && wetAmt > 0.01f && use3dTex && cam.hasRoadGrid &&
@@ -1410,7 +1467,7 @@ void D3D11Presenter::RenderSsgi(int slot, bool use3dTex, const float reProj[16],
 	m_ssgiOutputSrv = nullptr;
 	if (!m_ssgiPS || !m_ssgiBlurPS || !m_aoCB || !m_aoBlurCB || !m_aoDepthSrv || m_gameW == 0 || m_gameH == 0)
 		return;
-	ID3D11ShaderResourceView *colSrv = (use3dTex && m_shared3dSrv[slot]) ? m_shared3dSrv[slot] : m_sharedSrv[slot];
+	ID3D11ShaderResourceView *colSrv = (use3dTex && m_active3dSrv) ? m_active3dSrv : m_activeFullSrv;
 	if (!colSrv) return;
 
 	UINT giBaseW = m_gameW;
@@ -1609,9 +1666,10 @@ bool D3D11Presenter::EnsureBloomTargets(UINT w, UINT h)
 
 void D3D11Presenter::RenderBloom(int slot, bool use3dTex, bool flareOn)
 {
+	(void)slot;
 	if (!m_bloomPrePS || !m_bloomDownPS || !m_bloomUpPS || !m_bloomCB || m_gameW == 0 || m_gameH == 0)
 		return;
-	ID3D11ShaderResourceView *srcSrv = (use3dTex && m_shared3dSrv[slot]) ? m_shared3dSrv[slot] : m_sharedSrv[slot];
+	ID3D11ShaderResourceView *srcSrv = (use3dTex && m_active3dSrv) ? m_active3dSrv : m_activeFullSrv;
 	if (!srcSrv || !EnsureBloomTargets(m_gameW, m_gameH)) return;
 
 	UINT mipW[kBloomMips], mipH[kBloomMips];
@@ -1749,7 +1807,7 @@ void D3D11Presenter::RenderTaa(int slot, bool use3dTex, bool hasSmaa, const floa
 	m_taaOutputSrv = nullptr;
 	if (!m_taaPS || !m_taaCB || !m_aoDepthSrv || !m_aoPrevDepthSrv || !m_sharedDepthSrv[slot] || m_gameW == 0 || m_gameH == 0)
 		return;
-	ID3D11ShaderResourceView *currSrv = (use3dTex && m_shared3dSrv[slot]) ? m_shared3dSrv[slot] : m_sharedSrv[slot];
+	ID3D11ShaderResourceView *currSrv = (use3dTex && m_active3dSrv) ? m_active3dSrv : m_activeFullSrv;
 	if (!currSrv || !EnsureTaaTargets(m_gameW, m_gameH)) return;
 
 	const int readIdx  = m_taaHistIdx;
@@ -1914,7 +1972,7 @@ void D3D11Presenter::RenderSmaa(int slot, int quality, bool use3dTex, bool hasDe
 {
 	if (!m_smaaEdgePS || !m_smaaWeightPS || !m_smaaCB || m_gameW == 0 || m_gameH == 0)
 		return;
-	ID3D11ShaderResourceView *srcSrv = (use3dTex && m_shared3dSrv[slot]) ? m_shared3dSrv[slot] : m_sharedSrv[slot];
+	ID3D11ShaderResourceView *srcSrv = (use3dTex && m_active3dSrv) ? m_active3dSrv : m_activeFullSrv;
 	if (!srcSrv) return;
 	if (!EnsureSmaaTargets(m_gameW, m_gameH))
 		return;
@@ -1970,12 +2028,220 @@ void D3D11Presenter::RenderSmaa(int slot, int quality, bool use3dTex, bool hasDe
 	m_ctx->PSSetShaderResources(0, 1, nullSrvs);
 }
 
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+
+// Each BC5 upper hemisphere has a complete mip chain, largest level first.
+static bool CreateSkyLayers(ID3D11Device *device, ID3D11ShaderResourceView **srv)
+{
+	HMODULE module = reinterpret_cast<HMODULE>(&__ImageBase);
+	HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(101), MAKEINTRESOURCEW(10));
+	if (!resource) return false;
+	const auto *data = static_cast<const BYTE *>(LockResource(LoadResource(module, resource)));
+	const UINT size = SizeofResource(module, resource);
+	if (!data) return false;
+
+	D3D11_TEXTURE2D_DESC desc = {};
+	desc.Width = 2048; desc.Height = 512; desc.ArraySize = 2; desc.MipLevels = 12;
+	desc.Format = DXGI_FORMAT_BC5_UNORM;
+	desc.SampleDesc.Count = 1;
+	desc.Usage = D3D11_USAGE_IMMUTABLE;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	D3D11_SUBRESOURCE_DATA levels[24] = {};
+	UINT offset = 0;
+	for (UINT layer = 0; layer < desc.ArraySize; ++layer) {
+		for (UINT mip = 0; mip < desc.MipLevels; ++mip) {
+			UINT pitch = std::max(1u, ((desc.Width >> mip) + 3) / 4) * 16;
+			UINT bytes = pitch * std::max(1u, ((desc.Height >> mip) + 3) / 4);
+			if (bytes > size - offset) return false;
+			auto &level = levels[D3D11CalcSubresource(mip, layer, desc.MipLevels)];
+			level.pSysMem = data + offset;
+			level.SysMemPitch = pitch;
+			offset += bytes;
+		}
+	}
+	ID3D11Texture2D *texture = nullptr;
+	if (offset != size || FAILED(device->CreateTexture2D(&desc, levels, &texture))) return false;
+	HRESULT result = device->CreateShaderResourceView(texture, nullptr, srv);
+	texture->Release();
+	return SUCCEEDED(result);
+}
+
+bool D3D11Presenter::CreateWorldLightingPipeline()
+{
+	if (FAILED(m_dev->CreatePixelShader(kWorldLightingPS, sizeof(kWorldLightingPS), nullptr, &m_worldLightPS)))
+		return false;
+
+	D3D11_BUFFER_DESC cbd = {};
+	cbd.ByteWidth = sizeof(WorldLightCBData);
+	cbd.Usage = D3D11_USAGE_DYNAMIC;
+	cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+	if (FAILED(m_dev->CreateBuffer(&cbd, nullptr, &m_worldLightCB)))
+		return false;
+	if (!CreateSkyLayers(m_dev, &m_skyLayersSrv))
+		Log("Sky: cloud texture unavailable");
+	return true;
+}
+
+void D3D11Presenter::ReleaseWorldLightingTargets()
+{
+	SafeRelease(m_litFullSrv);
+	SafeRelease(m_litFullRtv);
+	SafeRelease(m_litFullTex);
+	SafeRelease(m_lit3dSrv);
+	SafeRelease(m_lit3dRtv);
+	SafeRelease(m_lit3dTex);
+	m_litW = m_litH = 0;
+}
+
+bool D3D11Presenter::EnsureWorldLightingTargets(UINT w, UINT h)
+{
+	if (w == 0 || h == 0 || !m_dev) return false;
+	if (m_litFullSrv && m_lit3dSrv && m_litW == w && m_litH == h)
+		return true;
+
+	ReleaseWorldLightingTargets();
+
+	D3D11_TEXTURE2D_DESC td = {};
+	td.Width = w;
+	td.Height = h;
+	td.MipLevels = 1;
+	td.ArraySize = 1;
+	td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	td.SampleDesc.Count = 1;
+	td.Usage = D3D11_USAGE_DEFAULT;
+	td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+	auto makeTarget = [&](ID3D11Texture2D *&tex, ID3D11RenderTargetView *&rtv, ID3D11ShaderResourceView *&srv) -> bool {
+		if (FAILED(m_dev->CreateTexture2D(&td, nullptr, &tex)) || !tex) return false;
+		if (FAILED(m_dev->CreateRenderTargetView(tex, nullptr, &rtv)) || !rtv) return false;
+		if (FAILED(m_dev->CreateShaderResourceView(tex, nullptr, &srv)) || !srv) return false;
+		return true;
+	};
+
+	if (!makeTarget(m_litFullTex, m_litFullRtv, m_litFullSrv) ||
+	    !makeTarget(m_lit3dTex, m_lit3dRtv, m_lit3dSrv)) {
+		ReleaseWorldLightingTargets();
+		return false;
+	}
+	m_litW = w;
+	m_litH = h;
+	return true;
+}
+
+bool D3D11Presenter::RenderWorldLighting(int slot, bool use3dTex, float sunShadowStr, float pbrStr, float skyCloudStr,
+                                         float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam)
+{
+	if (!m_worldLightPS || !m_worldLightCB || !m_aoDepthSrv || !m_sharedDepthSrv[slot] ||
+	    !cam.hasViewProj || m_gameW == 0 || m_gameH == 0)
+		return false;
+	if (!EnsureWorldLightingTargets(m_gameW, m_gameH))
+		return false;
+
+	double vpD[16], invVpD[16];
+	for (int k = 0; k < 16; ++k) vpD[k] = (double)cam.viewProj[k];
+	if (!Invert4x4Double(vpD, invVpD))
+		return false;
+
+	// Camera world position from inverse rigid view matrix: -R^T * t
+	const float *vm = cam.viewMat;
+	const float camX = -(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]);
+	const float camY = -(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]);
+	const float camZ = -(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]);
+
+	uint32_t wlFlags = 0u;
+	if (use3dTex && m_shared3dSrv[slot]) wlFlags |= 1u;
+	if (cam.inInterior)                  wlFlags |= 2u;
+
+	D3D11_MAPPED_SUBRESOURCE ms = {};
+	if (SUCCEEDED(m_ctx->Map(m_worldLightCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+		auto *cb = (WorldLightCBData *)ms.pData;
+		for (int k = 0; k < 16; ++k) {
+			cb->invViewProj[k] = (float)invVpD[k];
+			cb->viewProj[k]    = cam.viewProj[k];
+		}
+		cb->camPosW[0]       = camX;
+		cb->camPosW[1]       = camY;
+		cb->camPosW[2]       = camZ;
+		cb->nearZ            = cam.nearZ;
+		cb->invRes[0]        = 1.0f / (float)m_gameW;
+		cb->invRes[1]        = 1.0f / (float)m_gameH;
+		cb->farZ             = cam.farZ;
+		cb->cloudTurn        = float(GetTickCount64() % 14400000ull) / 14400000.0f;
+		cb->sunDirW[0]       = cam.sunDirWorld[0];
+		cb->sunDirW[1]       = cam.sunDirWorld[1];
+		cb->sunDirW[2]       = cam.sunDirWorld[2];
+		cb->sunShadowStr     = sunShadowStr;
+		cb->sunColor[0]      = cam.sunColor[0];
+		cb->sunColor[1]      = cam.sunColor[1];
+		cb->sunColor[2]      = cam.sunColor[2];
+		cb->pbrStr           = pbrStr;
+		cb->skyTop[0]        = cam.skyTop[0];
+		cb->skyTop[1]        = cam.skyTop[1];
+		cb->skyTop[2]        = cam.skyTop[2];
+		cb->skyCloudStr      = m_skyLayersSrv ? skyCloudStr : 0.0f;
+		cb->skyBot[0]        = cam.skyBot[0];
+		cb->skyBot[1]        = cam.skyBot[1];
+		cb->skyBot[2]        = cam.skyBot[2];
+		cb->dynLightStr      = dynLightStr;
+		cb->rain             = cam.rain;
+		cb->weatherFog       = cam.weatherFog;
+		cb->cloudCoverage    = cam.cloudCoverage;
+		cb->compareSplitNorm = compareSplitNorm;
+		cb->flags            = wlFlags;
+		uint32_t lc = cam.pointLightCount;
+		if (lc > 16u) lc = 16u;
+		cb->pointLightCount  = lc;
+		cb->wetRoads         = cam.wetRoads;
+		cb->clockHours       = cam.clockHours;
+		for (uint32_t i = 0; i < lc; ++i) {
+			for (int c = 0; c < 4; ++c) {
+				cb->lightPosRad[i][c] = cam.pointLights[i].posRad[c];
+				cb->lightColInt[i][c] = cam.pointLights[i].colInt[c];
+			}
+		}
+		m_ctx->Unmap(m_worldLightCB, 0);
+	}
+
+	D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)m_gameW, (float)m_gameH, 0.0f, 1.0f };
+	ID3D11RenderTargetView *rtvs[2] = { m_litFullRtv, m_lit3dRtv };
+	ID3D11SamplerState *smps[2] = { m_smpPoint, m_smpLinear };
+	ID3D11ShaderResourceView *srvs[5] = {
+		m_sharedSrv[slot],
+		(wlFlags & 1u) ? m_shared3dSrv[slot] : m_sharedSrv[slot],
+		m_aoDepthSrv,
+		m_sharedDepthSrv[slot],
+		m_skyLayersSrv,
+	};
+
+	m_ctx->OMSetRenderTargets(2, rtvs, nullptr);
+	m_ctx->RSSetViewports(1, &vp);
+	m_ctx->RSSetState(m_rsNoCull);
+	m_ctx->OMSetBlendState(m_bsOpaque, nullptr, 0xFFFFFFFF);
+	m_ctx->OMSetDepthStencilState(m_dsOff, 0);
+	m_ctx->IASetInputLayout(nullptr);
+	m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	m_ctx->VSSetShader(m_blitVS, nullptr, 0);
+	m_ctx->PSSetShader(m_worldLightPS, nullptr, 0);
+	m_ctx->PSSetConstantBuffers(0, 1, &m_worldLightCB);
+	m_ctx->PSSetSamplers(0, 2, smps);
+	m_ctx->PSSetShaderResources(0, 5, srvs);
+	m_ctx->Draw(3, 0);
+
+	ID3D11ShaderResourceView *nullSrvs[5] = {};
+	ID3D11RenderTargetView *nullRtvs[2] = {};
+	m_ctx->PSSetShaderResources(0, 5, nullSrvs);
+	m_ctx->OMSetRenderTargets(2, nullRtvs, nullptr);
+	return true;
+}
+
 void D3D11Presenter::UpdateSwapFormatIfChanged()
 {
 	if (!m_swapChain || m_swapW == 0 || m_swapH == 0) return;
 	DXGI_FORMAT wantFmt = g_cfg.output10Bit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
 	if (wantFmt == m_swapFormat) return;
 
+	DrainAsync();
 	ReleaseBackBuffer();
 	UINT flags = (m_hasWaitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u) |
 	             (m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
@@ -1991,28 +2257,49 @@ void D3D11Presenter::UpdateSwapFormatIfChanged()
 			(m_swapFormat == DXGI_FORMAT_R10G10B10A2_UNORM) ? "10-bit" : "8-bit");
 	}
 	AcquireBackBuffer();
+	m_lastPresentQpc.QuadPart = 0;
 }
 
 void D3D11Presenter::UpdateLutIfChanged()
 {
 	if (!m_dev) return;
 	std::string want(g_cfg.lutName);
-	if (want == m_loadedLutName)
+	const int brightness = g_cfg.brightness;
+	if (want == m_loadedLutName && brightness == m_loadedBrightness)
 		return;
 	m_loadedLutName = want;
+	m_loadedBrightness = brightness;
 
 	SafeRelease(m_lutSrv);
 	SafeRelease(m_lutTex);
 	m_lutSize = 0.0f;
 
-	if (want.empty())
-		return;
+	if (want.empty() && brightness == 100) return;
 
 	Lut3DData lut;
 	std::string resolved;
-	if (!LoadCubeLutFile(want.c_str(), lut, &resolved) || lut.size < 2) {
-		Log("LUT: failed to load '%s' (put .cube files in ModernDisplay\\luts\\)", want.c_str());
-		return;
+	if (!want.empty() && !LoadCubeLutFile(want.c_str(), lut, &resolved))
+		Log("LUT: failed to load '%s'", want.c_str());
+
+	if (lut.size < 2) {
+		if (brightness == 100) return;
+		// A two-point ramp is exact for dimming. Allow extra samples above neutral
+		// so the highlight clipping point can lie inside the ramp.
+		lut.size = brightness > 100 ? 32 : 2;
+		for (UINT b = 0; b < lut.size; ++b) {
+			for (UINT g = 0; g < lut.size; ++g) {
+				for (UINT r = 0; r < lut.size; ++r) {
+					for (UINT v : {r, g, b}) lut.rgba16.push_back(static_cast<uint16_t>(v * 65535u / (lut.size - 1)));
+					lut.rgba16.push_back(65535);
+				}
+			}
+		}
+		resolved = "brightness";
+	}
+	if (brightness != 100) {
+		for (size_t i = 0; i < lut.rgba16.size(); i += 4)
+			for (size_t ch = i; ch < i + 3; ++ch)
+				lut.rgba16[ch] = static_cast<uint16_t>(std::min(65535, (lut.rgba16[ch] * brightness + 50) / 100));
 	}
 
 	D3D11_TEXTURE3D_DESC td = {};
@@ -2124,6 +2411,7 @@ void D3D11Presenter::UnbindSharedTextures()
 		SafeRelease(m_sharedTex[i]);
 		SafeRelease(m_shared3dSrv[i]);
 		SafeRelease(m_shared3dTex[i]);
+		SafeRelease(m_hudWeightSrv[i]);
 		SafeRelease(m_actorSrv[i]);
 		SafeRelease(m_actorTex[i]);
 		SafeRelease(m_sharedDepthSrv[i]);
@@ -2168,10 +2456,51 @@ bool D3D11Presenter::BindSharedTextures(const HANDLE colorHandles[kNumSlots],
 	return true;
 }
 
+bool D3D11Presenter::BindNativeTextures(ID3D11Texture2D *const colorTex[kNumSlots],
+                                        ID3D11ShaderResourceView *const colorSrv[kNumSlots],
+                                        ID3D11Texture2D *const world3dTex[kNumSlots],
+                                        ID3D11ShaderResourceView *const world3dSrv[kNumSlots],
+                                        ID3D11Texture2D *const depthTex[kNumSlots],
+                                        ID3D11ShaderResourceView *const depthSrv[kNumSlots],
+                                        ID3D11Texture2D *const actorTex[kNumSlots],
+                                        ID3D11ShaderResourceView *const actorSrv[kNumSlots],
+                                        ID3D11ShaderResourceView *const hudWeightSrv[kNumSlots],
+                                        UINT gameW, UINT gameH)
+{
+	UnbindSharedTextures();
+	m_gameW = gameW;
+	m_gameH = gameH;
+	if (!m_dev || !colorTex || !colorSrv || !colorTex[0] || !colorSrv[0]) return false;
+
+	auto bindSlot = [](ID3D11Texture2D *inTex, ID3D11ShaderResourceView *inSrv,
+	                   ID3D11Texture2D *&outTex, ID3D11ShaderResourceView *&outSrv) {
+		if (!inTex || !inSrv) return;
+		inTex->AddRef();
+		inSrv->AddRef();
+		outTex = inTex;
+		outSrv = inSrv;
+	};
+
+	for (int i = 0; i < kNumSlots; ++i) {
+		bindSlot(colorTex[i], colorSrv[i], m_sharedTex[i], m_sharedSrv[i]);
+		if (world3dTex && world3dSrv)
+			bindSlot(world3dTex[i], world3dSrv[i], m_shared3dTex[i], m_shared3dSrv[i]);
+		if (depthTex && depthSrv)
+			bindSlot(depthTex[i], depthSrv[i], m_sharedDepthTex[i], m_sharedDepthSrv[i]);
+		if (actorTex && actorSrv)
+			bindSlot(actorTex[i], actorSrv[i], m_actorTex[i], m_actorSrv[i]);
+		if (hudWeightSrv && hudWeightSrv[i]) {
+			m_hudWeightSrv[i] = hudWeightSrv[i];
+			m_hudWeightSrv[i]->AddRef();
+		}
+	}
+	return true;
+}
+
 bool D3D11Presenter::ResizeSwapChain(UINT swapW, UINT swapH)
 {
 	if (!m_swapChain || swapW == 0 || swapH == 0) return false;
-	if (swapW == m_swapW && swapH == m_swapH) return true;
+	if (swapW == m_swapW && swapH == m_swapH && m_backBuffer && m_backBufferRtv) return true;
 
 	DrainAsync();
 	ReleaseBackBuffer();
@@ -2180,10 +2509,13 @@ bool D3D11Presenter::ResizeSwapChain(UINT swapW, UINT swapH)
 	HRESULT hr = m_swapChain->ResizeBuffers(3, swapW, swapH, m_swapFormat, flags);
 	if (FAILED(hr)) {
 		Log("DXGI: ResizeBuffers(%ux%u) failed (0x%08lX)", swapW, swapH, hr);
+		AcquireBackBuffer();
+		m_lastPresentQpc.QuadPart = 0;
 		return false;
 	}
 	m_swapW = swapW;
 	m_swapH = swapH;
+	m_lastPresentQpc.QuadPart = 0;
 	return AcquireBackBuffer();
 }
 
@@ -2255,12 +2587,20 @@ bool D3D11Presenter::UploadGammaIfDirty()
 void D3D11Presenter::WaitForSlot(int slot)
 {
 	if (!m_asyncCsInit || slot < 0 || slot >= kNumSlots) return;
+	EnterCriticalSection(&m_asyncCs);
+	while (m_slotBusy[slot] && !m_stopThread)
+		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+	LeaveCriticalSection(&m_asyncCs);
 	if (m_queueDevice) {
 		while (WaitForSingleObject(m_slotReady[slot], 100) == WAIT_TIMEOUT) {
 			if (FAILED(m_dev->GetDeviceRemovedReason())) break;
 		}
-		return;
 	}
+}
+
+void D3D11Presenter::WaitForSlotCpu(int slot)
+{
+	if (!m_asyncCsInit || slot < 0 || slot >= kNumSlots) return;
 	EnterCriticalSection(&m_asyncCs);
 	while (m_slotBusy[slot] && !m_stopThread)
 		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
@@ -2272,54 +2612,105 @@ bool D3D11Presenter::CanShareRenderTargets() const
 	return m_thread && m_slotQuery[0] && m_slotQuery[1];
 }
 
+void D3D11Presenter::WaitSubmitIdle()
+{
+	if (!m_asyncCsInit || !m_thread) return;
+	EnterCriticalSection(&m_asyncCs);
+	while ((m_queued.slot >= 0 || m_inFlight || m_syncPending) && !m_stopThread)
+		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+	LeaveCriticalSection(&m_asyncCs);
+}
+
 void D3D11Presenter::DrainAsync()
 {
 	if (!m_asyncCsInit) return;
 	EnterCriticalSection(&m_asyncCs);
-	while ((m_queued.slot >= 0 || m_inFlight) && !m_stopThread)
+	while ((m_queued.slot >= 0 || m_inFlight || m_syncPending) && !m_stopThread)
 		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
 	LeaveCriticalSection(&m_asyncCs);
 	if (m_queueDevice)
 		for (int slot = 0; slot < kNumSlots; ++slot) WaitForSlot(slot);
 }
 
+void D3D11Presenter::RunOnRenderThread(RenderThreadFn fn, void *user)
+{
+	if (!fn || !m_ctx) return;
+	if (!m_thread || !m_asyncCsInit) {
+		fn(user, m_ctx);
+		return;
+	}
+	EnterCriticalSection(&m_asyncCs);
+	while ((m_queued.slot >= 0 || m_inFlight || m_syncPending) && !m_stopThread)
+		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+	if (m_stopThread) {
+		LeaveCriticalSection(&m_asyncCs);
+		return;
+	}
+	m_syncFn = fn;
+	m_syncUser = user;
+	m_syncPending = true;
+	WakeConditionVariable(&m_cvWork);
+	while (m_syncPending && !m_stopThread)
+		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+	LeaveCriticalSection(&m_asyncCs);
+}
+
 void D3D11Presenter::SubmitFrame(int slot, uint64_t frameId, bool async, bool isMinimized,
                                  int64_t inputSampleQpc, bool has3dMask, bool hasDepth,
-                                 const FrameCameraParams *cam, bool frontEnd)
+                                 const FrameCameraParams *cam, bool frontEnd,
+                                 PrePresentFn prePresent, void *prePresentUser,
+                                 bool needGpuSlotFence)
 {
-	if (!m_swapChain || !m_backBuffer || slot < 0 || slot >= kNumSlots || !m_sharedTex[slot])
+	if (!m_swapChain || slot < 0 || slot >= kNumSlots || !m_sharedTex[slot])
 		return;
+	const bool skipPresent = isMinimized || !m_backBuffer || !m_backBufferRtv;
+	if (skipPresent)
+		m_lastPresentQpc.QuadPart = 0;
 
-	if (isMinimized) {
-		if (g_cfg.bgFpsLimit <= 0)
+	if (skipPresent && !prePresent) {
+		if (isMinimized && g_cfg.bgFpsLimit <= 0)
 			Sleep(16);
 		return;
 	}
 
 	QueuedFrame qf = {};
-	qf.frontEnd  = frontEnd;
-	qf.slot      = slot;
-	qf.frameId   = frameId;
-	qf.inputQpc  = inputSampleQpc;
-	qf.has3dMask = has3dMask;
-	qf.hasDepth  = hasDepth;
+	qf.frontEnd         = frontEnd;
+	qf.slot             = slot;
+	qf.frameId          = frameId;
+	qf.inputQpc         = inputSampleQpc;
+	qf.has3dMask        = has3dMask;
+	qf.hasDepth         = hasDepth;
+	qf.skipPresent      = skipPresent;
+	qf.needGpuSlotFence = needGpuSlotFence;
+	qf.prePresent       = prePresent;
+	qf.prePresentUser   = prePresentUser;
 	if (cam) qf.cam = *cam;
 
 	if (async && m_thread) {
 		EnterCriticalSection(&m_asyncCs);
 		// Wait if a previous unconsumed frame is still queued (keeps latency <= 1 frame)
-		while (m_queued.slot >= 0 && !m_stopThread)
+		while ((m_queued.slot >= 0 || m_syncPending) && !m_stopThread)
 			SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+		if (m_stopThread) {
+			LeaveCriticalSection(&m_asyncCs);
+			return;
+		}
 		m_slotBusy[slot] = true;
-		if (m_queueDevice) ResetEvent(m_slotReady[slot]);
+		if (needGpuSlotFence && m_queueDevice && !skipPresent) ResetEvent(m_slotReady[slot]);
 		m_queued = qf;
 		WakeConditionVariable(&m_cvWork);
 		LeaveCriticalSection(&m_asyncCs);
 	} else {
-		DrainAsync();
-		if (m_queueDevice) ResetEvent(m_slotReady[slot]);
-		PresentSlotOnD3D11(qf);
+		WaitSubmitIdle();
+		if (needGpuSlotFence && m_queueDevice && !skipPresent) ResetEvent(m_slotReady[slot]);
+		if (!qf.skipPresent)
+			m_reflex.BeginGpuWork(qf.frameId, qf.inputQpc);
+		const bool hudCoverage = qf.prePresent && qf.prePresent(qf.prePresentUser, qf.slot, m_ctx);
+		if (!qf.skipPresent)
+			PresentSlotOnD3D11(qf, hudCoverage);
 	}
+	if (isMinimized && g_cfg.bgFpsLimit <= 0)
+		Sleep(16);
 }
 
 DWORD WINAPI D3D11Presenter::PresentThreadProc(LPVOID param)
@@ -2333,21 +2724,43 @@ void D3D11Presenter::ThreadLoop()
 	HANDLE mmcss = SchedulerRegisterGamesThread();
 	for (;;) {
 		QueuedFrame qf;
+		RenderThreadFn syncFn = nullptr;
+		void *syncUser = nullptr;
 
 		EnterCriticalSection(&m_asyncCs);
-		while (m_queued.slot < 0 && !m_stopThread)
+		while (m_queued.slot < 0 && !m_syncPending && !m_stopThread)
 			SleepConditionVariableCS(&m_cvWork, &m_asyncCs, INFINITE);
 		if (m_stopThread) {
 			LeaveCriticalSection(&m_asyncCs);
 			SchedulerUnregisterGamesThread(mmcss);
 			return;
 		}
-		qf = m_queued;
-		m_queued.slot = -1;
-		m_inFlight = true;
+		if (m_syncPending) {
+			syncFn = m_syncFn;
+			syncUser = m_syncUser;
+		} else {
+			qf = m_queued;
+			m_queued.slot = -1;
+			m_inFlight = true;
+		}
 		LeaveCriticalSection(&m_asyncCs);
 
-		PresentSlotOnD3D11(qf);
+		if (syncFn) {
+			syncFn(syncUser, m_ctx);
+			EnterCriticalSection(&m_asyncCs);
+			m_syncFn = nullptr;
+			m_syncUser = nullptr;
+			m_syncPending = false;
+			WakeAllConditionVariable(&m_cvDone);
+			LeaveCriticalSection(&m_asyncCs);
+			continue;
+		}
+
+		if (!qf.skipPresent)
+			m_reflex.BeginGpuWork(qf.frameId, qf.inputQpc);
+		const bool hudCoverage = qf.prePresent && qf.prePresent(qf.prePresentUser, qf.slot, m_ctx);
+		if (!qf.skipPresent)
+			PresentSlotOnD3D11(qf, hudCoverage);
 
 		EnterCriticalSection(&m_asyncCs);
 		m_slotBusy[qf.slot] = false;
@@ -2372,13 +2785,28 @@ void D3D11Presenter::RenderHudOverlay(bool showTelemetry, float compareSplitPx)
 			ReflexStats rs = m_reflex.GetStats();
 			float emaMs = LoadAtomicFloat(&m_emaFrameMsBits);
 			float fps = (emaMs > 0.01f) ? (1000.0f / emaMs) : 0.0f;
+			float low1Fps = fps;
+			if (m_frameTimeCount >= 4) {
+				const int n = m_frameTimeCount;
+				float sorted[kFrameHistCap];
+				memcpy(sorted, m_frameTimesMs, (size_t)n * sizeof(float));
+				std::sort(sorted, sorted + n, [](float a, float b) { return a > b; });
+				const int k = (n + 99) / 100;
+				float sumSlow = 0.0f;
+				for (int i = 0; i < k; ++i) sumSlow += sorted[i];
+				float avgSlowMs = sumSlow / (float)k;
+				if (avgSlowMs > 0.01f) {
+					low1Fps = 1000.0f / avgSlowMs;
+					if (low1Fps > fps && fps > 0.0f) low1Fps = fps;
+				}
+			}
 			const char *tag = m_reflex.ShortHudTag();
 			if (rs.valid && rs.pcLatMs > 0.05f) {
-				snprintf(m_hudLine, sizeof(m_hudLine), "%.0f FPS  %.1fMS  LAT %.1fMS  %s",
-					fps, emaMs, rs.pcLatMs, tag);
+				snprintf(m_hudLine, sizeof(m_hudLine), "%.0f FPS  1%% LOW %.0f  %.1fMS  LAT %.1fMS  %s",
+					fps, low1Fps, emaMs, rs.pcLatMs, tag);
 			} else {
-				snprintf(m_hudLine, sizeof(m_hudLine), "%.0f FPS  %.1fMS  %s",
-					fps, emaMs, tag);
+				snprintf(m_hudLine, sizeof(m_hudLine), "%.0f FPS  1%% LOW %.0f  %.1fMS  %s",
+					fps, low1Fps, emaMs, tag);
 			}
 		}
 		len = (int)strlen(m_hudLine);
@@ -2391,7 +2819,7 @@ void D3D11Presenter::RenderHudOverlay(bool showTelemetry, float compareSplitPx)
 
 	auto *verts = (HudVertex *)ms.pData;
 	int vCount = 0;
-	const float scale = 2.0f; // Crisp 10x14 pixel-snapped monospace
+	const float scale = (showTelemetry && len > 0 && (float)len * 12.0f > (float)m_swapW - 16.0f) ? 1.0f : 2.0f;
 	const float cellW = 6.0f * scale;
 	const float glyphW = 5.0f * scale;
 	const float glyphH = 7.0f * scale;
@@ -2412,7 +2840,8 @@ void D3D11Presenter::RenderHudOverlay(bool showTelemetry, float compareSplitPx)
 		verts[vCount++] = { x,          y + glyphH, u0, v1, r, g, b, a };
 	};
 
-	static const float kOutOff[4][2] = { { -1.5f, 0.0f }, { 1.5f, 0.0f }, { 0.0f, -1.5f }, { 0.0f, 1.5f } };
+	const float outStep = (scale >= 2.0f) ? 1.0f : 1.0f;
+	const float kOutOff[4][2] = { { -outStep, 0.0f }, { outStep, 0.0f }, { 0.0f, -outStep }, { 0.0f, outStep } };
 
 	auto emitLabel = [&](const char *str, int slen, float x0, float y0,
 	                     float cr, float cg, float cb, float ca, bool highlightNums) {
@@ -2429,23 +2858,25 @@ void D3D11Presenter::RenderHudOverlay(bool showTelemetry, float compareSplitPx)
 			if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
 			if (c <= 32 || c > 95) continue;
 			float r = cr, g = cg, b = cb;
-			if (highlightNums && ((c >= '0' && c <= '9') || c == '.')) {
+			const bool isPctPrefix = (c == '1' && (i + 1) < slen && str[i + 1] == '%');
+			if (highlightNums && !isPctPrefix && ((c >= '0' && c <= '9') || c == '.')) {
 				r = 0.96f; g = 0.97f; b = 0.98f;
 			}
 			emitQuad(x0 + i * cellW, y0, c - 32, r, g, b, ca);
 		}
 	};
 
-	// 1. Optional top-center bare-typography telemetry HUD (clear of SA-MP chat and GTA HUD)
+	// 1. Optional bottom-center bare-typography telemetry HUD (clear of SA-MP chat, radar, and GTA HUD)
 	if (showTelemetry && len > 0) {
 		const float totalW = len * cellW - scale;
 		const float startX = floorf(((float)m_swapW - totalW) * 0.5f);
-		emitLabel(m_hudLine, len, startX, 10.0f, 0.76f, 0.80f, 0.84f, 0.98f, true);
+		const float startY = floorf((float)m_swapH - glyphH - 12.0f);
+		emitLabel(m_hudLine, len, startX, startY, 0.76f, 0.80f, 0.84f, 0.98f, true);
 	}
 
 	// 2. Editorial bare-typography split labels (Digital Foundry / NVIDIA ICAT restraint, zero boxes/pills)
 	if (compareSplitPx >= 0.0f && m_swapH >= 64) {
-		const float labelY = floorf((float)m_swapH - 28.0f);
+		const float labelY = floorf((float)m_swapH - (showTelemetry ? 46.0f : 28.0f));
 		static const char kLeftLbl[]  = "VANILLA";
 		static const char kRightLbl[] = "MODERNDISPLAY";
 		constexpr int kLeftLen  = 7;
@@ -2492,21 +2923,23 @@ void D3D11Presenter::RenderHudOverlay(bool showTelemetry, float compareSplitPx)
 	m_ctx->PSSetShaderResources(0, 1, &nullSrv);
 }
 
-void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf)
+void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, bool hudCoverage)
 {
 	const int slot = qf.slot;
-	if (!m_swapChain || !m_backBuffer || slot < 0 || slot >= kNumSlots || !m_sharedTex[slot])
+	if (!m_swapChain || !m_backBuffer || slot < 0 || slot >= kNumSlots || !m_sharedTex[slot]) {
+		if (qf.needGpuSlotFence && m_queueDevice && slot >= 0 && slot < kNumSlots && m_slotReady[slot])
+			SetEvent(m_slotReady[slot]);
 		return;
+	}
+	const bool prof = ProfIsActive();
+	const int64_t tPostStart = prof ? ProfQpcNow() : 0;
 
 	LONG seq = InterlockedCompareExchange(&g_cfgSeq, 0, 0);
 	if (seq != m_appliedCfgSeq) {
 		m_appliedCfgSeq = seq;
 		m_reflex.ApplyMode(g_cfg.reflex);
 		UpdateLutIfChanged();
-		UpdateSwapFormatIfChanged();
 	}
-
-	m_reflex.BeginGpuWork(qf.frameId, qf.inputQpc);
 
 	bool gammaActive = g_cfg.gammaLut && UploadGammaIfDirty();
 	ScalingMode scaleMode = g_cfg.scaling;
@@ -2524,20 +2957,57 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf)
 	float bloomStr = world ? g_cfg.bloomStrength : 0;
 	bool bloomFlare = g_cfg.bloomFlare;
 	float fogStr = world ? g_cfg.fogStrength : 0;
+	float sunShadowStr = world ? g_cfg.sunShadows : 0.0f;
+	float pbrStr       = world ? g_cfg.pbrRelief  : 0.0f;
+	float skyCloudStr  = world ? g_cfg.skyClouds  : 0.0f;
+	float dynLightStr  = world ? g_cfg.dynLights  : 0.0f;
 	int tonemapMode = world ? g_cfg.tonemapMode : 0;
 	float clarity = world ? g_cfg.clarity : 0;
-	bool has3dMask = world && qf.has3dMask && m_shared3dSrv[slot] && (g_cfg.depthCas || (rainFx && qf.cam.hasRoadGrid));
+	bool has3dMask = world && qf.has3dMask && m_shared3dSrv[slot] && (g_cfg.depthCas || g_cfg.brightness != 100 || ssrQuality > 0);
 	bool hasLut = world && (m_lutSrv != nullptr && m_lutSize >= 2.0f);
 	bool hasDepth = world && qf.hasDepth && (m_sharedDepthSrv[slot] != nullptr);
 
+	// Live Before/After split-screen wipe position (0..1 within active viewport, < 0 when OFF)
+	int compareMode = world ? g_cfg.compareMode : 0;
+	float compareSplitNorm = -1.0f;
+	if (compareMode == 1) {
+		compareSplitNorm = g_cfg.comparePos;
+		if (compareSplitNorm < 0.02f) compareSplitNorm = 0.02f;
+		if (compareSplitNorm > 0.98f) compareSplitNorm = 0.98f;
+	} else if (compareMode == 2) {
+		double sec = (double)GetTickCount64() * 0.001;
+		compareSplitNorm = 0.50f - 0.38f * cosf((float)fmod(sec * 1.05, 6.283185307));
+	} else if (compareMode == 3) {
+		POINT pt = {}, origin = { 0, 0 };
+		float dvpX = 0.0f, dvpY = 0.0f, dvpW = (float)m_swapW, dvpH = (float)m_swapH;
+		ComputeDisplayViewport(m_gameW, m_gameH, m_swapW, m_swapH, scaleMode, dvpX, dvpY, dvpW, dvpH);
+		if (m_hwnd && dvpW > 1.0f && GetCursorPos(&pt) && ClientToScreen(m_hwnd, &origin)) {
+			float norm = ((float)(pt.x - origin.x) - dvpX) / dvpW;
+			if (norm < 0.03f) norm = 0.03f;
+			if (norm > 0.97f) norm = 0.97f;
+			compareSplitNorm = norm;
+		} else {
+			compareSplitNorm = g_cfg.comparePos;
+		}
+	}
+
+	bool wantWorldLight = (sunShadowStr > 0.001f || pbrStr > 0.001f || skyCloudStr > 0.001f || dynLightStr > 0.001f) &&
+	                      hasDepth && qf.cam.hasViewProj && (m_worldLightPS != nullptr);
 	bool wantAo    = (aoQuality > 0 && hasDepth && m_aoPS != nullptr);
 	bool wantSsr   = (ssrQuality > 0 && hasDepth && qf.cam.hasViewProj && !qf.cam.inInterior && m_ssrPS != nullptr);
 	bool wantSsgi  = (giStr > 0.001f && hasDepth && m_ssgiPS != nullptr);
 	bool wantTaa   = (aaQuality >= 3 && hasDepth && qf.cam.hasViewProj && m_taaPS != nullptr);
 	bool wantBloom = (bloomStr > 0.001f && m_bloomPrePS != nullptr);
-	bool wantDepthPyr = wantAo || wantSsr || wantSsgi || wantTaa;
+	bool wantDepthPyr = wantWorldLight || wantAo || wantSsr || wantSsgi || wantTaa;
 
 	bool depthPyrReady = wantDepthPyr && BuildDepthPyramid(slot, qf.cam);
+
+	bool hasWorldLight = false;
+	if (wantWorldLight && depthPyrReady) {
+		hasWorldLight = RenderWorldLighting(slot, has3dMask, sunShadowStr, pbrStr, skyCloudStr, dynLightStr, compareSplitNorm, qf.cam);
+	}
+	m_activeFullSrv = hasWorldLight ? m_litFullSrv : m_sharedSrv[slot];
+	m_active3dSrv   = hasWorldLight ? m_lit3dSrv   : m_shared3dSrv[slot];
 
 	// Compute shared exact 64-bit currClip -> prevClip reprojection matrix ONCE for Temporal XeGTAO, SSGI & SMAA T2x
 	double currVP[16] = {};
@@ -2611,9 +3081,9 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf)
 		RenderBloom(slot, has3dMask, bloomFlare);
 	bool hasBloom = wantBloom && (m_bloomUpSrv[0] != nullptr);
 
-	// Screen raindrops intensity: strictly in real outdoor rain, attenuated gently when looking straight down
+	// Screen raindrops intensity: strictly in real outdoor rain (disabled in interiors), attenuated when looking down
 	float rainDropAmt = 0.0f;
-	if (rainFx && g_cfg.rainLensDrops && !qf.cam.inInterior && !qf.cam.sheltered && qf.cam.rain > 0.08f) {
+	if (rainFx && g_cfg.rainLensDrops && !qf.cam.inInterior && qf.cam.rain > 0.08f) {
 		float pitchGate = (qf.cam.camPitchZ + 0.60f) / 0.85f;
 		if (pitchGate < 0.15f) pitchGate = 0.15f;
 		if (pitchGate > 1.0f)  pitchGate = 1.0f;
@@ -2627,36 +3097,13 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf)
 		Log("Rain: lens droplets active (depth=%d)", hasDepth);
 	}
 
-	// Live Before/After split-screen wipe position (0..1 within active viewport, < 0 when OFF)
-	int compareMode = world ? g_cfg.compareMode : 0;
-	float compareSplitNorm = -1.0f;
-	if (compareMode == 1) {
-		compareSplitNorm = g_cfg.comparePos;
-		if (compareSplitNorm < 0.02f) compareSplitNorm = 0.02f;
-		if (compareSplitNorm > 0.98f) compareSplitNorm = 0.98f;
-	} else if (compareMode == 2) {
-		// Smooth cosine ease-in-out sweep (12% <-> 88%, ~6.0s round-trip)
-		double sec = (double)GetTickCount64() * 0.001;
-		compareSplitNorm = 0.50f - 0.38f * cosf((float)fmod(sec * 1.05, 6.283185307));
-	} else if (compareMode == 3) {
-		POINT pt = {}, origin = { 0, 0 };
-		if (m_hwnd && m_swapW > 0 && GetCursorPos(&pt) && ClientToScreen(m_hwnd, &origin)) {
-			float norm = (float)(pt.x - origin.x) / (float)m_swapW;
-			if (norm < 0.03f) norm = 0.03f;
-			if (norm > 0.97f) norm = 0.97f;
-			compareSplitNorm = norm;
-		} else {
-			compareSplitNorm = g_cfg.comparePos;
-		}
-	}
 	float compareSplitPx = -1.0f;
 
 	bool is10Bit = (m_swapFormat == DXGI_FORMAT_R10G10B10A2_UNORM);
 	bool needShader = is10Bit || (m_gameW != m_swapW || m_gameH != m_swapH) ||
 	                  (sharp > 0.001f) || (fabsf(vib) > 0.001f) || (clarity > 0.001f) ||
 	                  (fogStr > 0.001f) || (tonemapMode > 0) || (compareSplitNorm >= 0.0f) ||
-	                  gammaActive || deband || hasAo || hasSsr || hasSsgi || hasRainDrops || hasBloom || hasTaa || hasSmaa || hasLut ||
-	                  (scaleMode != ScalingMode::Stretch);
+	                  gammaActive || deband || hasWorldLight || hasAo || hasSsr || hasSsgi || hasRainDrops || hasBloom || hasTaa || hasSmaa || hasLut;
 
 	if (!needShader) {
 		m_ctx->CopyResource(m_backBuffer, m_sharedTex[slot]);
@@ -2739,14 +3186,16 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf)
 			cb->camPitchZ      = qf.cam.camPitchZ;
 			cb->compareSplitPx = compareSplitPx;
 			cb->padPost3       = 0.0f;
+			memcpy(cb->radarBounds, qf.cam.radarBounds, sizeof(cb->radarBounds));
 			m_ctx->Unmap(m_postCB, 0);
 		}
 
+		const bool protectHud = has3dMask && g_cfg.depthCas && m_hudRestorePS;
 		ID3D11SamplerState *smps[2] = { m_smpLinear, m_smpPoint };
 		ID3D11ShaderResourceView *srvs[11] = {
-			m_sharedSrv[slot],
+			protectHud ? m_active3dSrv : m_activeFullSrv,
 			m_gammaSrv,
-			has3dMask ? m_shared3dSrv[slot] : nullptr,
+			has3dMask ? m_active3dSrv : nullptr,
 			hasAo ? m_aoOutputSrv : nullptr,
 			hasLut ? m_lutSrv : nullptr,
 			hasSmaa ? m_smaaWeightSrv : nullptr,
@@ -2773,11 +3222,33 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf)
 
 		ID3D11ShaderResourceView *nullSrvs[11] = {};
 		m_ctx->PSSetShaderResources(0, 11, nullSrvs);
+		if (protectHud) {
+			// Apply spatial filters to the world first. Restore pixels drawn after the 3D snapshot.
+			const bool exactHud = hudCoverage && m_hudWeightSrv[slot] && m_hudCoveragePS && m_bsHudCoverage &&
+			                      vp.Width == (float)m_gameW && vp.Height == (float)m_gameH;
+			ID3D11ShaderResourceView *hudSources[] = {
+				m_sharedSrv[slot], m_shared3dSrv[slot], exactHud ? m_hudWeightSrv[slot] : nullptr,
+			};
+			ID3D11SamplerState *sampler = (usePoint || exactHud) ? m_smpPoint : m_smpLinear;
+			m_ctx->PSSetShader(exactHud ? m_hudCoveragePS : m_hudRestorePS, nullptr, 0);
+			if (exactHud) {
+				m_ctx->OMSetBlendState(m_bsHudCoverage, nullptr, 0xFFFFFFFFu);
+				if (!m_loggedHudCoverage) {
+					m_loggedHudCoverage = true;
+					Log("Graphics: HUD coverage composition active");
+				}
+			}
+			m_ctx->PSSetSamplers(0, 1, &sampler);
+			m_ctx->PSSetShaderResources(0, _countof(hudSources), hudSources);
+			m_ctx->Draw(3, 0);
+			m_ctx->PSSetShaderResources(0, _countof(hudSources), nullSrvs);
+		}
 	}
-	if (m_slotQuery[slot])
+	if (qf.needGpuSlotFence && m_slotQuery[slot])
 		m_ctx->End(m_slotQuery[slot]);
 	// The overlay, Present and telemetry only use private D3D11 resources.
-	const bool signaledByGpu = m_queueDevice && SUCCEEDED(m_queueDevice->EnqueueSetEvent(m_slotReady[slot]));
+	const bool signaledByGpu = !qf.needGpuSlotFence ||
+	                           (m_queueDevice && SUCCEEDED(m_queueDevice->EnqueueSetEvent(m_slotReady[slot])));
 
 	if (overlay || compareSplitPx >= 0.0f)
 		RenderHudOverlay(overlay, compareSplitPx);
@@ -2785,18 +3256,29 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf)
 	m_reflex.EndGpuWork();
 	m_reflex.MarkFrame(qf.frameId, RM_RENDERSUBMIT_END);
 
-	UINT flags = m_tearingSupported ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+	const UINT syncInterval = g_cfg.vsync ? 1u : 0u;
+	UINT flags = !syncInterval && m_tearingSupported ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+	const int64_t tPres0 = prof ? ProfQpcNow() : 0;
 	m_reflex.MarkFrame(qf.frameId, RM_PRESENT_START);
-	HRESULT hr = m_swapChain->Present(0, flags);
-	if (hr == DXGI_ERROR_INVALID_CALL && flags != 0)
+	HRESULT hr = m_swapChain->Present(syncInterval, flags);
+	if (hr == DXGI_ERROR_INVALID_CALL && flags != 0) {
+		flags = 0;
 		hr = m_swapChain->Present(0, 0);
+	}
 	m_reflex.MarkFrame(qf.frameId, RM_PRESENT_END);
+	const int64_t tPres1 = prof ? ProfQpcNow() : 0;
+	if (hr == S_OK && m_lastSyncInterval != syncInterval) {
+		m_lastSyncInterval = syncInterval;
+		Log("DXGI: Present sync interval=%u tearing=%d", syncInterval, flags != 0 ? 1 : 0);
+	}
 	m_reflex.OnPresentFinished();
-	if (!signaledByGpu && m_slotQuery[slot]) {
-		BOOL done = FALSE;
-		while (m_ctx->GetData(m_slotQuery[slot], &done, sizeof(done), 0) == S_FALSE)
-			SwitchToThread();
-		if (m_queueDevice) SetEvent(m_slotReady[slot]);
+	if (qf.needGpuSlotFence && !signaledByGpu) {
+		if (m_slotQuery[slot]) {
+			BOOL done = FALSE;
+			while (m_ctx->GetData(m_slotQuery[slot], &done, sizeof(done), 0) == S_FALSE)
+				SwitchToThread();
+		}
+		if (m_queueDevice && m_slotReady[slot]) SetEvent(m_slotReady[slot]);
 	}
 
 	if ((hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) && !m_deviceLostLogged) {
@@ -2806,15 +3288,33 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf)
 
 	LARGE_INTEGER nowQpc = {};
 	QueryPerformanceCounter(&nowQpc);
+	float lastDtMs = 0.0f;
 	if (m_lastPresentQpc.QuadPart > 0 && m_qpcFreq.QuadPart > 0) {
 		float dtMs = (float)((double)(nowQpc.QuadPart - m_lastPresentQpc.QuadPart) * 1000.0 / (double)m_qpcFreq.QuadPart);
 		if (dtMs > 0.05f && dtMs < 500.0f) {
+			lastDtMs = dtMs;
 			float prev = LoadAtomicFloat(&m_emaFrameMsBits);
 			float next = (prev <= 0.01f) ? dtMs : (prev * 0.92f + dtMs * 0.08f);
 			StoreAtomicFloat(&m_emaFrameMsBits, next);
+			m_frameTimesMs[m_frameTimeIdx] = dtMs;
+			m_frameTimeIdx = (m_frameTimeIdx + 1) % kFrameHistCap;
+			if (m_frameTimeCount < kFrameHistCap) ++m_frameTimeCount;
 		}
 	}
 	m_lastPresentQpc = nowQpc;
+	if (prof) {
+		auto &ps = ProfSlot(slot);
+		ps.postMs = ProfTicksToMs(tPres0 - tPostStart);
+		ps.presMs = ProfTicksToMs(tPres1 - tPres0);
+		DXGI_FRAME_STATISTICS statistics = {};
+		if (hr == S_OK && SUCCEEDED(m_swapChain->GetFrameStatistics(&statistics))) {
+			ps.displayPresentCount = statistics.PresentCount;
+			ps.displayRefreshCount = statistics.PresentRefreshCount;
+		}
+		if (lastDtMs > 0.0f)
+			ProfOnFrameComplete(slot, qf.frameId, lastDtMs);
+		ProfResetSlotRender(slot);
+	}
 
 	if (m_reflex.Backend() == LowLatencyBackend::None && m_waitableObj)
 		WaitForSingleObjectEx(m_waitableObj, 16, TRUE);
@@ -2833,6 +3333,7 @@ DisplayTelemetry D3D11Presenter::SnapshotTelemetry(bool realBB, UINT refreshHz) 
 	t.gpuMs         = rs.gpuMs;
 	t.osQueueMs     = rs.osQueueMs;
 	t.reflexOn      = m_reflex.Active();
+	t.gameSleep     = rs.gameSleep;
 	t.iFlip         = rs.iFlip;
 	t.vrr           = rs.vrr;
 	t.tearing       = m_tearingSupported;

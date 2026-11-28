@@ -76,6 +76,7 @@ typedef NvAPI_Status(__cdecl *NvAPI_Initialize_t)();
 typedef NvAPI_Status(__cdecl *NvAPI_Unload_t)();
 typedef NvAPI_Status(__cdecl *NvAPI_D3D_SetSleepMode_t)(IUnknown *, NV_SET_SLEEP_MODE_PARAMS_V1 *);
 typedef NvAPI_Status(__cdecl *NvAPI_D3D_GetSleepStatus_t)(IUnknown *, NV_GET_SLEEP_STATUS_PARAMS_V1 *);
+typedef NvAPI_Status(__cdecl *NvAPI_D3D_Sleep_t)(IUnknown *);
 typedef NvAPI_Status(__cdecl *NvAPI_D3D_SetLatencyMarker_t)(IUnknown *, NV_LATENCY_MARKER_PARAMS_V1 *);
 typedef NvAPI_Status(__cdecl *NvAPI_D3D_GetLatency_t)(IUnknown *, NV_LATENCY_RESULT_PARAMS_V1 *);
 
@@ -83,6 +84,7 @@ NvAPI_Initialize_t           g_fnInit   = nullptr;
 NvAPI_Unload_t               g_fnUnload = nullptr;
 NvAPI_D3D_SetSleepMode_t     g_fnSetSM  = nullptr;
 NvAPI_D3D_GetSleepStatus_t   g_fnGetSS  = nullptr;
+NvAPI_D3D_Sleep_t            g_fnSleep  = nullptr;
 NvAPI_D3D_SetLatencyMarker_t g_fnMark   = nullptr;
 NvAPI_D3D_GetLatency_t       g_fnGetLat = nullptr;
 
@@ -113,12 +115,13 @@ bool NvReflex::Init(ID3D11Device *dev11, ID3D11DeviceContext *ctx11, IDXGISwapCh
 	m_swapChain2 = swapChain2;
 	m_waitableObj = waitableObj;
 	m_vendorId = vendorId;
-	m_mode = initialMode;
+	InterlockedExchange(&m_modeAtomic, (LONG)initialMode);
 	m_available = false;
 	m_backend = LowLatencyBackend::None;
 	m_verifiedLogged = false;
 	m_ullWrite = 0;
 	m_ullActiveSlot = -1;
+	m_ullLastSubmittedSlot = -1;
 	m_emaPcLat = m_emaGpu = m_emaOsQ = 0.0f;
 	InterlockedExchange(&m_presentSeq, 0);
 	m_lastWaitedSeq = 0;
@@ -155,6 +158,7 @@ bool NvReflex::InitNvidiaReflex(ReflexMode initialMode)
 	g_fnUnload = (NvAPI_Unload_t)qi(0xd22bdd7e);
 	g_fnSetSM  = (NvAPI_D3D_SetSleepMode_t)qi(0xac1ca9e0);
 	g_fnGetSS  = (NvAPI_D3D_GetSleepStatus_t)qi(0xaef96ca1);
+	g_fnSleep  = (NvAPI_D3D_Sleep_t)qi(0x852cd1d2);
 	g_fnMark   = (NvAPI_D3D_SetLatencyMarker_t)qi(0xd9984c05);
 	g_fnGetLat = (NvAPI_D3D_GetLatency_t)qi(0x1a587f9c);
 
@@ -173,22 +177,38 @@ bool NvReflex::InitNvidiaReflex(ReflexMode initialMode)
 	}
 	m_initialized = true;
 
+	const bool wantLowLat = (initialMode != ReflexMode::Off);
+	const bool useOptMarkers = wantLowLat && (g_fnSleep != nullptr);
 	NV_SET_SLEEP_MODE_PARAMS_V1 sm = {};
 	sm.version = MAKE_NVAPI_VER(NV_SET_SLEEP_MODE_PARAMS_V1, 1);
-	sm.bLowLatencyMode = (initialMode != ReflexMode::Off) ? 1 : 0;
+	sm.bLowLatencyMode = wantLowLat ? 1 : 0;
 	sm.bLowLatencyBoost = (initialMode == ReflexMode::Boost) ? 1 : 0;
-	sm.minimumIntervalUs = 0; // Never cap FPS
-	sm.bUseMarkersToOptimize = 0; // Only valid when calling NvAPI_D3D_Sleep(); otherwise stalls Present()!
+	sm.minimumIntervalUs = 0; // High-res FramePacer caps FPS right before NvAPI_D3D_Sleep() with <0.01ms jitter
+	sm.bUseMarkersToOptimize = useOptMarkers ? 1 : 0;
 
 	st = g_fnSetSM(m_dev, &sm);
 	if (st != 0) {
 		Log("NVAPI: NvAPI_D3D_SetSleepMode failed (%d) - switching to Universal DX11 Low-Latency", st);
+		if (m_initialized && g_fnUnload) {
+			g_fnUnload();
+			m_initialized = false;
+		}
+		if (m_nvapi) {
+			FreeLibrary(m_nvapi);
+			m_nvapi = nullptr;
+		}
+		g_fnInit = nullptr; g_fnUnload = nullptr; g_fnSetSM = nullptr;
+		g_fnGetSS = nullptr; g_fnSleep = nullptr; g_fnMark = nullptr; g_fnGetLat = nullptr;
 		return false;
 	}
 
+	UINT maxLat = wantLowLat ? 1u : 2u;
+	ApplyDxgiMaxLatency(maxLat);
+
 	m_backend = LowLatencyBackend::NvidiaReflex;
 	m_available = true;
-	Log("NVAPI: NVIDIA Reflex ready (mode=%s)", ReflexModeName(initialMode));
+	Log("NVAPI: NVIDIA Reflex ready (mode=%s, sleepApi=%d, optMarkers=%d, maxLat=%u)",
+	    ReflexModeName(initialMode), g_fnSleep ? 1 : 0, useOptMarkers ? 1 : 0, maxLat);
 	return true;
 }
 
@@ -263,18 +283,23 @@ void NvReflex::ReleaseUllQueries()
 
 void NvReflex::ApplyMode(ReflexMode mode)
 {
-	if (!m_available || !m_dev || mode == m_mode) return;
-	m_mode = mode;
+	if (!m_available || !m_dev || mode == GetMode()) return;
+	InterlockedExchange(&m_modeAtomic, (LONG)mode);
 
 	if (m_backend == LowLatencyBackend::NvidiaReflex && g_fnSetSM) {
+		const bool wantLowLat = (mode != ReflexMode::Off);
+		const bool useOptMarkers = wantLowLat && (g_fnSleep != nullptr);
 		NV_SET_SLEEP_MODE_PARAMS_V1 sm = {};
 		sm.version = MAKE_NVAPI_VER(NV_SET_SLEEP_MODE_PARAMS_V1, 1);
-		sm.bLowLatencyMode = (mode != ReflexMode::Off) ? 1 : 0;
+		sm.bLowLatencyMode = wantLowLat ? 1 : 0;
 		sm.bLowLatencyBoost = (mode == ReflexMode::Boost) ? 1 : 0;
 		sm.minimumIntervalUs = 0;
-		sm.bUseMarkersToOptimize = 0;
+		sm.bUseMarkersToOptimize = useOptMarkers ? 1 : 0;
 		g_fnSetSM(m_dev, &sm);
-		Log("NVAPI: NVIDIA Reflex switched to %s", ReflexModeName(mode));
+		UINT maxLat = wantLowLat ? 1u : 2u;
+		ApplyDxgiMaxLatency(maxLat);
+		Log("NVAPI: NVIDIA Reflex switched to %s (optMarkers=%d, maxLat=%u)",
+		    ReflexModeName(mode), useOptMarkers ? 1 : 0, maxLat);
 	} else if (m_backend == LowLatencyBackend::UniversalDx11) {
 		UINT maxLat = (mode != ReflexMode::Off) ? 1u : 2u;
 		ApplyDxgiMaxLatency(maxLat);
@@ -318,6 +343,8 @@ void NvReflex::Shutdown()
 		FreeLibrary(m_nvapi);
 		m_nvapi = nullptr;
 	}
+	g_fnInit = nullptr; g_fnUnload = nullptr; g_fnSetSM = nullptr;
+	g_fnGetSS = nullptr; g_fnSleep = nullptr; g_fnMark = nullptr; g_fnGetLat = nullptr;
 }
 
 uint64_t NvReflex::NextFrameId()
@@ -339,28 +366,36 @@ void NvReflex::MarkFrame(uint64_t frameId, ReflexMarker type)
 	}
 }
 
-int64_t NvReflex::PreInputSync()
+int64_t NvReflex::PreInputSync(bool allowSleep)
 {
-	// On AMD/Intel (UniversalDx11), synchronize on GPU completion + DXGI waitable object
-	// RIGHT BEFORE the game samples mouse/keyboard input (CGame::Process), matching the exact
-	// pre-input sleep architecture of NVIDIA Reflex, AMD Anti-Lag 2, and Intel XeLL:
-	// - When CPU-bound: GPU is already done -> returns in ~0.001 ms (0 FPS loss).
-	// - When GPU-bound: pauses CPU right before input read until GPU finishes the in-flight frame,
-	//   draining the render queue to 0 frames (cutting GPU-bound PC latency by ~45-55%).
-	if (m_available && m_backend == LowLatencyBackend::UniversalDx11 && m_mode != ReflexMode::Off) {
-		LONG curSeq = InterlockedCompareExchange(&m_presentSeq, 0, 0);
-		if (curSeq != m_lastWaitedSeq) {
-			m_lastWaitedSeq = curSeq;
-			if (m_gpuDoneEvent)
-				WaitForSingleObject(m_gpuDoneEvent, 16);
-			if (m_waitableObj)
-				WaitForSingleObjectEx(m_waitableObj, 16, TRUE);
+	// Synchronize RIGHT BEFORE GTA SA samples keyboard/mouse (CGame::Process -> CPad::UpdatePads):
+	// - NVIDIA Reflex: calls NvAPI_D3D_Sleep() with bUseMarkersToOptimize=1 so the driver wakes
+	//   the main thread just-in-time for the GPU, collapsing OS/GPU render queues to ~0 frames.
+	// - AMD/Intel (UniversalDx11): waits for GPU completion + DXGI waitable latency object.
+	if (m_available && GetMode() != ReflexMode::Off && allowSleep) {
+		if (m_backend == LowLatencyBackend::NvidiaReflex) {
+			if (g_fnSleep && m_dev)
+				g_fnSleep(m_dev);
+		} else if (m_backend == LowLatencyBackend::UniversalDx11) {
+			LONG curSeq = InterlockedCompareExchange(&m_presentSeq, 0, 0);
+			if (curSeq != m_lastWaitedSeq) {
+				m_lastWaitedSeq = curSeq;
+				if (m_gpuDoneEvent)
+					WaitForSingleObject(m_gpuDoneEvent, 16);
+				if (m_waitableObj)
+					WaitForSingleObject(m_waitableObj, 16);
+			}
 		}
 	}
 
 	int64_t qpc = QueryQpcNow();
 	InterlockedExchange64(&m_curInputQpc, qpc);
 	return qpc;
+}
+
+bool NvReflex::HasNvidiaSleepApi() const
+{
+	return m_available && m_backend == LowLatencyBackend::NvidiaReflex && g_fnSleep != nullptr;
 }
 
 int64_t NvReflex::CurrentInputSampleQpc() const
@@ -371,6 +406,7 @@ int64_t NvReflex::CurrentInputSampleQpc() const
 void NvReflex::BeginGpuWork(uint64_t frameId, int64_t inputSampleQpc)
 {
 	m_ullActiveSlot = -1;
+	m_ullLastSubmittedSlot = -1;
 	if (!m_available || m_backend != LowLatencyBackend::UniversalDx11 || !m_ullQueriesReady || !m_ctx)
 		return;
 
@@ -397,6 +433,7 @@ void NvReflex::EndGpuWork()
 	m_ctx->End(m_ull[idx].disjoint);
 	m_ctx->End(m_ull[idx].doneEv);
 	m_ull[idx].inFlight = true;
+	m_ullLastSubmittedSlot = idx;
 	m_ullWrite = (idx + 1) % kUllSlots;
 	m_ullActiveSlot = -1;
 }
@@ -406,26 +443,29 @@ void NvReflex::OnPresentFinished()
 	if (m_backend != LowLatencyBackend::UniversalDx11)
 		return;
 
-	if (m_mode != ReflexMode::Off && m_ullQueriesReady && m_ctx) {
-		int lastSlot = (m_ullWrite + kUllSlots - 1) % kUllSlots;
-		auto &s = m_ull[lastSlot];
+	const ReflexMode mode = GetMode();
+	if (mode != ReflexMode::Off && m_ullQueriesReady && m_ctx && m_ullLastSubmittedSlot >= 0) {
+		auto &s = m_ull[m_ullLastSubmittedSlot];
 		if (s.inFlight && s.doneEv) {
 			if (m_gpuDoneEvent)
 				ResetEvent(m_gpuDoneEvent);
 			InterlockedIncrement(&m_presentSeq);
 
-			// Wait on the D3D11 thread for GPU completion of the just-presented frame (zero queue buildup).
-			// In Boost mode, spin with YieldProcessor for sub-0.02ms wakeup; in On mode, yield cleanly.
+			// Wait on the D3D11 thread for GPU completion of the just-presented frame (zero queue buildup)
+			// using brief spin backoff then SwitchToThread() so we never burn 100% CPU starving game/audio threads.
 			m_ctx->Flush();
 			BOOL done = FALSE;
 			int64_t deadline = QueryQpcNow() + (m_qpcFreq.QuadPart * 16) / 1000;
+			int spinCount = 0;
 			while (m_ctx->GetData(s.doneEv, &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || !done) {
 				if (QueryQpcNow() >= deadline)
 					break;
-				if (m_mode == ReflexMode::Boost)
+				if (mode == ReflexMode::Boost && spinCount < 64) {
+					++spinCount;
 					YieldProcessor();
-				else
+				} else {
 					SwitchToThread();
+				}
 			}
 			if (m_gpuDoneEvent)
 				SetEvent(m_gpuDoneEvent);
@@ -437,7 +477,7 @@ void NvReflex::OnPresentFinished()
 		SetEvent(m_gpuDoneEvent);
 	InterlockedIncrement(&m_presentSeq);
 	// Keep DXGI waitable semaphore drained non-blockingly when ULL is switched OFF
-	if (m_mode == ReflexMode::Off && m_waitableObj)
+	if (mode == ReflexMode::Off && m_waitableObj)
 		WaitForSingleObject(m_waitableObj, 0);
 }
 
@@ -494,7 +534,7 @@ void NvReflex::PollUllTelemetry()
 		m_stats.pcLatMs   = m_emaPcLat;
 		m_stats.gpuMs     = m_emaGpu;
 		m_stats.osQueueMs = m_emaOsQ;
-		m_stats.lowLat    = (m_mode != ReflexMode::Off);
+		m_stats.lowLat    = (GetMode() != ReflexMode::Off);
 		m_stats.valid     = true;
 		ReleaseSRWLockExclusive(&m_statsLock);
 	}
@@ -502,8 +542,9 @@ void NvReflex::PollUllTelemetry()
 	uint64_t fid = (uint64_t)InterlockedCompareExchange64(&m_frameId, 0, 0);
 	if (!m_verifiedLogged && fid >= 180 && m_emaPcLat > 0.01f) {
 		m_verifiedLogged = true;
+		const ReflexMode mode = GetMode();
 		Log("LowLatency: %s ULL-DX11 verified (mode=%s, MaxLat=%u | pcLat=%.2fms, osQueue=%.2fms, gpu=%.2fms)",
-		    VendorLabel(m_vendorId), ReflexModeName(m_mode), (m_mode != ReflexMode::Off) ? 1u : 2u,
+		    VendorLabel(m_vendorId), ReflexModeName(mode), (mode != ReflexMode::Off) ? 1u : 2u,
 		    m_emaPcLat, m_emaOsQ, m_emaGpu);
 	}
 }
@@ -538,8 +579,11 @@ void NvReflex::PollTelemetry()
 		if (g_fnGetLat(m_dev, &res) == 0) {
 			for (int i = 48; i < 64; ++i) {
 				const auto &r = res.frameReport[i];
-				if (r.frameID == 0 || r.simStartTime == 0 || r.gpuRenderEndTime <= r.simStartTime) continue;
-				double pc = (double)(r.gpuRenderEndTime - r.simStartTime) * 0.001;
+				// Measure true Input-to-Render PC Latency from inputSampleTime when available
+				const NvU64 startUs = (r.inputSampleTime > 0 && r.gpuRenderEndTime > r.inputSampleTime)
+				                    ? r.inputSampleTime : r.simStartTime;
+				if (r.frameID == 0 || startUs == 0 || r.gpuRenderEndTime <= startUs) continue;
+				double pc = (double)(r.gpuRenderEndTime - startUs) * 0.001;
 				if (pc > 500.0) continue;
 				pcMs  += pc;
 				gpuMs += (double)r.gpuActiveRenderTimeUs * 0.001;
@@ -553,10 +597,12 @@ void NvReflex::PollTelemetry()
 	if (gotSS || n > 0) {
 		AcquireSRWLockExclusive(&m_statsLock);
 		if (gotSS) {
-			m_stats.lowLat = (ss.bLowLatencyMode != 0);
-			m_stats.iFlip  = (ss.bFullscreenIFlip != 0);
-			m_stats.vrr    = (ss.bFsVrr != 0);
-			m_stats.valid  = true;
+			m_stats.lowLat          = (ss.bLowLatencyMode != 0);
+			m_stats.gameSleep       = (ss.bUseGameSleep != 0);
+			m_stats.sleepIntervalUs = ss.sleepIntervalUs;
+			m_stats.iFlip           = (ss.bFullscreenIFlip != 0);
+			m_stats.vrr             = (ss.bFsVrr != 0);
+			m_stats.valid           = true;
 		}
 		if (n > 0) {
 			m_stats.pcLatMs   = (float)(pcMs / n);
@@ -569,12 +615,12 @@ void NvReflex::PollTelemetry()
 	if (!m_verifiedLogged && fid >= 180) {
 		m_verifiedLogged = true;
 		if (gotSS && n > 0) {
-			Log("NVAPI: verified (lowLat=%u, iFlip=%u, fsVrr=%u, cplVsync=%u | pcLat=%.2fms, osQueue=%.2fms, gpu=%.2fms)",
-			    ss.bLowLatencyMode, ss.bFullscreenIFlip, ss.bFsVrr, ss.bCplVsyncOn,
+			Log("NVAPI: verified (lowLat=%u, gameSleep=%u, sleepUs=%u, iFlip=%u, fsVrr=%u, cplVsync=%u | pcLat=%.2fms, osQueue=%.2fms, gpu=%.2fms)",
+			    ss.bLowLatencyMode, ss.bUseGameSleep, ss.sleepIntervalUs, ss.bFullscreenIFlip, ss.bFsVrr, ss.bCplVsyncOn,
 			    pcMs / n, osqMs / n, gpuMs / n);
 		} else if (gotSS) {
-			Log("NVAPI: verified (lowLat=%u, iFlip=%u, fsVrr=%u, cplVsync=%u)",
-			    ss.bLowLatencyMode, ss.bFullscreenIFlip, ss.bFsVrr, ss.bCplVsyncOn);
+			Log("NVAPI: verified (lowLat=%u, gameSleep=%u, sleepUs=%u, iFlip=%u, fsVrr=%u, cplVsync=%u)",
+			    ss.bLowLatencyMode, ss.bUseGameSleep, ss.sleepIntervalUs, ss.bFullscreenIFlip, ss.bFsVrr, ss.bCplVsyncOn);
 		}
 	}
 }
@@ -606,6 +652,6 @@ const char *NvReflex::ShortHudTag() const
 		return rs.iFlip ? "IFLIP" : "FLIP";
 	}
 	if (m_backend == LowLatencyBackend::UniversalDx11)
-		return (m_mode != ReflexMode::Off) ? "ULL" : "FLIP";
+		return (GetMode() != ReflexMode::Off) ? "ULL" : "FLIP";
 	return "FLIP";
 }

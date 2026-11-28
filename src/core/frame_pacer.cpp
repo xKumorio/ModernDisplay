@@ -1,5 +1,6 @@
 // ModernDisplay - Copyright (c) 2026 Softik Inquisitor (https://vk.ru/miurawr). All rights reserved.
 #include "frame_pacer.h"
+#include "config.h"
 
 #include <intrin.h>
 #include <math.h>
@@ -57,9 +58,9 @@ void FramePacer::Pace(double targetFps)
 		return;
 	}
 
-	// If a frame hitch exceeded 2 intervals, snap forward cleanly so we never burst-replay frames.
+	// If a frame hitch exceeded 1 interval, snap forward cleanly so we never burst-replay frames.
 	if (now.QuadPart >= m_nextDeadline) {
-		if (now.QuadPart - m_nextDeadline > intervalTicks * 2)
+		if (now.QuadPart - m_nextDeadline >= intervalTicks)
 			m_nextDeadline = now.QuadPart + intervalTicks;
 		else
 			m_nextDeadline += intervalTicks;
@@ -78,8 +79,10 @@ void FramePacer::Pace(double targetFps)
 			if (due100ns < -1000) {
 				LARGE_INTEGER li = {};
 				li.QuadPart = due100ns;
+				DWORD waitMs = (DWORD)(sleepSec * 1000.0) + 50u;
+				if (waitMs < 50u) waitMs = 50u;
 				if (SetWaitableTimer(m_timer, &li, 0, nullptr, nullptr, FALSE))
-					WaitForSingleObject(m_timer, 100);
+					WaitForSingleObject(m_timer, waitMs);
 			}
 		}
 	}
@@ -96,4 +99,20 @@ void FramePacer::Pace(double targetFps)
 	m_nextDeadline += intervalTicks;
 	if (now.QuadPart - m_nextDeadline > intervalTicks)
 		m_nextDeadline = now.QuadPart + intervalTicks;
+}
+bool IsPresentationForeground(HWND gameWindow)
+{
+	if (!gameWindow) return false;
+	const HWND foreground = GetForegroundWindow();
+	return foreground && (foreground == gameWindow ||
+	       GetAncestor(foreground, GA_ROOTOWNER) == gameWindow);
+}
+
+double PresentationFpsLimit(UINT refreshHz, bool background)
+{
+	if (background && g_cfg.bgFpsLimit > 0) return g_cfg.bgFpsLimit;
+	if (g_cfg.vsync && (g_cfg.fpsLimit <= 0 ||
+	                   (refreshHz && static_cast<UINT>(g_cfg.fpsLimit) >= refreshHz))) return 0.0;
+	if (g_cfg.fpsLimit < 0) return refreshHz > 40 ? refreshHz - 3 : 60.0;
+	return g_cfg.fpsLimit;
 }

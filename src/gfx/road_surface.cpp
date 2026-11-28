@@ -28,6 +28,12 @@ float SampleHeight(float x, float y, float z, bool &groundKnown)
 	using ProcessVerticalLine = bool(__cdecl *)(const Point3 &, float, CollisionPoint &, void *&,
 	                                            bool, bool, bool, bool, bool, bool, void *);
 	constexpr uintptr_t kProcessVerticalLine = 0x5674E0;
+	auto classify = [](bool found, const CollisionPoint &h, float startZ, bool &known) -> float {
+		known = found && std::isfinite(h.point.z) && h.point.z < startZ - 0.03f;
+		if (known && IsPavedSurface(h.surfaceB[0]) && h.normal.z > 0.72f)
+			return h.point.z + (h.surfaceB[0] == 0 ? kUnknownMaterialOffset : 0.0f);
+		return kNoRoadHeight;
+	};
 	Point3 start = { x, y, z + 2.0f };
 	CollisionPoint hit = {};
 	void *entity = nullptr;
@@ -35,10 +41,32 @@ float SampleHeight(float x, float y, float z, bool &groundKnown)
 	__try {
 		const auto trace = reinterpret_cast<ProcessVerticalLine>(kProcessVerticalLine);
 		const bool found = trace(start, z - 20.0f, hit, entity, true, false, false, false, false, false, nullptr);
-		groundKnown = found && std::isfinite(hit.point.z) && hit.point.z < start.z - 0.03f;
-		if (groundKnown && IsPavedSurface(hit.surfaceB[0]) && hit.normal.z > 0.72f) {
-			return hit.point.z + (hit.surfaceB[0] == 0 ? kUnknownMaterialOffset : 0.0f);
+		bool firstKnown = false;
+		const float firstHeight = classify(found, hit, start.z, firstKnown);
+		// Under a low bridge/overpass/canopy, start.z (z + 2m) may land above or inside the overhead deck.
+		// Probe again from under the deck (at most camera height z) so roads beneath bridges keep puddles,
+		// while falling back to firstHeight for genuine uphill roads ahead of the camera.
+		if (!firstKnown || hit.point.z > z - 0.35f) {
+			const float lowerZ = (found && std::isfinite(hit.point.z) && hit.point.z - 0.5f < z)
+			                     ? (hit.point.z - 0.5f) : z;
+			Point3 lowerStart = { x, y, lowerZ };
+			CollisionPoint lowerHit = {};
+			void *lowerEntity = nullptr;
+			const bool lowerFound = trace(lowerStart, z - 20.0f, lowerHit, lowerEntity,
+			                              true, false, false, false, false, false, nullptr);
+			bool lowerKnown = false;
+			const float lowerHeight = classify(lowerFound, lowerHit, lowerStart.z, lowerKnown);
+			if (lowerHeight != kNoRoadHeight) {
+				groundKnown = true;
+				return lowerHeight;
+			}
+			if (!firstKnown && lowerKnown) {
+				groundKnown = true;
+				return kNoRoadHeight;
+			}
 		}
+		groundKnown = firstKnown;
+		return firstHeight;
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
 	return kNoRoadHeight;

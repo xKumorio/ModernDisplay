@@ -16,6 +16,11 @@ void ComputeDisplayViewport(UINT gameW, UINT gameH, UINT swapW, UINT swapH, Scal
                             float &vpX, float &vpY, float &vpW, float &vpH,
                             bool *usePointOut = nullptr, bool *needBarsOut = nullptr);
 
+struct WorldPointLight {
+	float posRad[4] = {}; // xyz = world position, w = range
+	float colInt[4] = {}; // rgb = color, w = intensity/type
+};
+
 struct FrameCameraParams {
 	float nearZ         = 0.9f;
 	float farZ          = 1000.0f;
@@ -29,39 +34,64 @@ struct FrameCameraParams {
 	float rain          = 0.0f;   // CWeather::Rain (0..1)
 	float wetRoads      = 0.0f;   // CWeather::WetRoads (0..1)
 	float weatherFog    = 0.0f;   // CWeather::Foggyness (0..1)
+	float clockHours    = 12.0f;
+	float cloudCoverage = 0.35f;  // CWeather::CloudCoverage (0..1)
 	float fogStart      = 10.0f;  // CTimeCycle::m_CurrentColours.m_fFogStart
 	float skyTop[3]     = { 0.45f, 0.65f, 0.90f };
 	float skyBot[3]     = { 0.72f, 0.84f, 0.95f };
+	float sunColor[3]   = { 1.00f, 0.94f, 0.84f };
 	float sunDirWorld[3]= { 0.3f, 0.5f, 0.8f };
 	float camPitchZ     = 0.0f;   // Camera forward world Z (-1=down, 0=horizon, +1=up)
 	bool  inInterior    = false;  // CGame::currArea != 0
-	bool  sheltered     = false;
 	bool  hasRoadGrid   = false;
 	float actorCrop[4] = {}; // screen UV origin and extent of reflected player
 	float actorGround[4] = {}; // player XYZ and reflecting plane Z
+	float radarBounds[4] = {};
+	uint32_t        pointLightCount = 0;
+	WorldPointLight pointLights[16] = {};
 };
 
 class D3D11Presenter {
 public:
 	static constexpr int kNumSlots = 2;
+	using PrePresentFn   = bool (*)(void *user, int slot, ID3D11DeviceContext *ctx);
+	using RenderThreadFn = void (*)(void *user, ID3D11DeviceContext *ctx);
 
 	bool Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, bool hasLuid);
 	void Shutdown();
+
+	ID3D11Device *Device() const { return m_dev; }
 
 	bool BindSharedTextures(const HANDLE colorHandles[kNumSlots],
 	                        const HANDLE world3dHandles[kNumSlots],
 	                        const HANDLE depthHandles[kNumSlots], const HANDLE actorHandles[kNumSlots],
 	                        UINT gameW, UINT gameH);
+	bool BindNativeTextures(ID3D11Texture2D *const colorTex[kNumSlots],
+	                        ID3D11ShaderResourceView *const colorSrv[kNumSlots],
+	                        ID3D11Texture2D *const world3dTex[kNumSlots],
+	                        ID3D11ShaderResourceView *const world3dSrv[kNumSlots],
+	                        ID3D11Texture2D *const depthTex[kNumSlots],
+	                        ID3D11ShaderResourceView *const depthSrv[kNumSlots],
+	                        ID3D11Texture2D *const actorTex[kNumSlots],
+	                        ID3D11ShaderResourceView *const actorSrv[kNumSlots],
+	                        ID3D11ShaderResourceView *const hudWeightSrv[kNumSlots],
+	                        UINT gameW, UINT gameH);
 	void UnbindSharedTextures();
 	bool ResizeSwapChain(UINT swapW, UINT swapH);
+	void UpdateSwapFormatIfChanged();
 
 	// Thread-safe ping-pong submission (async when g_cfg.asyncPresent is enabled)
 	void WaitForSlot(int slot);
+	void WaitForSlotCpu(int slot);
+	void WaitSubmitIdle();
 	bool CanShareRenderTargets() const;
 	RoadSurfaceGrid &RoadGridForSlot(int slot) { return m_roadGrids[slot]; }
 	void SubmitFrame(int slot, uint64_t frameId, bool async, bool isMinimized = false,
 	                 int64_t inputSampleQpc = 0, bool has3dMask = false, bool hasDepth = false,
-	                 const FrameCameraParams *cam = nullptr, bool frontEnd = false);
+	                 const FrameCameraParams *cam = nullptr, bool frontEnd = false,
+	                 PrePresentFn prePresent = nullptr, void *prePresentUser = nullptr,
+	                 bool needGpuSlotFence = true);
+	void RunOnRenderThread(RenderThreadFn fn, void *user);
 	void DrainAsync();
 
 	void SetGammaRamp(const D3DGAMMARAMP &ramp);
@@ -79,12 +109,16 @@ private:
 		bool              has3dMask = false;
 		bool              hasDepth = false;
 		bool              frontEnd = false;
+		bool              skipPresent = false;
+		bool              needGpuSlotFence = true;
+		PrePresentFn      prePresent = nullptr;
+		void             *prePresentUser = nullptr;
 		FrameCameraParams cam = {};
 	};
 
 	static DWORD WINAPI PresentThreadProc(LPVOID param);
 	void ThreadLoop();
-	void PresentSlotOnD3D11(const QueuedFrame &qf);
+	void PresentSlotOnD3D11(const QueuedFrame &qf, bool hudCoverage);
 
 	bool CreatePostPipeline();
 	bool CreateAoPipeline();
@@ -115,9 +149,13 @@ private:
 	bool EnsureSmaaTargets(UINT w, UINT h);
 	void ReleaseSmaaTargets();
 	void RenderSmaa(int slot, int quality, bool use3dTex, bool hasDepth, ID3D11ShaderResourceView *aoSrv, const FrameCameraParams &cam);
+	bool CreateWorldLightingPipeline();
+	bool EnsureWorldLightingTargets(UINT w, UINT h);
+	void ReleaseWorldLightingTargets();
+	bool RenderWorldLighting(int slot, bool use3dTex, float sunShadowStr, float pbrStr, float skyCloudStr,
+	                         float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam);
 	void WarmupPipelines();
 	void UpdateLutIfChanged();
-	void UpdateSwapFormatIfChanged();
 	bool CreateHudPipeline();
 	bool AcquireBackBuffer();
 	void ReleaseBackBuffer();
@@ -140,14 +178,34 @@ private:
 	ID3D11ShaderResourceView *m_sharedSrv[kNumSlots] = {};
 	ID3D11Texture2D          *m_shared3dTex[kNumSlots] = {};
 	ID3D11ShaderResourceView *m_shared3dSrv[kNumSlots] = {};
+	ID3D11ShaderResourceView *m_hudWeightSrv[kNumSlots] = {};
 	ID3D11Texture2D          *m_actorTex[kNumSlots] = {};
 	ID3D11ShaderResourceView *m_actorSrv[kNumSlots] = {};
 	ID3D11Texture2D          *m_sharedDepthTex[kNumSlots] = {};
 	ID3D11ShaderResourceView *m_sharedDepthSrv[kNumSlots] = {};
+	ID3D11ShaderResourceView *m_activeFullSrv = nullptr;
+	ID3D11ShaderResourceView *m_active3dSrv = nullptr;
+
+	// World Lighting & Atmosphere pass (Screen-Space Sun Shadows + Procedural PBR + Physical Sky/Clouds + Deferred Point Lights)
+	ID3D11PixelShader        *m_worldLightPS = nullptr;
+	ID3D11ShaderResourceView *m_skyLayersSrv = nullptr;
+	ID3D11Buffer             *m_worldLightCB = nullptr;
+	ID3D11Texture2D          *m_litFullTex = nullptr;
+	ID3D11RenderTargetView   *m_litFullRtv = nullptr;
+	ID3D11ShaderResourceView *m_litFullSrv = nullptr;
+	ID3D11Texture2D          *m_lit3dTex = nullptr;
+	ID3D11RenderTargetView   *m_lit3dRtv = nullptr;
+	ID3D11ShaderResourceView *m_lit3dSrv = nullptr;
+	UINT                      m_litW = 0;
+	UINT                      m_litH = 0;
 
 	// Post-processing pipeline (Catmull-Rom SSAA + XeGTAO + 3D-Aware CAS + 3D LUT + Deband + Vibrance + Gamma LUT)
 	ID3D11VertexShader       *m_blitVS = nullptr;
 	ID3D11PixelShader        *m_postPS = nullptr;
+	ID3D11PixelShader        *m_hudRestorePS = nullptr;
+	ID3D11PixelShader        *m_hudCoveragePS = nullptr;
+	bool                      m_loggedHudCoverage = false;
+	UINT                      m_lastSyncInterval = UINT_MAX;
 	ID3D11Buffer             *m_postCB = nullptr;
 	ID3D11SamplerState       *m_smpLinear = nullptr;
 	ID3D11SamplerState       *m_smpPoint = nullptr;
@@ -155,6 +213,7 @@ private:
 	ID3D11RasterizerState    *m_rsNoCull = nullptr;
 	ID3D11BlendState         *m_bsOpaque = nullptr;
 	ID3D11BlendState         *m_bsAlpha = nullptr;
+	ID3D11BlendState         *m_bsHudCoverage = nullptr;
 	ID3D11DepthStencilState  *m_dsOff = nullptr;
 	ID3D11Texture1D          *m_gammaTex = nullptr;
 	ID3D11ShaderResourceView *m_gammaSrv = nullptr;
@@ -296,6 +355,7 @@ private:
 	ID3D11ShaderResourceView *m_lutSrv = nullptr;
 	float                     m_lutSize = 0.0f;
 	std::string               m_loadedLutName;
+	int                       m_loadedBrightness = 100;
 
 	// Minimal bare-typography telemetry overlay (zero box/card chrome)
 	ID3D11VertexShader       *m_hudVS = nullptr;
@@ -328,12 +388,19 @@ private:
 	HANDLE                    m_slotReady[kNumSlots] = {};
 	QueuedFrame               m_queued = {};
 	bool                      m_inFlight = false;
+	RenderThreadFn            m_syncFn = nullptr;
+	void                     *m_syncUser = nullptr;
+	bool                      m_syncPending = false;
 
 	// Timing & telemetry
+	static constexpr int      kFrameHistCap = 256;
 	NvReflex                  m_reflex;
 	LARGE_INTEGER             m_qpcFreq = {};
 	LARGE_INTEGER             m_lastPresentQpc = {};
 	volatile LONG             m_emaFrameMsBits = 0;
+	float                     m_frameTimesMs[kFrameHistCap] = {};
+	int                       m_frameTimeIdx = 0;
+	int                       m_frameTimeCount = 0;
 	LONG                      m_appliedCfgSeq = 0;
 	UINT                      m_swapW = 0;
 	UINT                      m_swapH = 0;

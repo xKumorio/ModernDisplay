@@ -30,5 +30,11 @@ float main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float4 newZ = linearDepth.GatherRed(pointSampler, uv);
     float center = linearDepth.SampleLevel(pointSampler, uv, 0);
     if (any(abs(oldZ-predicted) > tolerance) || any(abs(newZ-center) > tolerance)) discard;
-    return prevAo.SampleLevel(pointSampler, prevUV, 0);
+    // Gather order is lower-left, lower-right, upper-right, upper-left.
+    float4 taps = prevAo.GatherRed(pointSampler, prevUV);
+    float lo = min(min(taps.x, taps.y), min(taps.z, taps.w));
+    float hi = max(max(taps.x, taps.y), max(taps.z, taps.w));
+    if (hi - lo > 0.10) discard;
+    float2 f = frac(prevUV / invSize - 0.5);
+    return lerp(lerp(taps.w, taps.z, f.x), lerp(taps.x, taps.y, f.x), f.y);
 }

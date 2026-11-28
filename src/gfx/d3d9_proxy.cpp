@@ -1,12 +1,15 @@
 // ModernDisplay - Copyright (c) 2026 Softik Inquisitor (https://vk.ru/miurawr). All rights reserved.
 #include "d3d9_proxy.h"
 #include "d3d11_presenter.h"
+#include "d3d11_backend/d3d11_device9.h"
 #include "async_screenshot.h"
 #include "blit_bc.h"
 #include "managed_resources.h"
 #include "rain_lighting.h"
 #include "player_reflection.h"
 #include "../core/frame_pacer.h"
+#include "../core/profiler.h"
+#include "../core/profiler_stack.h"
 #include "../core/log.h"
 #include "../core/patch.h"
 #include "../core/samp.h"
@@ -115,12 +118,19 @@ class ProxyDirect3DDevice9;
 static ProxyDirect3DDevice9 *g_activeDev = nullptr;
 static SetCursorPos_t        g_rawSetCursorPos = nullptr;
 static GetClientRect_t       g_rawGetClientRect = nullptr;
+static ScreenToClient_t      g_rawScreenToClient = nullptr;
+static ClientToScreen_t      g_rawClientToScreen = nullptr;
 static WNDPROC               g_savedWndProc = nullptr;
 static bool                  g_savedWndUnicode = false;
 
 static inline BOOL GetRealClientRect(HWND hwnd, LPRECT rc)
 {
 	return g_rawGetClientRect ? g_rawGetClientRect(hwnd, rc) : GetClientRect(hwnd, rc);
+}
+
+static inline BOOL RealClientToScreen(HWND hwnd, LPPOINT pt)
+{
+	return g_rawClientToScreen ? g_rawClientToScreen(hwnd, pt) : ClientToScreen(hwnd, pt);
 }
 
 typedef HRESULT(STDMETHODCALLTYPE *D3D9Present_t)(IDirect3DDevice9 *, CONST RECT *, CONST RECT *, HWND, CONST RGNDATA *);
@@ -442,8 +452,10 @@ public:
 		m_logicalBaseH = baseH;
 
 		UINT gameW = baseW, gameH = baseH;
-		if (!m_pendingForceWindowed)
-			ComputeScaledGameSize(baseW, baseH, gameW, gameH);
+		if (!m_pendingForceWindowed) {
+			UseNativeOutputSize(m_borderless, swapW, swapH, gameW, gameH);
+			ComputeScaledGameSize(gameW, gameH, gameW, gameH);
+		}
 		m_pp.BackBufferWidth  = gameW;
 		m_pp.BackBufferHeight = gameH;
 
@@ -466,7 +478,8 @@ public:
 		m_lastWinSyncTick = GetTickCount();
 		if (m_isForeground)
 			m_everActivated = true;
-		m_curFrameId = m_presenter.Reflex().NextFrameId();
+		m_curFrameId = 0;
+		m_hasPresented = false;
 		Log("Bridge: ready (mode=%s, game %ux%u, swap %ux%u @ %uHz, MSAA=%d, intz=%d, realBB=%d)",
 			m_borderless ? "borderless" : "windowed", gameW, gameH, swapW, swapH,
 			m_refreshHz, (int)m_pp.MultiSampleType,
@@ -603,26 +616,48 @@ public:
 	bool IsDeactivating() const { return m_deactivating; }
 	bool UsesRealSwapchain() const { return m_realUsesSwapchain; }
 	UINT RefreshHz() const { return m_refreshHz; }
+	double ComputeTargetFps() const
+	{
+		const bool background = g_cfg.bgFpsLimit > 0 &&
+		    (IsIconic(m_gameHwnd) || (m_everActivated && !IsPresentationForeground(m_gameHwnd)));
+		return PresentationFpsLimit(m_refreshHz, background);
+	}
 	void MarkInputSampled()
 	{
+		if (m_inputSampledThisFrame) return;
 		m_inputSampledThisFrame = true;
-		m_curInputQpc = m_presenter.Reflex().PreInputSync();
+		// Cap FPS with high-res FramePacer FIRST, then run Reflex Sleep / ULL waitable sync
+		// right before sampling input so FramePacer never fights NvAPI_D3D_Sleep's wakeup phase.
+		if (!g_cfg.asyncPresent && m_presenter.Reflex().Active() && !m_isMinimized && m_hasPresented)
+			m_presenter.WaitSubmitIdle();
+		m_pacer.Pace(ComputeTargetFps());
+		m_presenter.Reflex().PreInputSync(!m_isMinimized && m_hasPresented);
+		LARGE_INTEGER qpcNow = {};
+		QueryPerformanceCounter(&qpcNow);
+		m_curInputQpc = qpcNow.QuadPart;
+		m_curFrameId = m_presenter.Reflex().NextFrameId();
 		m_presenter.Reflex().MarkFrame(m_curFrameId, RM_INPUT_SAMPLE);
+		if (ProfIsActive()) ProfStackFrameBegin(m_curFrameId, qpcNow.QuadPart);
 	}
 
 	static bool WantDepthTargets()
 	{
 		return g_cfg.aoQuality > 0 || g_cfg.ssrQuality > 0 || g_cfg.giStrength > 0.001f ||
-		       g_cfg.fogStrength > 0.001f || g_cfg.aaQuality >= 3;
+		       g_cfg.fogStrength > 0.001f || g_cfg.aaQuality >= 3 ||
+		       g_cfg.sunShadows > 0.001f || g_cfg.pbrRelief > 0.001f ||
+		       g_cfg.skyClouds > 0.001f || g_cfg.dynLights > 0.001f;
 	}
 
 	static bool Want3dMaskTargets()
 	{
-		return WantRoadPuddles() || (g_cfg.depthCas && (g_cfg.aoQuality > 0 || g_cfg.aaQuality > 0 || g_cfg.ssrQuality > 0 ||
+		return g_cfg.brightness != 100 || g_cfg.ssrQuality > 0 || (g_cfg.depthCas && (g_cfg.aoQuality > 0 || g_cfg.aaQuality > 0 || g_cfg.ssrQuality > 0 ||
 		                          g_cfg.giStrength > 0.001f || g_cfg.rainFx ||
 		                          g_cfg.bloomStrength > 0.001f || g_cfg.fogStrength > 0.001f ||
+		                          g_cfg.sunShadows > 0.001f || g_cfg.pbrRelief > 0.001f ||
+		                          g_cfg.skyClouds > 0.001f || g_cfg.dynLights > 0.001f ||
 		                          g_cfg.tonemapMode > 0 || g_cfg.clarity > 0.001f ||
-		                          g_cfg.sharpness > 0.001f || g_cfg.lutName[0] != 0));
+		                          g_cfg.sharpness > 0.001f || fabsf(g_cfg.vibrance) > 0.001f ||
+		                          g_cfg.deband || g_cfg.lutName[0] != 0));
 	}
 
 	static bool WantRoadPuddles()
@@ -681,18 +716,17 @@ public:
 			}
 
 			// Live GTA SA weather, interior state, sky horizon colors & sun vector
-			float rain = *(const float *)0x00C81324;
-			float wet  = *(const float *)0x00C81308;
-			float wfog = *(const float *)0x00C81300;
-			int   area = *(const int *)0x00B72914;
-			if (rain >= 0.0f && rain <= 2.0f) out.rain       = (rain > 1.0f) ? 1.0f : rain;
-			if (wet  >= 0.0f && wet  <= 2.0f) out.wetRoads   = (wet  > 1.0f) ? 1.0f : wet;
-			if (wfog >= 0.0f && wfog <= 2.0f) out.weatherFog = (wfog > 1.0f) ? 1.0f : wfog;
+			float rain  = *(const float *)0x00C81324;
+			float wet   = *(const float *)0x00C81308;
+			float wfog  = *(const float *)0x00C81300;
+			float cloud = *(const float *)0x00C81304;
+			int   area  = *(const int *)0x00B72914;
+			if (rain  >= 0.0f && rain  <= 2.0f) out.rain          = (rain  > 1.0f) ? 1.0f : rain;
+			if (wet   >= 0.0f && wet   <= 2.0f) out.wetRoads      = (wet   > 1.0f) ? 1.0f : wet;
+			if (wfog  >= 0.0f && wfog  <= 2.0f) out.weatherFog    = (wfog  > 1.0f) ? 1.0f : wfog;
+			if (cloud >= 0.0f && cloud <= 2.0f) out.cloudCoverage = (cloud > 1.0f) ? 1.0f : cloud;
+			out.clockHours = *(const BYTE *)0xB70153 + *(const BYTE *)0xB70152 / 60.0f;
 			out.inInterior = (area != 0);
-			if (g_cfg.rainFx && !out.inInterior && (out.rain > 0.05f || out.wetRoads > 0.65f)) {
-				const auto cameraNoRain = reinterpret_cast<bool(__cdecl *)()>(0x72DDB0);
-				out.sheltered = cameraNoRain();
-			}
 
 			const BYTE *cc = (const BYTE *)0x00B7C4A0; // CTimeCycle::m_CurrentColours
 			uint16_t stR = *(const uint16_t *)(cc + 0x28);
@@ -701,6 +735,9 @@ public:
 			uint16_t sbR = *(const uint16_t *)(cc + 0x2E);
 			uint16_t sbG = *(const uint16_t *)(cc + 0x30);
 			uint16_t sbB = *(const uint16_t *)(cc + 0x32);
+			uint16_t scR = *(const uint16_t *)(cc + 0x34);
+			uint16_t scG = *(const uint16_t *)(cc + 0x36);
+			uint16_t scB = *(const uint16_t *)(cc + 0x38);
 			if (stR <= 255 && stG <= 255 && stB <= 255) {
 				out.skyTop[0] = (float)stR / 255.0f;
 				out.skyTop[1] = (float)stG / 255.0f;
@@ -710,6 +747,11 @@ public:
 				out.skyBot[0] = (float)sbR / 255.0f;
 				out.skyBot[1] = (float)sbG / 255.0f;
 				out.skyBot[2] = (float)sbB / 255.0f;
+			}
+			if (scR <= 255 && scG <= 255 && scB <= 255) {
+				out.sunColor[0] = (float)scR / 255.0f;
+				out.sunColor[1] = (float)scG / 255.0f;
+				out.sunColor[2] = (float)scB / 255.0f;
 			}
 			float fs = *(const float *)(cc + 0x60);
 			if (fs >= -50.0f && fs <= 1500.0f) out.fogStart = fs;
@@ -722,6 +764,71 @@ public:
 					out.sunDirWorld[0] = sv[0] / slen;
 					out.sunDirWorld[1] = sv[1] / slen;
 					out.sunDirWorld[2] = sv[2] / slen;
+				}
+			}
+
+			// Live GTA:SA dynamic point lights (CPointLights::NumLights / aLights, stride 0x30)
+			if (g_cfg.dynLights > 0.001f && m_hasSceneMats) {
+				uint32_t numLights = *(const uint32_t *)0x00C3F0D0;
+				if (numLights > 32u) numLights = 32u;
+				if (numLights > 0u) {
+					// Camera world position from inverse rigid view matrix: -R^T * t
+					const float *vm = &m_sceneViewMat._11;
+					const float camX = -(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]);
+					const float camY = -(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]);
+					const float camZ = -(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]);
+					struct LightCand {
+						float score;
+						WorldPointLight l;
+					};
+					LightCand cands[32];
+					uint32_t candN = 0;
+					const BYTE *base = (const BYTE *)0x00C3F0E0;
+					for (uint32_t i = 0; i < numLights; ++i) {
+						const BYTE *lp = base + (size_t)i * 0x30u;
+						uint8_t ltype = *(const uint8_t *)(lp + 0x2C);
+						if (ltype > 1u) continue; // Skip dark/negative lights (2=DARK, 4=EXTRA_DARK)
+						const float lx = *(const float *)(lp + 0x00);
+						const float ly = *(const float *)(lp + 0x04);
+						const float lz = *(const float *)(lp + 0x08);
+						const float range = *(const float *)(lp + 0x18);
+						const float cr = *(const float *)(lp + 0x1C);
+						const float cg = *(const float *)(lp + 0x20);
+						const float cb = *(const float *)(lp + 0x24);
+						if (!(range > 0.5f && range < 220.0f)) continue;
+						float maxC = (cr > cg) ? ((cr > cb) ? cr : cb) : ((cg > cb) ? cg : cb);
+						if (!(maxC > 0.02f && maxC < 20.0f)) continue;
+						if (!isfinite(lx) || !isfinite(ly) || !isfinite(lz)) continue;
+						const float dx = lx - camX, dy = ly - camY, dz = lz - camZ;
+						const float distSq = dx * dx + dy * dy + dz * dz;
+						const float maxDist = range + 140.0f;
+						if (distSq > maxDist * maxDist) continue;
+						LightCand &c = cands[candN++];
+						c.score = (maxC * range * range) / (distSq + 16.0f);
+						c.l.posRad[0] = lx;
+						c.l.posRad[1] = ly;
+						c.l.posRad[2] = lz;
+						c.l.posRad[3] = range;
+						c.l.colInt[0] = (cr > 0.0f) ? ((cr < 4.0f) ? cr : 4.0f) : 0.0f;
+						c.l.colInt[1] = (cg > 0.0f) ? ((cg < 4.0f) ? cg : 4.0f) : 0.0f;
+						c.l.colInt[2] = (cb > 0.0f) ? ((cb < 4.0f) ? cb : 4.0f) : 0.0f;
+						c.l.colInt[3] = (ltype == 1u) ? 1.0f : 0.0f;
+					}
+					// Select top 16 most visually impactful lights
+					uint32_t take = (candN < 16u) ? candN : 16u;
+					for (uint32_t a = 0; a < take; ++a) {
+						uint32_t best = a;
+						for (uint32_t b = a + 1; b < candN; ++b) {
+							if (cands[b].score > cands[best].score) best = b;
+						}
+						if (best != a) {
+							LightCand tmp = cands[a];
+							cands[a] = cands[best];
+							cands[best] = tmp;
+						}
+						out.pointLights[a] = cands[a].l;
+					}
+					out.pointLightCount = take;
 				}
 			}
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -807,8 +914,7 @@ public:
 		if (m_actorCaptured || m_frontEndFrame || m_captured3dThisFrame || !m_rt0IsBackBuffer ||
 		    !m_playerMirror.handles[m_writeSlot] || !WantRoadPuddles() || !IsGtaSaUs10()) return render(clump);
 		const float rain = *(const float *)0xC81324, wet = *(const float *)0xC81308;
-		if ((rain <= .05f && wet <= .65f) || *(const int *)0xB72914 ||
-		    reinterpret_cast<bool(__cdecl *)()>(0x72DDB0)()) return render(clump);
+		if ((rain <= .05f && wet <= .65f) || *(const int *)0xB72914) return render(clump);
 		const BYTE *ped = *reinterpret_cast<const BYTE *const *>(0xB6F5F0);
 		constexpr DWORD inVehicle = 1u << 8;
 		if (!ped || (*reinterpret_cast<const DWORD *>(ped + 0x46C) & inVehicle)) return render(clump);
@@ -853,18 +959,21 @@ public:
 	{
 		FlushUpBatch();
 		if (m_frontEndFrame || m_captured3dThisFrame || !m_real || !m_backBufferSurf) return;
+		m_captured3dThisFrame = true;
 		const int slot = m_writeSlot;
 		const bool doDepth = m_intzDepthTex && m_sharedDepthSurf[slot] && m_depthCopyPS;
-		if (doDepth || (g_cfg.rainFx && !m_hasCameraParamsThisFrame)) {
+		const bool radarAa = g_cfg.aaQuality > 0 && g_cfg.depthCas;
+		if (doDepth || ((g_cfg.rainFx || radarAa) && !m_hasCameraParamsThisFrame)) {
 			ReadGtaCameraParams(m_curCamParams);
 			m_hasCameraParamsThisFrame = true;
 		}
-		const bool captureRain = WantRoadPuddles() && !m_curCamParams.inInterior && !m_curCamParams.sheltered &&
+		if (radarAa)
+			ReadRadarBounds(m_pp.BackBufferWidth, m_pp.BackBufferHeight, m_curCamParams.radarBounds);
+		const bool captureRain = WantRoadPuddles() && !m_curCamParams.inInterior &&
 		                         (m_curCamParams.rain > 0.05f || m_curCamParams.wetRoads > 0.65f);
-		const bool do3d = m_shared3dSurf[slot] && (g_cfg.depthCas || captureRain);
+		const bool do3d = m_shared3dSurf[slot] && (g_cfg.depthCas || g_cfg.brightness != 100 || g_cfg.ssrQuality > 0);
 		if (!do3d && !doDepth) return;
 
-		m_captured3dThisFrame = true;
 		m_presenter.WaitForSlot(slot);
 		if (m_actorCaptured) m_actorCaptured = captureRain && m_playerMirror.CopyToSlot(m_real, slot);
 		if (do3d && SUCCEEDED(m_real->StretchRect(m_backBufferSurf, nullptr, m_shared3dSurf[slot], nullptr, D3DTEXF_NONE)))
@@ -1282,7 +1391,8 @@ public:
 						self->m_logicalBaseW = baseW;
 						self->m_logicalBaseH = baseH;
 						UINT gw = baseW, gh = baseH;
-						ComputeScaledGameSize(baseW, baseH, gw, gh);
+						UseNativeOutputSize(true, self->m_cachedClientW, self->m_cachedClientH, gw, gh);
+						ComputeScaledGameSize(gw, gh, gw, gh);
 						self->m_pp.BackBufferWidth = gw;
 						self->m_pp.BackBufferHeight = gh;
 						self->m_presenter.ResizeSwapChain(self->m_cachedClientW, self->m_cachedClientH);
@@ -1408,6 +1518,8 @@ public:
 
 	HRESULT FinishPresent()
 	{
+		const bool prof = ProfIsActive();
+		if (prof) ProfStackFrameEnd();
 		if (!g_cfg.stateCache) {
 			if (!m_cacheBypassed) {
 				m_cacheBypassed = true;
@@ -1429,14 +1541,14 @@ public:
 				m_logicalBaseH = ch;
 				UINT scaledW = cw, scaledH = ch;
 				ComputeScaledGameSize(cw, ch, scaledW, scaledH);
+				m_presenter.DrainAsync();
+				m_presenter.ResizeSwapChain(cw, ch);
 				if (scaledW != m_pp.BackBufferWidth || scaledH != m_pp.BackBufferHeight) {
-					m_presenter.DrainAsync();
 					m_pp.BackBufferWidth = scaledW;
 					m_pp.BackBufferHeight = scaledH;
-					m_presenter.ResizeSwapChain(cw, ch);
 					CreateGameTargets(scaledW, scaledH, false);
-					SyncGtaRenderResolution(scaledW, scaledH, true);
 				}
+				SyncGtaRenderResolution(scaledW, scaledH, true);
 			}
 			Log("Bridge: applied startup windowed=1 (game %ux%u, win %ux%u)",
 				m_pp.BackBufferWidth, m_pp.BackBufferHeight, m_cachedClientW, m_cachedClientH);
@@ -1507,6 +1619,7 @@ public:
 				SyncGtaRenderResolution(m_pp.BackBufferWidth, m_pp.BackBufferHeight, !m_borderless);
 		}
 
+		bool outputSizeChanged = false;
 		if (!m_isMinimized) {
 			UINT cw = m_cachedClientW;
 			UINT ch = m_cachedClientH;
@@ -1526,8 +1639,10 @@ public:
 					ch = m_cachedClientH = (UINT)(rc.bottom - rc.top);
 				}
 			}
-			if (cw > 0 && ch > 0 && (cw != m_presenter.SwapWidth() || ch != m_presenter.SwapHeight()))
+			if (cw > 0 && ch > 0 && (cw != m_presenter.SwapWidth() || ch != m_presenter.SwapHeight())) {
 				m_presenter.ResizeSwapChain(cw, ch);
+				outputSizeChanged = true;
+			}
 
 			// Native 1:1 windowed fallback sync (for singleplayer or if SA-MP didn't Reset after Maximize/Resize)
 			if (!m_borderless && !m_inSizeMove && m_pendingWinResizeTick != 0 &&
@@ -1551,13 +1666,15 @@ public:
 
 		// Live target rebuild on runtime config changes (/md ao, /md ssaa, /md af, /md sharp, /md lut)
 		LONG cfgSeq = InterlockedCompareExchange(&g_cfgSeq, 0, 0);
-		if (cfgSeq != m_proxyCfgSeq) {
+		if (cfgSeq != m_proxyCfgSeq || (outputSizeChanged && m_borderless && g_cfg.nativeResolution)) {
 			m_proxyCfgSeq = cfgSeq;
+			m_presenter.UpdateSwapFormatIfChanged();
 			memset(m_ssValid, 0, sizeof(m_ssValid)); // Apply updated AF immediately
 			const bool wantDepth  = WantDepthTargets();
 			const bool want3dMask = Want3dMaskTargets();
 			UINT wantW = m_logicalBaseW ? m_logicalBaseW : m_pp.BackBufferWidth;
 			UINT wantH = m_logicalBaseH ? m_logicalBaseH : m_pp.BackBufferHeight;
+			UseNativeOutputSize(m_borderless, m_presenter.SwapWidth(), m_presenter.SwapHeight(), wantW, wantH);
 			ComputeScaledGameSize(wantW, wantH, wantW, wantH);
 			bool needRebuild = (wantW != m_pp.BackBufferWidth || wantH != m_pp.BackBufferHeight) ||
 			                   (wantDepth != (m_intzDepthTex != nullptr)) ||
@@ -1594,7 +1711,7 @@ public:
 		if (m_realUsesSwapchain) {
 			if (g_origD3D9Present)
 				g_origD3D9Present(m_real, nullptr, nullptr, nullptr, nullptr);
-			else
+			else if (!IsObsGameCaptureAttached())
 				m_real->PresentEx(nullptr, nullptr, nullptr, nullptr, 0);
 		}
 		if (m_directFallbackSurf) {
@@ -1608,6 +1725,15 @@ public:
 			}
 		}
 
+		if (!m_inputSampledThisFrame) {
+			MarkInputSampled();
+			if (prof) ProfStackFrameEnd();
+		}
+		if (!m_renderStartedThisFrame) {
+			m_renderStartedThisFrame = true;
+			m_presenter.Reflex().MarkFrame(m_curFrameId, RM_SIMULATION_END);
+			m_presenter.Reflex().MarkFrame(m_curFrameId, RM_RENDERSUBMIT_START);
+		}
 		m_frontSlot = slot;
 		uint64_t fid = m_curFrameId;
 		int64_t inQpc = m_curInputQpc;
@@ -1617,7 +1743,7 @@ public:
 				ReadGtaCameraParams(m_curCamParams);
 		}
 		if (m_hasDepthThisFrame && m_has3dMaskThisFrame && WantRoadPuddles() && IsGtaSaUs10() &&
-		    m_curCamParams.hasViewProj && !m_curCamParams.inInterior && !m_curCamParams.sheltered &&
+		    m_curCamParams.hasViewProj && !m_curCamParams.inInterior &&
 		    (m_curCamParams.rain > 0.05f || m_curCamParams.wetRoads > 0.65f)) {
 			RoadSurfaceGrid &grid = m_presenter.RoadGridForSlot(slot);
 			m_curCamParams.hasRoadGrid = m_roadSurfaceCache.Update(m_curCamParams.viewMat, grid);
@@ -1626,6 +1752,7 @@ public:
 				memcpy(m_curCamParams.actorGround, m_actorGround, sizeof(m_curCamParams.actorGround));
 			}
 		}
+		m_hasPresented = true;
 		m_presenter.SubmitFrame(slot, fid, g_cfg.asyncPresent, m_isMinimized, inQpc,
 		                        m_has3dMaskThisFrame, m_hasDepthThisFrame, &m_curCamParams, m_frontEndFrame);
 		m_writeSlot ^= 1;
@@ -1633,21 +1760,8 @@ public:
 		// Upload up to 4 background-decoded mipmapped textures during async D3D11 overlap (0ms frame-time hitch!)
 		DrainAsyncMipUploads(4);
 
-		// High-precision hybrid frame pacer placed right after async Present handoff
-		// and right before NextFrameId() / input sampling for lowest possible input latency.
-		double targetFps = 0.0;
-		bool inBackground = m_isMinimized || (m_everActivated && !m_isForeground);
-		if (inBackground && g_cfg.bgFpsLimit > 0) {
-			targetFps = (double)g_cfg.bgFpsLimit;
-		} else if (g_cfg.fpsLimit < 0) {
-			targetFps = (m_refreshHz > 40) ? (double)(m_refreshHz - 3) : 60.0;
-		} else if (g_cfg.fpsLimit > 0) {
-			targetFps = (double)g_cfg.fpsLimit;
-		}
-		m_pacer.Pace(targetFps);
-
-		m_curFrameId = m_presenter.Reflex().NextFrameId();
 		SampTick();
+		ConfigPollHotReload();
 		if (IsGtaSaUs10()) UpdateRainLighting(g_cfg.rainLighting);
 		m_renderStartedThisFrame = false;
 		m_inputSampledThisFrame = false;
@@ -1754,7 +1868,8 @@ public:
 		}
 		m_logicalBaseW = newW;
 		m_logicalBaseH = newH;
-		ComputeScaledGameSize(m_logicalBaseW, m_logicalBaseH, newW, newH);
+		UseNativeOutputSize(m_borderless, swapW, swapH, newW, newH);
+		ComputeScaledGameSize(newW, newH, newW, newH);
 
 		if (!m_borderless) {
 			pPP->Windowed = TRUE;
@@ -1806,6 +1921,9 @@ public:
 		m_lastWinSyncTick = GetTickCount();
 
 		m_pacer.Reset();
+		m_hasPresented = false;
+		m_renderStartedThisFrame = false;
+		m_inputSampledThisFrame = false;
 		Log("Bridge: Reset handled cleanly (mode=%s, game %ux%u, swap %ux%u, MSAA=%d, realBB=%d)",
 			m_borderless ? "borderless" : "windowed", newW, newH, swapW, swapH,
 			(int)m_pp.MultiSampleType, m_realUsesSwapchain ? 1 : 0);
@@ -1892,7 +2010,15 @@ public:
 		if (SUCCEEDED(hr)) {
 			D3DLOCKED_RECT lrS = {}, lrD = {};
 			if (SUCCEEDED(m_sysReadbackSurf->LockRect(&lrS, nullptr, D3DLOCK_READONLY)) && SUCCEEDED(dst->LockRect(&lrD, nullptr, 0))) {
-				if (srcDesc.Width == dstDesc.Width && srcDesc.Height == dstDesc.Height) {
+				RECT monRc = {};
+				UINT monHz = 60;
+				bool haveMon = IsWindow(m_gameHwnd) != FALSE;
+				if (haveMon) QueryMonitorRect(m_gameHwnd, monRc, monHz);
+				const UINT monW = haveMon ? (UINT)std::max(1L, monRc.right - monRc.left) : 0u;
+				const UINT monH = haveMon ? (UINT)std::max(1L, monRc.bottom - monRc.top) : 0u;
+				const bool dstIsDesktopSized = !m_borderless && haveMon && dstDesc.Width >= monW && dstDesc.Height >= monH;
+
+				if (!dstIsDesktopSized && srcDesc.Width == dstDesc.Width && srcDesc.Height == dstDesc.Height) {
 					UINT rowBytes = srcDesc.Width * 4;
 					if ((UINT)lrS.Pitch == rowBytes && (UINT)lrD.Pitch == rowBytes) {
 						memcpy(lrD.pBits, lrS.pBits, (size_t)rowBytes * srcDesc.Height);
@@ -1900,29 +2026,44 @@ public:
 						for (UINT y = 0; y < srcDesc.Height; ++y)
 							memcpy((BYTE *)lrD.pBits + y * lrD.Pitch, (const BYTE *)lrS.pBits + y * lrS.Pitch, rowBytes);
 					}
-				} else if (!m_borderless) {
+				} else if (dstIsDesktopSized) {
 					// Match native D3D9 GetFrontBufferData desktop layout in windowed mode: place the
-					// windowed game frame at its screen client origin (pt.x, pt.y) so SA-MP's F8 pSrcRect
-					// crop captures 100% of the exact game client area with zero offset.
+					// windowed game frame at its monitor-relative client origin (pt.x, pt.y), scaling
+					// to physical client size when SSAA/virtual mapping is active.
 					POINT pt = { 0, 0 };
-					if (IsWindow(m_gameHwnd))
-						ClientToScreen(m_gameHwnd, &pt);
+					RealClientToScreen(m_gameHwnd, &pt);
+					pt.x -= monRc.left;
+					pt.y -= monRc.top;
 					for (UINT y = 0; y < dstDesc.Height; ++y)
 						memset((BYTE *)lrD.pBits + (size_t)y * (size_t)lrD.Pitch, 0, (size_t)dstDesc.Width * 4u);
+					const UINT cwWin = m_cachedClientW ? m_cachedClientW : srcDesc.Width;
+					const UINT chWin = m_cachedClientH ? m_cachedClientH : srcDesc.Height;
 					LONG sx0 = (pt.x < 0) ? -pt.x : 0;
 					LONG sy0 = (pt.y < 0) ? -pt.y : 0;
 					LONG dx0 = (pt.x > 0) ?  pt.x : 0;
 					LONG dy0 = (pt.y > 0) ?  pt.y : 0;
-					LONG copyW = (LONG)srcDesc.Width - sx0;
-					LONG copyH = (LONG)srcDesc.Height - sy0;
+					LONG copyW = (LONG)cwWin - sx0;
+					LONG copyH = (LONG)chWin - sy0;
 					if (dx0 + copyW > (LONG)dstDesc.Width)  copyW = (LONG)dstDesc.Width - dx0;
 					if (dy0 + copyH > (LONG)dstDesc.Height) copyH = (LONG)dstDesc.Height - dy0;
 					if (copyW > 0 && copyH > 0) {
-						const size_t copyBytes = (size_t)copyW * 4u;
-						for (LONG y = 0; y < copyH; ++y) {
-							memcpy((BYTE *)lrD.pBits + (size_t)(dy0 + y) * (size_t)lrD.Pitch + (size_t)dx0 * 4u,
-							       (const BYTE *)lrS.pBits + (size_t)(sy0 + y) * (size_t)lrS.Pitch + (size_t)sx0 * 4u,
-							       copyBytes);
+						if (cwWin == srcDesc.Width && chWin == srcDesc.Height) {
+							const size_t copyBytes = (size_t)copyW * 4u;
+							for (LONG y = 0; y < copyH; ++y) {
+								memcpy((BYTE *)lrD.pBits + (size_t)(dy0 + y) * (size_t)lrD.Pitch + (size_t)dx0 * 4u,
+								       (const BYTE *)lrS.pBits + (size_t)(sy0 + y) * (size_t)lrS.Pitch + (size_t)sx0 * 4u,
+								       copyBytes);
+							}
+						} else {
+							for (LONG y = 0; y < copyH; ++y) {
+								UINT sy = (UINT)((uint64_t)(sy0 + y) * srcDesc.Height / chWin);
+								const DWORD *srcRow = (const DWORD *)((const BYTE *)lrS.pBits + (size_t)sy * (size_t)lrS.Pitch);
+								DWORD *dstRow = (DWORD *)((BYTE *)lrD.pBits + (size_t)(dy0 + y) * (size_t)lrD.Pitch) + dx0;
+								for (LONG x = 0; x < copyW; ++x) {
+									UINT sx = (UINT)((uint64_t)(sx0 + x) * srcDesc.Width / cwWin);
+									dstRow[x] = srcRow[sx];
+								}
+							}
 						}
 					}
 				} else {
@@ -2012,7 +2153,7 @@ public:
 	HRESULT STDMETHODCALLTYPE SetCursorProperties(UINT XHotSpot, UINT YHotSpot, IDirect3DSurface9 *pCursorBitmap) override { return m_real->SetCursorProperties(XHotSpot, YHotSpot, UnwrapSurfaceForGpu(pCursorBitmap)); }
 	void    STDMETHODCALLTYPE SetCursorPosition(int X, int Y, DWORD Flags) override
 	{
-		if (m_deactivating || IsIconic(m_gameHwnd) || GetForegroundWindow() != m_gameHwnd) return;
+		if (m_deactivating || IsIconic(m_gameHwnd) || !IsPresentationForeground(m_gameHwnd)) return;
 		m_real->SetCursorPosition(X, Y, Flags);
 	}
 	BOOL    STDMETHODCALLTYPE ShowCursor(BOOL bShow) override { return m_real->ShowCursor(bShow); }
@@ -2030,7 +2171,7 @@ public:
 	HRESULT STDMETHODCALLTYPE Reset(D3DPRESENT_PARAMETERS *pPP) override
 	{
 		if (!pPP) return D3DERR_INVALIDCALL;
-		if (g_d3d9ResetEntry && g_origD3D9Reset && !m_inReset) {
+		if (g_d3d9ResetEntry && g_origD3D9Reset && !m_inReset && !IsObsGameCaptureAttached()) {
 			m_inReset = true;
 			HRESULT hr = g_d3d9ResetEntry(this, pPP);
 			m_inReset = false;
@@ -2040,7 +2181,7 @@ public:
 	}
 	HRESULT STDMETHODCALLTYPE Present(CONST RECT *pSrc, CONST RECT *pDst, HWND hWnd, CONST RGNDATA *pDirty) override
 	{
-		if (g_d3d9PresentEntry && g_origD3D9Present && !m_inPresent) {
+		if (g_d3d9PresentEntry && g_origD3D9Present && !m_inPresent && !IsObsGameCaptureAttached()) {
 			m_inPresent = true;
 			HRESULT hr = g_d3d9PresentEntry(this, pSrc, pDst, hWnd, pDirty);
 			m_inPresent = false;
@@ -2595,7 +2736,7 @@ public:
 	{
 		const UINT t = (UINT)Type;
 		const int af = g_cfg.anisotropy;
-		if (af >= 2 && Sampler < 8 && !m_inStateBlock && !m_frontEndFrame) {
+		if (af >= 2 && Sampler < 8 && !m_inStateBlock && !m_frontEndFrame && !m_captured3dThisFrame) {
 			if (Type == D3DSAMP_MINFILTER && Value == D3DTEXF_LINEAR) {
 				Value = D3DTEXF_ANISOTROPIC;
 				const DWORD wantAf = (DWORD)af;
@@ -3580,6 +3721,7 @@ private:
 	bool                   m_everActivated = false;
 	bool                   m_deactivating = false;
 	bool                   m_closing = false;
+	bool                   m_hasPresented = false;
 	bool                   m_renderStartedThisFrame = false;
 	bool                   m_inputSampledThisFrame = false;
 	bool                   m_inPresent = false;
@@ -3879,6 +4021,45 @@ public:
 		if (!gameHwnd)
 			return FallbackNativeCreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPP, ppReturnedDeviceInterface);
 
+		// Native D3D11 rendering backend (zero runtime d3d9.dll device/calls, dedicated D3D11 render thread)
+		if (g_cfg.backend == RenderBackend::D3D11) {
+			// Briefly inspect d3d9.dll vtable via a 1x1 hidden probe device (immediately destroyed!)
+			// so MoonLoader/mimgui/SAMPFUNCS/overlay mods that detour d3d9!Present/Reset/EndScene
+			// seamlessly dispatch into our Native D3D11Device9.
+			if (!g_detourBridgeInit) {
+				HWND probeHwnd = CreateHiddenDummyWindow(1, 1);
+				if (probeHwnd) {
+					D3DPRESENT_PARAMETERS probePP = {};
+					probePP.Windowed = TRUE;
+					probePP.SwapEffect = D3DSWAPEFFECT_DISCARD;
+					probePP.BackBufferFormat = D3DFMT_A8R8G8B8;
+					probePP.BackBufferWidth = 1;
+					probePP.BackBufferHeight = 1;
+					probePP.hDeviceWindow = probeHwnd;
+					IDirect3DDevice9Ex *probeDev = nullptr;
+					if (SUCCEEDED(m_real->CreateDeviceEx(Adapter, DeviceType, probeHwnd,
+					                                     D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE,
+					                                     &probePP, nullptr, &probeDev)) && probeDev) {
+						InstallD3D9DetourBridgeFromDevice(probeDev);
+						probeDev->Release();
+					}
+					DestroyWindow(probeHwnd);
+				}
+			}
+			d11::SetD3D11DetourEntries(
+				g_origD3D9Present  ? (void *)g_d3d9PresentEntry  : nullptr,
+				g_origD3D9Reset    ? (void *)g_d3d9ResetEntry    : nullptr,
+				g_origD3D9EndScene ? (void *)g_d3d9EndSceneEntry : nullptr);
+
+			LUID luid = {};
+			bool hasLuid = SUCCEEDED(m_real->GetAdapterLUID(Adapter, &luid));
+			if (IDirect3DDevice9 *d11Dev = d11::CreateNativeD3D11Device9(this, gameHwnd, pPP, Adapter, DeviceType, BehaviorFlags, luid, hasLuid)) {
+				*ppReturnedDeviceInterface = d11Dev;
+				return S_OK;
+			}
+			Log("D3D11Backend: init failed - falling back to D3D9Ex bridge");
+		}
+
 		RECT monRc = {};
 		UINT hz = 60;
 		QueryMonitorRect(gameHwnd, monRc, hz);
@@ -3965,6 +4146,15 @@ private:
 	volatile LONG     m_ref;
 };
 
+bool IsObsGameCaptureAttached()
+{
+	if (!GetModuleHandleW(L"graphics-hook32.dll")) return false;
+	static volatile LONG logged = 0;
+	if (InterlockedExchange(&logged, 1) == 0)
+		Log("Capture: OBS detected; Present and Reset use the DXGI output path");
+	return true;
+}
+
 // Bottom-of-chain d3d9.dll detour bridge: ensures external mods that pattern-scan d3d9.dll
 // and detour CD3DBase::Present / Reset / EndScene (e.g. UltraWH, ESPs, overlays) run with
 // ProxyDirect3DDevice9* (so D3DPOOL_MANAGED and state caching work transparently).
@@ -3973,6 +4163,10 @@ private:
 static __declspec(noinline) HRESULT STDMETHODCALLTYPE md_bottomPresent(
 	IDirect3DDevice9 *dev, CONST RECT *pSrc, CONST RECT *pDst, HWND hWnd, CONST RGNDATA *pDirty)
 {
+	if (auto *d11 = d11::GetActiveD3D11Device()) {
+		if (dev == static_cast<IDirect3DDevice9 *>(d11))
+			return d11->FinishPresent();
+	}
 	ProxyDirect3DDevice9 *active = g_activeDev;
 	if (active && dev == static_cast<IDirect3DDevice9 *>(active))
 		return active->FinishPresent();
@@ -3982,6 +4176,10 @@ static __declspec(noinline) HRESULT STDMETHODCALLTYPE md_bottomPresent(
 static __declspec(noinline) HRESULT STDMETHODCALLTYPE md_bottomReset(
 	IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *pPP)
 {
+	if (auto *d11 = d11::GetActiveD3D11Device()) {
+		if (dev == static_cast<IDirect3DDevice9 *>(d11))
+			return d11->ResetInternal(pPP);
+	}
 	ProxyDirect3DDevice9 *active = g_activeDev;
 	if (active && dev == static_cast<IDirect3DDevice9 *>(active))
 		return active->ResetInternal(pPP);
@@ -3990,6 +4188,10 @@ static __declspec(noinline) HRESULT STDMETHODCALLTYPE md_bottomReset(
 
 static __declspec(noinline) HRESULT STDMETHODCALLTYPE md_bottomEndScene(IDirect3DDevice9 *dev)
 {
+	if (auto *d11 = d11::GetActiveD3D11Device()) {
+		if (dev == static_cast<IDirect3DDevice9 *>(d11))
+			return d11->EndSceneInternal();
+	}
 	ProxyDirect3DDevice9 *active = g_activeDev;
 	if (active && dev == static_cast<IDirect3DDevice9 *>(active))
 		return active->EndSceneInternal();
@@ -4049,9 +4251,9 @@ void InstallD3D9DetourBridgeFromDevice(IDirect3DDevice9 *realDev)
 		}
 	}
 	if (inImg(vt[42])) {
-		g_d3d9EndSceneEntry = (D3D9EndScene_t)vt[42];
 		void *tramp = nullptr;
 		if (HookInlineFn(vt[42], (void *)md_bottomEndScene, &tramp)) {
+			g_d3d9EndSceneEntry = (D3D9EndScene_t)vt[42];
 			g_origD3D9EndScene = (D3D9EndScene_t)tramp;
 			okEndScene = true;
 		}
@@ -4069,66 +4271,90 @@ IDirect3D9 *CreateProxyDirect3D9(IDirect3D9Ex *realEx, Direct3DCreate9_t fallbac
 void SetRawCursorPosFn(SetCursorPos_t fn)
 {
 	g_rawSetCursorPos = fn;
+	d11::SetD3D11RawWindowFns(g_rawSetCursorPos, g_rawGetClientRect, g_rawScreenToClient, g_rawClientToScreen);
 }
 
 void SetRawGetClientRectFn(GetClientRect_t fn)
 {
 	g_rawGetClientRect = fn;
+	d11::SetD3D11RawWindowFns(g_rawSetCursorPos, g_rawGetClientRect, g_rawScreenToClient, g_rawClientToScreen);
+}
+
+void SetRawScreenToClientFn(ScreenToClient_t fn)
+{
+	g_rawScreenToClient = fn;
+	d11::SetD3D11RawWindowFns(g_rawSetCursorPos, g_rawGetClientRect, g_rawScreenToClient, g_rawClientToScreen);
+}
+
+void SetRawClientToScreenFn(ClientToScreen_t fn)
+{
+	g_rawClientToScreen = fn;
+	d11::SetD3D11RawWindowFns(g_rawSetCursorPos, g_rawGetClientRect, g_rawScreenToClient, g_rawClientToScreen);
 }
 
 HWND GetActiveGameWindow()
 {
+	if (auto *d = d11::GetActiveD3D11Device()) return d->GameHwnd();
 	return g_activeDev ? g_activeDev->GameHwnd() : nullptr;
 }
 
 bool GetActiveGameSize(UINT &gameW, UINT &gameH)
 {
+	if (auto *d = d11::GetActiveD3D11Device()) return d->GetGameSize(gameW, gameH);
 	return g_activeDev ? g_activeDev->GetGameSize(gameW, gameH) : false;
 }
 
 bool NeedsVirtualClientMapping()
 {
+	if (auto *d = d11::GetActiveD3D11Device()) return d->NeedsVirtualMapping();
 	return g_activeDev ? g_activeDev->NeedsVirtualMapping() : false;
 }
 
 void MapPhysicalClientToGame(LONG &x, LONG &y)
 {
+	if (auto *d = d11::GetActiveD3D11Device()) { d->MapClientToGame(x, y); return; }
 	if (g_activeDev) g_activeDev->MapClientToGame(x, y);
 }
 
 void MapGameToPhysicalClient(LONG &x, LONG &y)
 {
+	if (auto *d = d11::GetActiveD3D11Device()) { d->MapGameToClient(x, y); return; }
 	if (g_activeDev) g_activeDev->MapGameToClient(x, y);
 }
 
 bool IsGameWindowDeactivating()
 {
+	if (auto *d = d11::GetActiveD3D11Device()) return d->IsDeactivating();
 	return g_activeDev ? g_activeDev->IsDeactivating() : false;
 }
 
 void NotifyInputSample()
 {
+	if (auto *d = d11::GetActiveD3D11Device()) { d->MarkInputSampled(); return; }
 	if (g_activeDev) g_activeDev->MarkInputSampled();
 }
 
 void *RenderEquippedAtomic(void *atomic, RenderRwObject render)
 {
+	if (auto *d = d11::GetActiveD3D11Device()) return d->RenderPlayerWeapon(atomic, render);
 	return g_activeDev ? g_activeDev->RenderPlayerWeapon(atomic, render) : render(atomic);
 }
 
 void *RenderPlayerClump(void *clump, RenderRwObject render)
 {
+	if (auto *d = d11::GetActiveD3D11Device()) return d->RenderPlayer(clump, render);
 	return g_activeDev ? g_activeDev->RenderPlayer(clump, render) : render(clump);
 }
 
 void NotifyBefore2dStuff()
 {
+	if (auto *d = d11::GetActiveD3D11Device()) { d->OnBefore2dStuff(); return; }
 	if (g_activeDev) g_activeDev->OnBefore2dStuff();
 }
 
-
 DisplayTelemetry GetDisplayTelemetry()
 {
+	if (auto *d = d11::GetActiveD3D11Device()) return d->SnapshotTelemetry();
 	if (g_activeDev)
 		return g_activeDev->Presenter().SnapshotTelemetry(g_activeDev->UsesRealSwapchain(), g_activeDev->RefreshHz());
 	return {};

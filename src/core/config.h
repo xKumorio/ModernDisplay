@@ -15,10 +15,18 @@ enum class ScalingMode : int {
 	Integer = 2,
 };
 
+enum class RenderBackend : int {
+	D3D9  = 0,
+	D3D11 = 1,
+};
+
 struct DisplayConfig {
-	bool        english         = false; // [Language] 0 = Russian, 1 = English (rewrites INI comments on launch)
-	ReflexMode  reflex          = ReflexMode::Boost;
+	bool          english         = false; // [Language] 0 = Russian, 1 = English (rewrites INI comments on launch)
+	RenderBackend backend         = RenderBackend::D3D11; // Always Native D3D11 renderer
+	ReflexMode    reflex          = ReflexMode::Boost;
 	bool        asyncPresent    = true;
+	bool        vsync           = false;
+	bool        nativeResolution = false;
 	bool        directRenderTargets = false;
 	bool        stateCache      = true;
 	bool        smartManaged    = true;
@@ -39,6 +47,11 @@ struct DisplayConfig {
 	float       bloomStrength   = 0.0f; // 0.00..1.00 3D-only Dual-Kawase HDR Bloom
 	bool        bloomFlare      = false;// Subtle anamorphic lens flare on bright headlights/sun (3D-only)
 	float       fogStrength     = 0.0f; // 0.00..1.00 Volumetric Aerial Perspective / Depth Fog (auto-off in interiors)
+	float       sunShadows      = 0.0f; // 0.00..1.00 Screen-Space Sun Contact Shadows (0% CPU, auto-off in interiors/night)
+	float       pbrRelief       = 0.0f; // 0.00..1.00 Procedural PBR micro-relief normals + GGX specular highlights
+	int         brightness     = 100;   // World brightness in percent
+	float       skyClouds       = 0.0f; // 0.00..1.00 Photographic sky layers with weather and time-of-day lighting
+	float       dynLights       = 0.0f; // 0.00..1.00 Deferred dynamic point lights (headlights, lamps, explosions)
 	int         tonemapMode     = 0;    // 0 = off, 1 = ACES Filmic, 2 = AgX Punchy
 	float       clarity         = 0.0f; // 0.00..1.00 3D-only Local Contrast (Clarity)
 	float       sharpness       = 0.0f;
@@ -66,6 +79,7 @@ struct DisplayTelemetry {
 	float       gpuMs         = 0.0f;
 	float       osQueueMs     = 0.0f;
 	bool        reflexOn      = false;
+	bool        gameSleep     = false;
 	bool        iFlip         = false;
 	bool        vrr           = false;
 	bool        tearing       = false;
@@ -82,12 +96,23 @@ struct DisplayTelemetry {
 extern DisplayConfig g_cfg;
 extern volatile LONG g_cfgSeq;
 
+inline void UseNativeOutputSize(bool borderless, UINT outputW, UINT outputH, UINT &renderW, UINT &renderH)
+{
+	if (g_cfg.nativeResolution && borderless && outputW >= 320 && outputH >= 240) {
+		renderW = outputW;
+		renderH = outputH;
+	}
+}
+
 inline const char *MdTr(const char *ru, const char *en) { return g_cfg.english ? en : ru; }
 
+bool ParseBrightness(const char *value, int &percent);
 void ConfigLoad();
 void ConfigSave();
+void ConfigPollHotReload();
 void ConfigNotifyChanged();
 
 const char *ReflexModeName(ReflexMode m);
 const char *ScalingModeName(ScalingMode m);
+const char *RenderBackendName(RenderBackend b);
 void        FormatFpsLimit(int v, char *buf, size_t cap);

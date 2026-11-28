@@ -34,14 +34,26 @@ if not exist build\obj mkdir build\obj
 
 set "MD_FXC=fxc.exe"
 if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x64\fxc.exe"
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_main /Vn kHudRestorePS /Fh build\obj\hud_restore_bc.h src\gfx\shaders\hud_restore.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_coverage /Vn kHudCoveragePS /Fh build\obj\hud_coverage_bc.h src\gfx\shaders\hud_restore.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_2_0 /E main /Vn kPlayerMaterialPS /Fh build\obj\player_material_bc.h src\gfx\shaders\player_material.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E main /Vn kRoadPuddlesPS /Fh build\obj\road_puddles_bc.h src\gfx\shaders\road_puddles.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E main /Vn kAoReusePS /Fh build\obj\ao_reuse_bc.h src\gfx\shaders\ao_reuse.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E main /Vn kWorldLightingPS /Fh build\obj\world_lighting_bc.h src\gfx\shaders\world_lighting.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_ffp_3d /Vn kFfp3dVS /Fh build\obj\ffp_3d_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_ffp_2d /Vn kFfp2dVS /Fh build\obj\ffp_2d_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_ffp /Vn kFfpPS /Fh build\obj\ffp_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_blit /Vn kUtilBlitVS /Fh build\obj\util_blit_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_blit /Vn kUtilBlitPS /Fh build\obj\util_blit_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_clear /Vn kUtilClearVS /Fh build\obj\util_clear_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_clear /Vn kUtilClearPS /Fh build\obj\util_clear_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 
-cl /nologo /MP /c /O2 /MT /EHsc /W4 /WX- /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX /Isrc /Ibuild\obj /Fobuild\obj\ ^
-	src\main.cpp src\core\*.cpp src\gfx\*.cpp || exit /b 1
+cl /nologo /MP /c /O2 /Z7 /MT /EHsc /W4 /WX- /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX /Isrc /Ibuild\obj /Fobuild\obj\ ^
+	src\main.cpp src\core\*.cpp src\gfx\*.cpp src\gfx\d3d11_backend\*.cpp || exit /b 1
 
-link /nologo /DLL "/OUT:build\ModernDisplay.asi" build\obj\*.obj ^
+rc /nologo /fo build\obj\sky_layers.res src\gfx\sky_layers.rc || exit /b 1
+
+link /nologo /DLL /DEBUG:FULL /INCREMENTAL:NO /OPT:REF /OPT:ICF "/PDB:build\ModernDisplay.pdb" "/OUT:build\ModernDisplay.asi" build\obj\*.obj build\obj\sky_layers.res ^
 	user32.lib kernel32.lib ole32.lib windowscodecs.lib d3d11.lib dxgi.lib dxguid.lib || exit /b 1
 
 echo OK: "build\ModernDisplay.asi"

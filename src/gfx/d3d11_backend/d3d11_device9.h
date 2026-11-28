@@ -1,0 +1,446 @@
+// ModernDisplay - Copyright (c) 2026 Softik Inquisitor (https://vk.ru/miurawr). All rights reserved.
+#pragma once
+
+#include <d3d9.h>
+#include <d3d11.h>
+#include <stdint.h>
+#include <unordered_map>
+#include <vector>
+
+#include "../d3d9_proxy.h"
+#include "../d3d11_presenter.h"
+#include "../player_reflection.h"
+#include "../road_surface.h"
+#include "../../core/frame_pacer.h"
+#include "d3d11_resources9.h"
+#include "d3d11_cmd_stream.h"
+
+namespace d11 {
+
+class D11SwapChain9;
+class D11StateBlock9;
+
+// Complete Native D3D11 implementation of IDirect3DDevice9 for GTA:SA + SA-MP + ImGui + Mods.
+// Main thread records zero-overhead binary commands into a double-buffered FrameCmdBuffer;
+// D3D11Presenter's dedicated render thread replays them exclusively on ID3D11DeviceContext
+// and immediately executes ModernDisplay's post-processing + DXGI Flip Present.
+class D3D11Device9 final : public IDirect3DDevice9 {
+public:
+	D3D11Device9(IDirect3D9 *parentD3D, HWND gameHwnd, const D3DPRESENT_PARAMETERS &pp,
+	             UINT adapter, D3DDEVTYPE devType, DWORD behaviorFlags, LUID luid, bool hasLuid);
+	~D3D11Device9();
+
+	bool Initialize();
+
+	// IUnknown
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObj) override;
+	ULONG   STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+	ULONG   STDMETHODCALLTYPE Release() override;
+
+	// IDirect3DDevice9
+	HRESULT STDMETHODCALLTYPE TestCooperativeLevel() override { return S_OK; }
+	UINT    STDMETHODCALLTYPE GetAvailableTextureMem() override { return 1024u * 1024u * 1024u; }
+	HRESULT STDMETHODCALLTYPE EvictManagedResources() override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetDirect3D(IDirect3D9 **ppD3D9) override;
+	HRESULT STDMETHODCALLTYPE GetDeviceCaps(D3DCAPS9 *pCaps) override;
+	HRESULT STDMETHODCALLTYPE GetDisplayMode(UINT iSwapChain, D3DDISPLAYMODE *pMode) override;
+	HRESULT STDMETHODCALLTYPE GetCreationParameters(D3DDEVICE_CREATION_PARAMETERS *pParameters) override;
+	HRESULT STDMETHODCALLTYPE SetCursorProperties(UINT XHotSpot, UINT YHotSpot, IDirect3DSurface9 *pCursorBitmap) override;
+	void    STDMETHODCALLTYPE SetCursorPosition(int X, int Y, DWORD Flags) override;
+	BOOL    STDMETHODCALLTYPE ShowCursor(BOOL bShow) override;
+	HRESULT STDMETHODCALLTYPE CreateAdditionalSwapChain(D3DPRESENT_PARAMETERS *pPP, IDirect3DSwapChain9 **pSwapChain) override;
+	HRESULT STDMETHODCALLTYPE GetSwapChain(UINT iSwapChain, IDirect3DSwapChain9 **pSwapChain) override;
+	UINT    STDMETHODCALLTYPE GetNumberOfSwapChains() override { return 1; }
+	HRESULT STDMETHODCALLTYPE Reset(D3DPRESENT_PARAMETERS *pPresentationParameters) override;
+	HRESULT STDMETHODCALLTYPE Present(CONST RECT *pSourceRect, CONST RECT *pDestRect, HWND hDestWindowOverride, CONST RGNDATA *pDirtyRegion) override;
+	HRESULT STDMETHODCALLTYPE GetBackBuffer(UINT iSwapChain, UINT iBackBuffer, D3DBACKBUFFER_TYPE Type, IDirect3DSurface9 **ppBackBuffer) override;
+	HRESULT STDMETHODCALLTYPE GetRasterStatus(UINT iSwapChain, D3DRASTER_STATUS *pRasterStatus) override;
+	HRESULT STDMETHODCALLTYPE SetDialogBoxMode(BOOL) override { return S_OK; }
+	void    STDMETHODCALLTYPE SetGammaRamp(UINT iSwapChain, DWORD Flags, CONST D3DGAMMARAMP *pRamp) override;
+	void    STDMETHODCALLTYPE GetGammaRamp(UINT iSwapChain, D3DGAMMARAMP *pRamp) override;
+	HRESULT STDMETHODCALLTYPE CreateTexture(UINT Width, UINT Height, UINT Levels, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DTexture9 **ppTexture, HANDLE *pSharedHandle) override;
+	HRESULT STDMETHODCALLTYPE CreateVolumeTexture(UINT, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DVolumeTexture9 **, HANDLE *) override { return D3DERR_NOTAVAILABLE; }
+	HRESULT STDMETHODCALLTYPE CreateCubeTexture(UINT EdgeLength, UINT Levels, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DCubeTexture9 **ppCubeTexture, HANDLE *pSharedHandle) override;
+	HRESULT STDMETHODCALLTYPE CreateVertexBuffer(UINT Length, DWORD Usage, DWORD FVF, D3DPOOL Pool, IDirect3DVertexBuffer9 **ppVertexBuffer, HANDLE *pSharedHandle) override;
+	HRESULT STDMETHODCALLTYPE CreateIndexBuffer(UINT Length, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DIndexBuffer9 **ppIndexBuffer, HANDLE *pSharedHandle) override;
+	HRESULT STDMETHODCALLTYPE CreateRenderTarget(UINT Width, UINT Height, D3DFORMAT Format, D3DMULTISAMPLE_TYPE MultiSample, DWORD MultisampleQuality, BOOL Lockable, IDirect3DSurface9 **ppSurface, HANDLE *pSharedHandle) override;
+	HRESULT STDMETHODCALLTYPE CreateDepthStencilSurface(UINT Width, UINT Height, D3DFORMAT Format, D3DMULTISAMPLE_TYPE MultiSample, DWORD MultisampleQuality, BOOL Discard, IDirect3DSurface9 **ppSurface, HANDLE *pSharedHandle) override;
+	HRESULT STDMETHODCALLTYPE UpdateSurface(IDirect3DSurface9 *pSourceSurface, CONST RECT *pSourceRect, IDirect3DSurface9 *pDestinationSurface, CONST POINT *pDestPoint) override;
+	HRESULT STDMETHODCALLTYPE UpdateTexture(IDirect3DBaseTexture9 *pSourceTexture, IDirect3DBaseTexture9 *pDestinationTexture) override;
+	HRESULT STDMETHODCALLTYPE GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSurface9 *pDestSurface) override;
+	HRESULT STDMETHODCALLTYPE GetFrontBufferData(UINT iSwapChain, IDirect3DSurface9 *pDestSurface) override;
+	HRESULT STDMETHODCALLTYPE StretchRect(IDirect3DSurface9 *pSourceSurface, CONST RECT *pSourceRect, IDirect3DSurface9 *pDestSurface, CONST RECT *pDestRect, D3DTEXTUREFILTERTYPE Filter) override;
+	HRESULT STDMETHODCALLTYPE ColorFill(IDirect3DSurface9 *pSurface, CONST RECT *pRect, D3DCOLOR color) override;
+	HRESULT STDMETHODCALLTYPE CreateOffscreenPlainSurface(UINT Width, UINT Height, D3DFORMAT Format, D3DPOOL Pool, IDirect3DSurface9 **ppSurface, HANDLE *pSharedHandle) override;
+	HRESULT STDMETHODCALLTYPE SetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 *pRenderTarget) override;
+	HRESULT STDMETHODCALLTYPE GetRenderTarget(DWORD RenderTargetIndex, IDirect3DSurface9 **ppRenderTarget) override;
+	HRESULT STDMETHODCALLTYPE SetDepthStencilSurface(IDirect3DSurface9 *pNewZStencil) override;
+	HRESULT STDMETHODCALLTYPE GetDepthStencilSurface(IDirect3DSurface9 **ppZStencilSurface) override;
+	HRESULT STDMETHODCALLTYPE BeginScene() override;
+	HRESULT STDMETHODCALLTYPE EndScene() override;
+	HRESULT STDMETHODCALLTYPE Clear(DWORD Count, CONST D3DRECT *pRects, DWORD Flags, D3DCOLOR Color, float Z, DWORD Stencil) override;
+	HRESULT STDMETHODCALLTYPE SetTransform(D3DTRANSFORMSTATETYPE State, CONST D3DMATRIX *pMatrix) override;
+	HRESULT STDMETHODCALLTYPE GetTransform(D3DTRANSFORMSTATETYPE State, D3DMATRIX *pMatrix) override;
+	HRESULT STDMETHODCALLTYPE MultiplyTransform(D3DTRANSFORMSTATETYPE State, CONST D3DMATRIX *pMatrix) override;
+	HRESULT STDMETHODCALLTYPE SetViewport(CONST D3DVIEWPORT9 *pViewport) override;
+	HRESULT STDMETHODCALLTYPE GetViewport(D3DVIEWPORT9 *pViewport) override;
+	HRESULT STDMETHODCALLTYPE SetMaterial(CONST D3DMATERIAL9 *pMaterial) override;
+	HRESULT STDMETHODCALLTYPE GetMaterial(D3DMATERIAL9 *pMaterial) override;
+	HRESULT STDMETHODCALLTYPE SetLight(DWORD Index, CONST D3DLIGHT9 *pLight) override;
+	HRESULT STDMETHODCALLTYPE GetLight(DWORD Index, D3DLIGHT9 *pLight) override;
+	HRESULT STDMETHODCALLTYPE LightEnable(DWORD Index, BOOL Enable) override;
+	HRESULT STDMETHODCALLTYPE GetLightEnable(DWORD Index, BOOL *pEnable) override;
+	HRESULT STDMETHODCALLTYPE SetClipPlane(DWORD Index, CONST float *pPlane) override;
+	HRESULT STDMETHODCALLTYPE GetClipPlane(DWORD Index, float *pPlane) override;
+	HRESULT STDMETHODCALLTYPE SetRenderState(D3DRENDERSTATETYPE State, DWORD Value) override;
+	HRESULT STDMETHODCALLTYPE GetRenderState(D3DRENDERSTATETYPE State, DWORD *pValue) override;
+	HRESULT STDMETHODCALLTYPE CreateStateBlock(D3DSTATEBLOCKTYPE Type, IDirect3DStateBlock9 **ppSB) override;
+	HRESULT STDMETHODCALLTYPE BeginStateBlock() override;
+	HRESULT STDMETHODCALLTYPE EndStateBlock(IDirect3DStateBlock9 **ppSB) override;
+	HRESULT STDMETHODCALLTYPE SetClipStatus(CONST D3DCLIPSTATUS9 *) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetClipStatus(D3DCLIPSTATUS9 *) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetTexture(DWORD Stage, IDirect3DBaseTexture9 **ppTexture) override;
+	HRESULT STDMETHODCALLTYPE SetTexture(DWORD Stage, IDirect3DBaseTexture9 *pTexture) override;
+	HRESULT STDMETHODCALLTYPE GetTextureStageState(DWORD Stage, D3DTEXTURESTAGESTATETYPE Type, DWORD *pValue) override;
+	HRESULT STDMETHODCALLTYPE SetTextureStageState(DWORD Stage, D3DTEXTURESTAGESTATETYPE Type, DWORD Value) override;
+	HRESULT STDMETHODCALLTYPE GetSamplerState(DWORD Sampler, D3DSAMPLERSTATETYPE Type, DWORD *pValue) override;
+	HRESULT STDMETHODCALLTYPE SetSamplerState(DWORD Sampler, D3DSAMPLERSTATETYPE Type, DWORD Value) override;
+	HRESULT STDMETHODCALLTYPE ValidateDevice(DWORD *pNumPasses) override { if (pNumPasses) *pNumPasses = 1; return S_OK; }
+	HRESULT STDMETHODCALLTYPE SetPaletteEntries(UINT, CONST PALETTEENTRY *) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetPaletteEntries(UINT, PALETTEENTRY *) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE SetCurrentTexturePalette(UINT) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetCurrentTexturePalette(UINT *pNumber) override { if (pNumber) *pNumber = 0; return S_OK; }
+	HRESULT STDMETHODCALLTYPE SetScissorRect(CONST RECT *pRect) override;
+	HRESULT STDMETHODCALLTYPE GetScissorRect(RECT *pRect) override;
+	HRESULT STDMETHODCALLTYPE SetSoftwareVertexProcessing(BOOL) override { return S_OK; }
+	BOOL    STDMETHODCALLTYPE GetSoftwareVertexProcessing() override { return FALSE; }
+	HRESULT STDMETHODCALLTYPE SetNPatchMode(float) override { return S_OK; }
+	float   STDMETHODCALLTYPE GetNPatchMode() override { return 0.0f; }
+	HRESULT STDMETHODCALLTYPE DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount) override;
+	HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(D3DPRIMITIVETYPE Type, INT BaseVertexIndex, UINT MinVertexIndex, UINT NumVertices, UINT startIndex, UINT primCount) override;
+	HRESULT STDMETHODCALLTYPE DrawPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount, CONST void *pVertexStreamZeroData, UINT VertexStreamZeroStride) override;
+	HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT MinVertexIndex, UINT NumVertices, UINT PrimitiveCount, CONST void *pIndexData, D3DFORMAT IndexDataFormat, CONST void *pVertexStreamZeroData, UINT VertexStreamZeroStride) override;
+	HRESULT STDMETHODCALLTYPE ProcessVertices(UINT, UINT, UINT, IDirect3DVertexBuffer9 *, IDirect3DVertexDeclaration9 *, DWORD) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE CreateVertexDeclaration(CONST D3DVERTEXELEMENT9 *pVertexElements, IDirect3DVertexDeclaration9 **ppDecl) override;
+	HRESULT STDMETHODCALLTYPE SetVertexDeclaration(IDirect3DVertexDeclaration9 *pDecl) override;
+	HRESULT STDMETHODCALLTYPE GetVertexDeclaration(IDirect3DVertexDeclaration9 **ppDecl) override;
+	HRESULT STDMETHODCALLTYPE SetFVF(DWORD FVF) override;
+	HRESULT STDMETHODCALLTYPE GetFVF(DWORD *pFVF) override;
+	HRESULT STDMETHODCALLTYPE CreateVertexShader(CONST DWORD *pFunction, IDirect3DVertexShader9 **ppShader) override;
+	HRESULT STDMETHODCALLTYPE SetVertexShader(IDirect3DVertexShader9 *pShader) override;
+	HRESULT STDMETHODCALLTYPE GetVertexShader(IDirect3DVertexShader9 **ppShader) override;
+	HRESULT STDMETHODCALLTYPE SetVertexShaderConstantF(UINT StartRegister, CONST float *pConstantData, UINT Vector4fCount) override;
+	HRESULT STDMETHODCALLTYPE GetVertexShaderConstantF(UINT StartRegister, float *pConstantData, UINT Vector4fCount) override;
+	HRESULT STDMETHODCALLTYPE SetVertexShaderConstantI(UINT StartRegister, CONST int *pConstantData, UINT Vector4iCount) override;
+	HRESULT STDMETHODCALLTYPE GetVertexShaderConstantI(UINT StartRegister, int *pConstantData, UINT Vector4iCount) override;
+	HRESULT STDMETHODCALLTYPE SetVertexShaderConstantB(UINT StartRegister, CONST BOOL *pConstantData, UINT BoolCount) override;
+	HRESULT STDMETHODCALLTYPE GetVertexShaderConstantB(UINT StartRegister, BOOL *pConstantData, UINT BoolCount) override;
+	HRESULT STDMETHODCALLTYPE SetStreamSource(UINT StreamNumber, IDirect3DVertexBuffer9 *pStreamData, UINT OffsetInBytes, UINT Stride) override;
+	HRESULT STDMETHODCALLTYPE GetStreamSource(UINT StreamNumber, IDirect3DVertexBuffer9 **ppStreamData, UINT *pOffsetInBytes, UINT *pStride) override;
+	HRESULT STDMETHODCALLTYPE SetStreamSourceFreq(UINT, UINT) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE GetStreamSourceFreq(UINT, UINT *pSetting) override { if (pSetting) *pSetting = 1; return S_OK; }
+	HRESULT STDMETHODCALLTYPE SetIndices(IDirect3DIndexBuffer9 *pIndexData) override;
+	HRESULT STDMETHODCALLTYPE GetIndices(IDirect3DIndexBuffer9 **ppIndexData) override;
+	HRESULT STDMETHODCALLTYPE CreatePixelShader(CONST DWORD *pFunction, IDirect3DPixelShader9 **ppShader) override;
+	HRESULT STDMETHODCALLTYPE SetPixelShader(IDirect3DPixelShader9 *pShader) override;
+	HRESULT STDMETHODCALLTYPE GetPixelShader(IDirect3DPixelShader9 **ppShader) override;
+	HRESULT STDMETHODCALLTYPE SetPixelShaderConstantF(UINT StartRegister, CONST float *pConstantData, UINT Vector4fCount) override;
+	HRESULT STDMETHODCALLTYPE GetPixelShaderConstantF(UINT StartRegister, float *pConstantData, UINT Vector4fCount) override;
+	HRESULT STDMETHODCALLTYPE SetPixelShaderConstantI(UINT StartRegister, CONST int *pConstantData, UINT Vector4iCount) override;
+	HRESULT STDMETHODCALLTYPE GetPixelShaderConstantI(UINT StartRegister, int *pConstantData, UINT Vector4iCount) override;
+	HRESULT STDMETHODCALLTYPE SetPixelShaderConstantB(UINT StartRegister, CONST BOOL *pConstantData, UINT BoolCount) override;
+	HRESULT STDMETHODCALLTYPE GetPixelShaderConstantB(UINT StartRegister, BOOL *pConstantData, UINT BoolCount) override;
+	HRESULT STDMETHODCALLTYPE DrawRectPatch(UINT, CONST float *, CONST D3DRECTPATCH_INFO *) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE DrawTriPatch(UINT, CONST float *, CONST D3DTRIPATCH_INFO *) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE DeletePatch(UINT) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE CreateQuery(D3DQUERYTYPE Type, IDirect3DQuery9 **ppQuery) override;
+
+	// Resource command helpers called by D11* resources
+	void RecordUploadBuffer(D11VertexBuffer9 *owner, ID3D11Buffer *buf, uint32_t offset, const void *data, uint32_t size,
+	                        bool isDynamic, bool discard, bool noOverwrite);
+	void RecordUploadBuffer(D11IndexBuffer9 *owner, ID3D11Buffer *buf, uint32_t offset, const void *data, uint32_t size,
+	                        bool isDynamic, bool discard, bool noOverwrite);
+	void RecordUploadTex2D(D11Surface9 *owner, ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv,
+	                       uint32_t subres, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+	                       const void *data, uint32_t rowPitch, bool genMips, bool fullSubres = false);
+	void RecordGenerateMips(D11Texture9 *owner, ID3D11ShaderResourceView *srv);
+	bool ReadbackSurfaceToCpu(D11Surface9 *surf);
+	bool ReadbackBufferToCpu(ID3D11Buffer *buf, uint8_t *dst, UINT bytes);
+
+	// Bottom-of-chain entry points for d3d9.dll detour bridge (MoonLoader/mimgui/SAMPFUNCS overlays)
+	HRESULT FinishPresent();
+	HRESULT EndSceneInternal();
+	HRESULT ResetInternal(D3DPRESENT_PARAMETERS *pPP);
+
+	// Bridge hooks for main.cpp & d3d9_proxy.cpp
+	HWND GameHwnd() const { return m_gameHwnd; }
+	bool GetGameSize(UINT &w, UINT &h) const { w = m_pp.BackBufferWidth; h = m_pp.BackBufferHeight; return w > 0 && h > 0; }
+	bool NeedsVirtualMapping() const;
+	void MapClientToGame(LONG &x, LONG &y) const;
+	void MapGameToClient(LONG &x, LONG &y) const;
+	bool IsDeactivating() const { return m_deactivating; }
+	UINT RefreshHz() const { return m_refreshHz; }
+	void MarkInputSampled();
+	void OnBefore2dStuff();
+	void *RenderPlayer(void *clump, RenderRwObject render);
+	void *RenderPlayerWeapon(void *atomic, RenderRwObject render);
+	DisplayTelemetry SnapshotTelemetry() const { return m_presenter.SnapshotTelemetry(true, m_refreshHz); }
+	ID3D11Device *D3D11Dev() const { return m_presenter.Device(); }
+	const D3DPRESENT_PARAMETERS &PresentParams() const { return m_pp; }
+
+	// StateBlock support
+	struct StateSnapshot {
+		uint64_t rsMask[4] = {};
+		DWORD    rsVal[256] = {};
+		uint64_t tssMask[8] = {};
+		DWORD    tssVal[8][36] = {};
+		uint32_t ssMask[16] = {};
+		DWORD    ssVal[16][16] = {};
+		uint16_t texMask = 0;
+		IDirect3DBaseTexture9 *tex[16] = {};
+		uint8_t  transformMask = 0; // bit 0=View,1=Proj,2..5=Tex0..3,6=World
+		D3DMATRIX transforms[7] = {};
+		bool     hasMat = false;
+		D3DMATERIAL9 mat = {};
+		bool     hasVp = false;
+		D3DVIEWPORT9 vp = {};
+		bool     hasScissor = false;
+		RECT     scissor = {};
+		bool     hasVS = false;
+		IDirect3DVertexShader9 *vs = nullptr;
+		bool     hasPS = false;
+		IDirect3DPixelShader9  *ps = nullptr;
+		bool     hasFVF = false;
+		DWORD    fvf = 0;
+		bool     hasVDecl = false;
+		IDirect3DVertexDeclaration9 *vdecl = nullptr;
+		bool     useFvf = true;
+		bool     hasIB = false;
+		IDirect3DIndexBuffer9 *ib = nullptr;
+		uint16_t streamMask = 0;
+		struct SBStream { IDirect3DVertexBuffer9 *vb = nullptr; UINT off = 0, stride = 0; } streams[16] = {};
+		uint8_t  lightRecorded = 0;
+		D3DLIGHT9 lights[8] = {};
+		bool     hasLightOn = false;
+		uint8_t  lightOnRecorded = 0;
+		uint8_t  lightOnMask = 0;
+	};
+	void CaptureStateBlock(StateSnapshot &sb, bool fullCapture);
+	void ApplyStateBlock(const StateSnapshot &sb);
+
+private:
+	void InitDefaultState();
+	double ComputeTargetFps() const;
+	bool CreateGameTargets(UINT w, UINT h);
+	void ReleaseGameTargets();
+	void FlushUpBatch();
+	void SyncVertexStreams(int64_t first, UINT count);
+	void SyncIndexedVertexStreams(D3DPRIMITIVETYPE type, INT baseVertex, UINT startIndex, UINT primCount);
+	void CommitDirtyStateBeforeDraw(bool isUpDraw);
+	void EnsureArenaRoom(uint32_t neededBytes, bool flushUp = true);
+	void FlushPendingCmdsSync(bool flushUp = true);
+	void SyncGtaRenderResolution(UINT w, UINT h, bool windowed);
+	void ReadGtaCameraParams(FrameCameraParams &out) const;
+	void ApplyBorderless(bool force);
+	void ApplyWindowed(UINT gameW, UINT gameH, bool forceStyle);
+	void ApplyD3DCursor(bool forceIgnorePos = false);
+	void HookWindowProc();
+	void UnhookWindowProc();
+	D11VertexDecl9 *GetOrCreateFvfDecl(DWORD fvf);
+
+	static bool ExecuteFrameCallback(void *user, int slot, ID3D11DeviceContext *ctx);
+	static LRESULT CALLBACK BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+	IDirect3D9             *m_parentD3D = nullptr;
+	HWND                    m_gameHwnd = nullptr;
+	D3DPRESENT_PARAMETERS   m_pp = {};
+	UINT                    m_adapter = 0;
+	D3DDEVTYPE              m_devType = D3DDEVTYPE_HAL;
+	DWORD                   m_behaviorFlags = 0;
+	LUID                    m_luid = {};
+	bool                    m_hasLuid = false;
+	volatile LONG           m_ref = 1;
+
+	D3D11Presenter          m_presenter;
+	D3D11Executor           m_executor;
+	FrameCmdBuffer          m_cmdBuf[2];
+	int                     m_writeSlot = 0;
+	int                     m_frontSlot = 0;
+	bool                    m_hasPresented = false;
+	bool                    m_inPresent = false;
+	bool                    m_inReset = false;
+	bool                    m_inEndScene = false;
+	uint32_t                m_frameSeq = 1;
+
+	// Native double-buffered D3D11 game targets (zero copies between D3D9 and D3D11!)
+	ID3D11Texture2D          *m_colorTex[2] = {};
+	ID3D11RenderTargetView   *m_colorRtv[2] = {};
+	ID3D11RenderTargetView   *m_hudWeightRtv[2] = {};
+	ID3D11ShaderResourceView *m_hudWeightSrv[2] = {};
+	ID3D11ShaderResourceView *m_colorSrv[2] = {};
+	ID3D11Texture2D          *m_world3dTex[2] = {};
+	ID3D11ShaderResourceView *m_world3dSrv[2] = {};
+	ID3D11Texture2D          *m_depthTex[2] = {};
+	ID3D11DepthStencilView   *m_depthDsv[2] = {};
+	ID3D11Texture2D          *m_depthSnapTex[2] = {};
+	ID3D11ShaderResourceView *m_depthSnapSrv[2] = {};
+	ID3D11Texture2D          *m_actorTex[2] = {};
+	ID3D11ShaderResourceView *m_actorSrv[2] = {};
+
+	D11Surface9              *m_mainBBSurf = nullptr;
+	D11Surface9              *m_mainDSSurf = nullptr;
+	D11SwapChain9            *m_swapChain9 = nullptr;
+
+	// Current logical D3D9 state on GTA main thread
+	IDirect3DSurface9        *m_curRT[4] = {};
+	IDirect3DSurface9        *m_curDS = nullptr;
+	bool                      m_rt0IsBackBuffer = true;
+	D3DVIEWPORT9              m_curVp = {};
+	RECT                      m_curScissor = {};
+	DWORD                     m_rs[256] = {};
+	DWORD                     m_tss[8][36] = {};
+	DWORD                     m_ss[16][16] = {};
+	IDirect3DBaseTexture9    *m_tex[16] = {};
+	D3DMATRIX                 m_transforms[7] = {}; // 0=View,1=Proj,2..5=Tex0..3,6=World
+	D3DMATERIAL9              m_mat = {};
+	D3DLIGHT9                 m_lights[8] = {};
+	bool                      m_lightOn[8] = {};
+	float                     m_clipPlanes[6][4] = {};
+	IDirect3DVertexShader9   *m_vs = nullptr;
+	IDirect3DPixelShader9    *m_ps = nullptr;
+	IDirect3DVertexDeclaration9 *m_vdecl = nullptr;
+	DWORD                     m_fvf = 0;
+	bool                      m_useFvf = true;
+	IDirect3DIndexBuffer9    *m_ib = nullptr;
+	struct StreamState {
+		IDirect3DVertexBuffer9 *vb = nullptr;
+		UINT offset = 0;
+		UINT stride = 0;
+		D11VertexBuffer9 *native = nullptr;
+	};
+	StreamState               m_streams[16] = {};
+	uint16_t                  m_deferredStreams = 0;
+	float                     m_vsConstF[256][4] = {};
+	float                     m_psConstF[256][4] = {};
+	int                       m_vsConstI[16][4] = {};
+	int                       m_psConstI[16][4] = {};
+	uint32_t                  m_vsConstB[16] = {};
+	uint32_t                  m_psConstB[16] = {};
+	D3DGAMMARAMP              m_gamma = {};
+
+	// Dirty state tracking (lazy commit: only emits changed state to CmdBuffer right before Draw!)
+	uint64_t m_dirtyRs[4] = {};
+	uint64_t m_dirtyTss[8] = {};
+	uint32_t m_dirtySs[16] = {};
+	uint16_t m_dirtyTex = 0;
+	uint8_t  m_dirtyTransform = 0;
+	bool     m_dirtyMat = true;
+	uint8_t  m_dirtyLight = 0;
+	uint8_t  m_dirtyLightEn = 0;
+	bool     m_dirtyVS = true;
+	bool     m_dirtyPS = true;
+	bool     m_dirtyVDecl = true;
+	bool     m_dirtyIB = true;
+	uint16_t m_dirtyStream = 0;
+	bool     m_dirtyTargets = true;
+	bool     m_dirtyVp = true;
+	bool     m_dirtyScissor = true;
+	int      m_vsConstFMin = 256, m_vsConstFMax = -1;
+	int      m_psConstFMin = 256, m_psConstFMax = -1;
+	bool     m_dirtyVsI = false, m_dirtyPsI = false;
+	bool     m_dirtyVsB = false, m_dirtyPsB = false;
+
+	// StateBlock recording
+	bool           m_recordingSB = false;
+	StateSnapshot  m_recSnap = {};
+
+	// FVF -> D11VertexDecl9 cache
+	std::unordered_map<DWORD, D11VertexDecl9 *> m_fvfCache;
+
+	// Consecutive TRIANGLELIST UP-draw coalescing buffer (chat glyphs, nametags, ImGui, 3D text)
+	static constexpr UINT kUpBatchMaxBytes   = 65536u;
+	static constexpr UINT kUpBatchMaxIndices = 16384u;
+	uint8_t  m_upVertBuf[kUpBatchMaxBytes];
+	uint16_t m_upIdxBuf[kUpBatchMaxIndices];
+	UINT     m_upVertBytes = 0;
+	UINT     m_upVertCount = 0;
+	UINT     m_upIdxCount  = 0;
+	UINT     m_upPrimCount = 0;
+	UINT     m_upStride    = 0;
+	bool     m_upIndexed   = false;
+
+	// Scene / Window / Reflex / Rain / Pacer state
+	bool             m_borderless = true;
+	bool             m_appliedBorderlessStyle = false;
+	bool             m_inOwnResize = false;
+	bool             m_inSizeMove = false;
+	bool             m_closing = false;
+	bool             m_isMinimized = false;
+	bool             m_isForeground = true;
+	bool             m_everActivated = false;
+	bool             m_deactivating = false;
+	bool             m_hasDesktopCursor = false;
+	POINT            m_desktopCursor = {};
+	HCURSOR          m_hD3dCursor = nullptr;
+	bool             m_d3dCursorVisible = false;
+	bool             m_hasUserWinRect = false;
+	RECT             m_userWinRect = {};
+	bool             m_hasWantWinRect = false;
+	RECT             m_wantWinRect = {};
+	DWORD            m_modeGuardUntil = 0;
+	DWORD            m_pendingWinResizeTick = 0;
+	DWORD            m_lastWinSyncTick = 0;
+	UINT             m_cachedClientW = 0;
+	UINT             m_cachedClientH = 0;
+	UINT             m_logicalBaseW = 0;
+	UINT             m_logicalBaseH = 0;
+	UINT             m_fullscreenW = 0;
+	UINT             m_fullscreenH = 0;
+	UINT             m_refreshHz = 60;
+	UINT             m_startupFrames = 0;
+	DWORD            m_initTick = 0;
+	bool             m_pendingForceWindowed = false;
+	bool             m_forceWinInverted = false;
+	bool             m_lastCallerWindowed = false;
+	bool             m_hasSavedRwMode = false;
+	int              m_savedRwModeIdx = -1;
+	DWORD            m_savedRwModeFlags = 0;
+	WNDPROC          m_prevWndProc = nullptr;
+	bool             m_isUnicodeWnd = false;
+	LONG             m_cfgSeq = 0;
+
+	uint64_t         m_curFrameId = 0;
+	int64_t          m_curInputQpc = 0;
+	int64_t          m_profFrameStartQpc = 0;
+	int64_t          m_profLastPresentExitQpc = 0;
+	float            m_profLastWaitSlotMs = 0.0f;
+	bool             m_inputSampledThisFrame = false;
+	bool             m_renderStartedThisFrame = false;
+	bool             m_frontEndFrame = false;
+	HANDLE           m_mmcssGame = nullptr;
+	bool             m_captured3dThisFrame = false;
+	bool             m_has3dMaskThisFrame = false;
+	bool             m_hasDepthThisFrame = false;
+	bool             m_hasCameraParamsThisFrame = false;
+	bool             m_hasSceneMats = false;
+	D3DMATRIX        m_sceneViewMat = {};
+	D3DMATRIX        m_sceneProjMat = {};
+	FrameCameraParams m_curCamParams = {};
+	FramePacer       m_pacer;
+	RoadSurfaceCache m_roadSurfaceCache;
+	PlayerReflection m_playerMirror;
+	bool             m_replayPlayerDraw = false;
+	bool             m_actorCaptured = false;
+	float            m_actorGround[4] = {};
+};
+
+D3D11Device9 *GetActiveD3D11Device();
+void SetD3D11RawWindowFns(SetCursorPos_t setCur, GetClientRect_t getCr,
+                          ScreenToClient_t stc = nullptr, ClientToScreen_t cts = nullptr);
+void SetD3D11DetourEntries(void *presentEntry, void *resetEntry, void *endSceneEntry);
+IDirect3DDevice9 *CreateNativeD3D11Device9(IDirect3D9 *parentD3D, HWND gameHwnd,
+                                           D3DPRESENT_PARAMETERS *pPP, UINT adapter,
+                                           D3DDEVTYPE devType, DWORD behaviorFlags,
+                                           LUID luid, bool hasLuid);
+
+} // namespace d11

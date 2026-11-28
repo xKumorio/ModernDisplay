@@ -2,6 +2,7 @@
 #include "config.h"
 #include "log.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,11 @@ const char *ScalingModeName(ScalingMode m)
 	return "stretch";
 }
 
+const char *RenderBackendName(RenderBackend b)
+{
+	return (b == RenderBackend::D3D11) ? "d3d11" : "d3d9";
+}
+
 void FormatFpsLimit(int v, char *buf, size_t cap)
 {
 	if (v < 0)      snprintf(buf, cap, "auto");
@@ -66,13 +72,63 @@ static void BuildIniPath(char *out, size_t cap)
 	snprintf(out, cap, "%s\\%s.ini", g_dir, MD_NAME);
 }
 
+static FILETIME g_lastIniWriteTime = {};
+static bool     g_hasIniWriteTime = false;
+
+static void RecordIniWriteTime()
+{
+	char path[MAX_PATH];
+	BuildIniPath(path, sizeof(path));
+	WIN32_FILE_ATTRIBUTE_DATA fad = {};
+	if (GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) {
+		g_lastIniWriteTime = fad.ftLastWriteTime;
+		g_hasIniWriteTime = true;
+	}
+}
+
+void ConfigPollHotReload()
+{
+	static DWORD s_lastPoll = 0;
+	DWORD now = GetTickCount();
+	if (now - s_lastPoll < 500) return;
+	s_lastPoll = now;
+
+	char path[MAX_PATH];
+	BuildIniPath(path, sizeof(path));
+	WIN32_FILE_ATTRIBUTE_DATA fad = {};
+	if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return;
+	if (!g_hasIniWriteTime) {
+		g_lastIniWriteTime = fad.ftLastWriteTime;
+		g_hasIniWriteTime = true;
+		return;
+	}
+	if (fad.ftLastWriteTime.dwLowDateTime != g_lastIniWriteTime.dwLowDateTime ||
+	    fad.ftLastWriteTime.dwHighDateTime != g_lastIniWriteTime.dwHighDateTime) {
+		g_lastIniWriteTime = fad.ftLastWriteTime;
+		ConfigLoad();
+	}
+}
+
 void ConfigSave()
 {
 	char path[MAX_PATH];
 	BuildIniPath(path, sizeof(path));
+	char temp[MAX_PATH];
+	const int tempLength = snprintf(temp, sizeof(temp), "%s.%lu.tmp", path, GetCurrentProcessId());
+	if (tempLength < 0 || tempLength >= (int)sizeof(temp)) return;
 
 	FILE *f = nullptr;
-	if (fopen_s(&f, path, "w") != 0 || !f) return;
+	if (fopen_s(&f, temp, "w") != 0 || !f) return;
+	const auto finishWrite = [&]() {
+		const bool complete = !ferror(f);
+		const bool closed = fclose(f) == 0;
+		if (!complete || !closed || !MoveFileExA(temp, path, MOVEFILE_REPLACE_EXISTING)) {
+			Log("Config: could not save ModernDisplay.ini");
+			DeleteFileA(temp);
+			return;
+		}
+		RecordIniWriteTime();
+	};
 
 	char fpsStr[16];
 	FormatFpsLimit(g_cfg.fpsLimit, fpsStr, sizeof(fpsStr));
@@ -116,6 +172,10 @@ void ConfigSave()
 			";   1 - enabled (recommended)\n"
 			";   0 - disabled (synchronous present on game thread, for debugging)\n"
 			"async_present=%d\n"
+			"; In-game: /md vsync <0|1>; synchronized output on fixed-refresh displays.\n"
+			"vsync=%d\n"
+			"; In-game: /md native <0|1>; render at the output resolution in borderless mode.\n"
+			"native_resolution=%d\n"
 			"; Experimental: shared render targets with async present when MSAA=0 and discard swap effect.\n"
 			"direct_render_targets=%d\n\n"
 
@@ -222,6 +282,28 @@ void ConfigSave()
 			"; In-game: /md fog <0..100> (or /md fog 0.25)\n"
 			"fog=%.2f\n\n"
 
+			"; Screen-Space Sun Contact Shadows (~0.12 ms GPU, 0%% CPU, auto-off in interiors/night).\n"
+			"; Casts sharp sun shadows from cars, peds, poles, and buildings using the Z-buffer.\n"
+			"; In-game: /md sss <0..100> (or /md shadows 0.75)\n"
+			"sun_shadows=%.2f\n\n"
+
+			"; Procedural PBR micro-relief normals + Cook-Torrance GGX specular highlights (~0.08 ms GPU).\n"
+			"; Gives asphalt, brick, and vehicles physical sunlight response without replacing textures.\n"
+			"; In-game: /md pbr <0..100> (or /md pbr 0.65)\n"
+			"pbr_relief=%.2f\n\n"
+
+			"; Photographic cloud layers lit by the time of day and weather (outdoors only).\n"
+			"; Respects live GTA SA timecycle, weather, and night skies.\n"
+			"; In-game: /md sky <0..100> (or /md clouds 0.85)\n"
+			"sky_clouds=%.2f\n\n"
+			"; World brightness: /md br 25..150 (100 = default)\n"
+			"brightness=%d\n\n"
+
+			"; Deferred Dynamic Point Lights (~0.08 ms GPU, live GTA SA CPointLights).\n"
+			"; Headlights, streetlamps, and explosions cast real diffuse + GGX specular light.\n"
+			"; In-game: /md lights <0..100> (or /md lights 0.80)\n"
+			"dyn_lights=%.2f\n\n"
+
 			"; Filmic tonemapping (ACES Filmic / AgX) + 3D-only local contrast Clarity (~0.02 ms).\n"
 			"; Prevents blown-out skies and muddy shadows while adding material depth.\n"
 			"; In-game: /md tonemap <0|1|2|off|aces|agx> (or /md tm)\n"
@@ -323,6 +405,8 @@ void ConfigSave()
 			1,
 			ReflexModeName(g_cfg.reflex),
 			g_cfg.asyncPresent ? 1 : 0,
+			g_cfg.vsync ? 1 : 0,
+			g_cfg.nativeResolution ? 1 : 0,
 			g_cfg.directRenderTargets ? 1 : 0,
 			g_cfg.stateCache ? 1 : 0,
 			g_cfg.smartManaged ? 1 : 0,
@@ -343,6 +427,10 @@ void ConfigSave()
 			g_cfg.bloomStrength,
 			g_cfg.bloomFlare ? 1 : 0,
 			g_cfg.fogStrength,
+			g_cfg.sunShadows,
+			g_cfg.pbrRelief,
+			g_cfg.skyClouds, g_cfg.brightness,
+			g_cfg.dynLights,
 			g_cfg.tonemapMode,
 			g_cfg.clarity,
 			g_cfg.sharpness,
@@ -358,7 +446,7 @@ void ConfigSave()
 			g_cfg.overlay ? 1 : 0,
 			g_cfg.forceWindowed ? 1 : 0,
 			g_cfg.windowUiFix ? 1 : 0);
-		fclose(f);
+		finishWrite();
 		return;
 	}
 
@@ -396,6 +484,10 @@ void ConfigSave()
 		";   1 — включён (рекомендуется)\n"
 		";   0 — выключен (синхронный вывод в основном потоке игры, для отладки)\n"
 		"async_present=%d\n"
+		"; /md vsync <0|1> — вертикальная синхронизация для мониторов с фиксированной частотой.\n"
+		"vsync=%d\n"
+		"; /md native <0|1> — рендер в разрешении вывода в режиме без рамки.\n"
+		"native_resolution=%d\n"
 		"; Эксперимент: общие render targets при async present без MSAA и с discard swap effect.\n"
 		"direct_render_targets=%d\n\n"
 
@@ -502,6 +594,28 @@ void ConfigSave()
 		"; Команда в игре: /md fog <0..100> (или /md fog 0.25)\n"
 		"fog=%.2f\n\n"
 
+		"; Экранные солнечные тени Screen-Space Sun Shadows (~0.12 мс GPU, 0%% CPU, авто-выкл в интерьерах и ночью).\n"
+		"; Рисует чёткие контактные тени от машин, персонажей, столбов и зданий по Z-буферу.\n"
+		"; Команда в игре: /md sss <0..100> (или /md shadows 0.75)\n"
+		"sun_shadows=%.2f\n\n"
+
+		"; Процедурный PBR микрорельеф нормалей + физические блики GGX (~0.08 мс GPU).\n"
+		"; Асфальт, кирпич и кузова машин физически реагируют на солнце и фары без замены текстур.\n"
+		"; Команда в игре: /md pbr <0..100> (или /md pbr 0.65)\n"
+		"pbr_relief=%.2f\n\n"
+
+		"; Панорамы облаков с освещением по времени суток и погоде (только на улице).\n"
+		"; Подстраивается под живой таймцикл, погоду и ночное небо GTA SA.\n"
+		"; Команда в игре: /md sky <0..100> (или /md clouds 0.85)\n"
+		"sky_clouds=%.2f\n\n"
+		"; Яркость мира: /md br 25..150 (100 = исходная)\n"
+		"brightness=%d\n\n"
+
+		"; Отложенное динамическое освещение (~0.08 мс GPU, живые источники CPointLights GTA SA).\n"
+		"; Фары, уличные фонари и взрывы дают реальный диффузный свет и GGX-блики на поверхностях.\n"
+		"; Команда в игре: /md lights <0..100> (или /md lights 0.80)\n"
+		"dyn_lights=%.2f\n\n"
+
 		"; Киношный тонмаппинг (ACES Filmic / AgX) + локальный контраст Clarity (3D-only, ~0.02 мс).\n"
 		"; Небо не выбивается в плоский белый, тени не проваливаются в грязь, материалы получают объём.\n"
 		"; Команда в игре: /md tonemap <0|1|2|off|aces|agx> (или /md tm)\n"
@@ -603,6 +717,8 @@ void ConfigSave()
 		0,
 		ReflexModeName(g_cfg.reflex),
 		g_cfg.asyncPresent ? 1 : 0,
+		g_cfg.vsync ? 1 : 0,
+		g_cfg.nativeResolution ? 1 : 0,
 		g_cfg.directRenderTargets ? 1 : 0,
 		g_cfg.stateCache ? 1 : 0,
 		g_cfg.smartManaged ? 1 : 0,
@@ -623,6 +739,10 @@ void ConfigSave()
 		g_cfg.bloomStrength,
 		g_cfg.bloomFlare ? 1 : 0,
 		g_cfg.fogStrength,
+		g_cfg.sunShadows,
+		g_cfg.pbrRelief,
+		g_cfg.skyClouds, g_cfg.brightness,
+		g_cfg.dynLights,
 		g_cfg.tonemapMode,
 		g_cfg.clarity,
 		g_cfg.sharpness,
@@ -639,7 +759,16 @@ void ConfigSave()
 		g_cfg.forceWindowed ? 1 : 0,
 		g_cfg.windowUiFix ? 1 : 0);
 
-	fclose(f);
+	finishWrite();
+}
+
+bool ParseBrightness(const char *value, int &percent)
+{
+	char *end = nullptr;
+	const long n = strtol(value, &end, 10);
+	if (end == value || *end || n < 25 || n > 150) return false;
+	percent = static_cast<int>(n);
+	return true;
 }
 
 void ConfigLoad()
@@ -648,8 +777,10 @@ void ConfigLoad()
 	BuildIniPath(path, sizeof(path));
 
 	FILE *f = nullptr;
-	if (fopen_s(&f, path, "r") != 0 || !f) {
-		ConfigSave();
+	const errno_t openErr = fopen_s(&f, path, "r");
+	if (openErr != 0 || !f) {
+		if (openErr == ENOENT) ConfigSave();
+		else Log("Config: ModernDisplay.ini could not be read (error=%d)", openErr);
 		ConfigNotifyChanged();
 		return;
 	}
@@ -660,6 +791,7 @@ void ConfigLoad()
 	bool hasStateCache = false, hasSmartManaged = false, hasAsyncShot = false, hasWinUiFix = false, hasLegacyKey = false;
 	bool hasAo = false, hasAa = false, hasAf = false, hasDeband = false, hasScale = false;
 	bool hasSsr = false, hasGi = false, hasRainFx = false, hasRainLighting = false, hasBloom = false, hasFog = false, hasTonemap = false, hasClarity = false;
+	bool hasSunShadows = false, hasPbrRelief = false, hasSkyClouds = false, hasDynLights = false;
 	while (fgets(line, sizeof(line), f)) {
 		if (!sawRuComments && strstr(line, "Все настройки ниже")) sawRuComments = true;
 		if (!sawEnComments && strstr(line, "All settings below")) sawEnComments = true;
@@ -682,17 +814,30 @@ void ConfigLoad()
 		char *v = eq + 1;
 		TrimStr(k);
 		TrimStr(v);
-		if (!k[0] || !v[0]) continue;
+		if (!k[0]) continue;
+		if (_stricmp(k, "lut") == 0) {
+			if (!v[0] || _stricmp(v, "off") == 0 || strcmp(v, "0") == 0) g_cfg.lutName[0] = 0;
+			else strncpy_s(g_cfg.lutName, v, _TRUNCATE);
+			continue;
+		}
+		if (!v[0]) continue;
 
 		if (_stricmp(k, "english") == 0) {
 			g_cfg.english = (atoi(v) != 0);
 			hasLang = true;
+		} else if (_stricmp(k, "backend") == 0 || _stricmp(k, "renderer") == 0) {
+			g_cfg.backend = RenderBackend::D3D11;
+			hasLegacyKey = true;
 		} else if (_stricmp(k, "reflex") == 0 || _stricmp(k, "low_latency") == 0) {
 			if (_stricmp(v, "off") == 0 || strcmp(v, "0") == 0)       g_cfg.reflex = ReflexMode::Off;
 			else if (_stricmp(v, "on") == 0 || strcmp(v, "1") == 0)  g_cfg.reflex = ReflexMode::On;
 			else                                                     g_cfg.reflex = ReflexMode::Boost;
 		} else if (_stricmp(k, "async_present") == 0) {
 			g_cfg.asyncPresent = (atoi(v) != 0);
+		} else if (_stricmp(k, "vsync") == 0) {
+			g_cfg.vsync = (atoi(v) != 0);
+		} else if (_stricmp(k, "native_resolution") == 0) {
+			g_cfg.nativeResolution = (atoi(v) != 0);
 		} else if (_stricmp(k, "direct_render_targets") == 0) {
 			g_cfg.directRenderTargets = (atoi(v) != 0);
 		} else if (_stricmp(k, "state_cache") == 0) {
@@ -758,6 +903,28 @@ void ConfigLoad()
 			if (fg > 1.0f) fg *= 0.01f;
 			g_cfg.fogStrength = ClampF(fg, 0.0f, 1.0f);
 			hasFog = true;
+		} else if (_stricmp(k, "sun_shadows") == 0 || _stricmp(k, "sss") == 0) {
+			float ss = (float)atof(v);
+			if (ss > 1.0f) ss *= 0.01f;
+			g_cfg.sunShadows = ClampF(ss, 0.0f, 1.0f);
+			hasSunShadows = true;
+		} else if (_stricmp(k, "pbr_relief") == 0 || _stricmp(k, "pbr") == 0) {
+			float pr = (float)atof(v);
+			if (pr > 1.0f) pr *= 0.01f;
+			g_cfg.pbrRelief = ClampF(pr, 0.0f, 1.0f);
+			hasPbrRelief = true;
+		} else if (_stricmp(k, "brightness") == 0) {
+			ParseBrightness(v, g_cfg.brightness);
+		} else if (_stricmp(k, "sky_clouds") == 0 || _stricmp(k, "sky") == 0) {
+			float sc = (float)atof(v);
+			if (sc > 1.0f) sc *= 0.01f;
+			g_cfg.skyClouds = ClampF(sc, 0.0f, 1.0f);
+			hasSkyClouds = true;
+		} else if (_stricmp(k, "dyn_lights") == 0 || _stricmp(k, "lights") == 0) {
+			float dl = (float)atof(v);
+			if (dl > 1.0f) dl *= 0.01f;
+			g_cfg.dynLights = ClampF(dl, 0.0f, 1.0f);
+			hasDynLights = true;
 		} else if (_stricmp(k, "tonemap") == 0 || _stricmp(k, "tm") == 0) {
 			if (_stricmp(v, "off") == 0) g_cfg.tonemapMode = 0;
 			else if (_stricmp(v, "aces") == 0 || _stricmp(v, "on") == 0) g_cfg.tonemapMode = 1;
@@ -829,16 +996,19 @@ void ConfigLoad()
 	// Auto-upgrade older INIs or rewrite comments when language changed
 	bool langMismatch = (g_cfg.english && !sawEnComments) || (!g_cfg.english && !sawRuComments);
 	if (!hasRainLighting) g_cfg.rainLighting = g_cfg.rainFx;
+	g_cfg.backend = RenderBackend::D3D11;
 	if (!hasLang || langMismatch || !hasStateCache || !hasSmartManaged || !hasAsyncShot || !hasWinUiFix || hasLegacyKey ||
 	    !hasAo || !hasAa || !hasAf || !hasDeband || !hasScale ||
-	    !hasSsr || !hasGi || !hasRainFx || !hasRainLighting || !hasBloom || !hasFog || !hasTonemap || !hasClarity)
+	    !hasSsr || !hasGi || !hasRainFx || !hasRainLighting || !hasBloom || !hasFog || !hasTonemap || !hasClarity ||
+	    !hasSunShadows || !hasPbrRelief || !hasSkyClouds || !hasDynLights)
 		ConfigSave();
+	RecordIniWriteTime();
 	ConfigNotifyChanged();
 
 	char fpsStr[16];
 	FormatFpsLimit(g_cfg.fpsLimit, fpsStr, sizeof(fpsStr));
-	Log("Config: reflex=%s, async=%d, cache=%d, managed=%d, shot=%d, fps=%s, bgfps=%d, ao=%d(%.2f), aa=%d, ssr=%d, gi=%.2f, rainfx=%d, bloom=%.2f(flare=%d), fog=%.2f, tm=%d, clarity=%.2f, cas=%.2f(3d=%d), af=%dx, vib=%.2f, deband=%d, 10b=%d, lut='%s', ssaa=%.2f, scale=%s, gamma=%d, hud=%d, win=%d",
-		ReflexModeName(g_cfg.reflex), g_cfg.asyncPresent ? 1 : 0, g_cfg.stateCache ? 1 : 0, g_cfg.smartManaged ? 1 : 0,
+	Log("Config: backend=%s, reflex=%s, async=%d, cache=%d, managed=%d, shot=%d, fps=%s, bgfps=%d, ao=%d(%.2f), aa=%d, ssr=%d, gi=%.2f, rainfx=%d, bloom=%.2f(flare=%d), fog=%.2f, tm=%d, clarity=%.2f, cas=%.2f(3d=%d), af=%dx, vib=%.2f, deband=%d, 10b=%d, lut='%s', ssaa=%.2f, scale=%s, gamma=%d, hud=%d, win=%d",
+		RenderBackendName(g_cfg.backend), ReflexModeName(g_cfg.reflex), g_cfg.asyncPresent ? 1 : 0, g_cfg.stateCache ? 1 : 0, g_cfg.smartManaged ? 1 : 0,
 		g_cfg.asyncScreenshot ? 1 : 0, fpsStr, g_cfg.bgFpsLimit,
 		g_cfg.aoQuality, g_cfg.aoStrength, g_cfg.aaQuality, g_cfg.ssrQuality,
 		g_cfg.giStrength, g_cfg.rainFx ? 1 : 0,

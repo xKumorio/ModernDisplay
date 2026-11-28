@@ -2,12 +2,14 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <intrin.h>
+#include <algorithm>
 #include <stdio.h>
 #include <string.h>
 
 #pragma intrinsic(_ReturnAddress)
 
 #include "core/config.h"
+#include "core/frame_pacer.h"
 #include "core/log.h"
 #include "core/patch.h"
 #include "gfx/d3d9_proxy.h"
@@ -46,6 +48,8 @@ static DispatchMessageA_t  g_origDispatchMessageA = nullptr;
 static DispatchMessageW_t  g_origDispatchMessageW = nullptr;
 static bool                g_d3d9Hooked = false;
 static bool                g_d3d9Incompatible = false;
+static HMODULE             g_pinnedD3D9 = nullptr;
+static volatile LONG       g_d3d9HookStarted = 0;
 
 namespace {
 
@@ -204,10 +208,12 @@ static LRESULT WINAPI hkDispatchMessageW(const MSG *lpMsg)
 	return g_origDispatchMessageW ? g_origDispatchMessageW(lpMsg) : 0;
 }
 
+static bool IsGameFrontendOpen();
+
 static BOOL WINAPI hkSetCursorPos(int x, int y)
 {
 	HWND gw = GetActiveGameWindow();
-	if (gw && (IsGameWindowDeactivating() || IsIconic(gw) || GetForegroundWindow() != gw))
+	if (gw && (IsGameWindowDeactivating() || IsIconic(gw) || !IsPresentationForeground(gw)))
 		return TRUE;
 	return g_origSetCursorPos ? g_origSetCursorPos(x, y) : TRUE;
 }
@@ -216,15 +222,86 @@ static BOOL WINAPI hkClipCursor(const RECT *lpRect)
 {
 	HWND gw = GetActiveGameWindow();
 	if (lpRect && gw) {
-		bool degenerate = (lpRect->right - lpRect->left <= 4) || (lpRect->bottom - lpRect->top <= 4);
-		if (degenerate || IsGameWindowDeactivating() || IsIconic(gw) || GetForegroundWindow() != gw)
+		if (IsGameFrontendOpen() && IsPresentationForeground(gw))
 			return g_origClipCursor ? g_origClipCursor(nullptr) : TRUE;
+		bool degenerate = (lpRect->right - lpRect->left <= 4) || (lpRect->bottom - lpRect->top <= 4);
+		if (degenerate || IsGameWindowDeactivating())
+			return g_origClipCursor ? g_origClipCursor(nullptr) : TRUE;
+		if (IsIconic(gw) || !IsPresentationForeground(gw))
+			return TRUE;
 	}
 	return g_origClipCursor ? g_origClipCursor(lpRect) : TRUE;
 }
 
 static DWORD g_origGameProcess = 0;
 static DWORD g_origRenderEffects = 0;
+
+static bool IsGameFrontendOpen()
+{
+	if (!g_origRenderEffects) return false;
+	__try {
+		return *reinterpret_cast<const BYTE *>(0xBA67A4) != 0;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
+void ReadRadarBounds(UINT width, UINT height, float (&bounds)[4])
+{
+	if (!g_origRenderEffects || IsGameFrontendOpen() || !width || !height) return;
+	struct RadarPoint { float x, y; };
+	using ToScreen = void (__cdecl *)(RadarPoint &, const RadarPoint &);
+	const auto transform = reinterpret_cast<ToScreen>(0x583480);
+	const RadarPoint corners[] = { {-1, -1}, {-1, 1}, {1, -1}, {1, 1} };
+	RadarPoint points[4] = {};
+	__try {
+		for (int i = 0; i < 4; ++i) transform(points[i], corners[i]);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return;
+	}
+	float left = points[0].x, right = left, top = points[0].y, bottom = top;
+	for (const auto &p : points) {
+		left = (std::min)(left, p.x);
+		right = (std::max)(right, p.x);
+		top = (std::min)(top, p.y);
+		bottom = (std::max)(bottom, p.y);
+	}
+	if (!(right - left > 16 && right - left < width * 0.5f &&
+	      bottom - top > 16 && bottom - top < height * 0.5f)) return;
+	const float pad = height / 90.0f;
+	bounds[0] = (left - pad) / width;
+	bounds[1] = (top - pad) / height;
+	bounds[2] = (right + pad) / width;
+	bounds[3] = (bottom + pad) / height;
+}
+
+void PollGameFrontendMouse()
+{
+	static bool wasActive = false;
+	HWND window = GetActiveGameWindow();
+	const bool active = IsGameFrontendOpen() && IsPresentationForeground(window) && !IsIconic(window);
+	if (active && !wasActive) {
+		if (g_origClipCursor) g_origClipCursor(nullptr);
+		else ClipCursor(nullptr);
+	}
+	wasActive = active;
+	if (!active) return;
+
+	POINT pos = {};
+	RECT rect = {};
+	if (!GetCursorPos(&pos) ||
+	    !(g_origScreenToClient ? g_origScreenToClient(window, &pos) : ScreenToClient(window, &pos)) ||
+	    !(g_origGetClientRect ? g_origGetClientRect(window, &rect) : GetClientRect(window, &rect)) ||
+	    !PtInRect(&rect, pos)) return;
+	if (NeedsVirtualClientMapping()) MapPhysicalClientToGame(pos.x, pos.y);
+
+	// GTA's menu reads these WM_MOUSEMOVE coordinates. SA-MP can consume that message.
+	__try {
+		*reinterpret_cast<LONG *>(0xBA6828) = pos.x;
+		*reinterpret_cast<LONG *>(0xBA682C) = pos.y;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
+}
 static DWORD g_origWheelSpray = 0;
 static DWORD g_origClumpRender = 0;
 static void *__cdecl hkEntityClumpRender(void *clump)
@@ -243,14 +320,33 @@ static void *__cdecl hkWeaponAtomicRender(void *atomic)
 {
 	auto render = reinterpret_cast<RenderRwObject>(g_origWeaponAtomicRender);
 	const BYTE *player = *reinterpret_cast<const BYTE *const *>(0xB6F5F0);
-	const void *owner = *reinterpret_cast<void *const *>(static_cast<const BYTE *>(atomic) + 0x3C);
-	if (player && owner && *reinterpret_cast<void *const *>(player + 0x4F4) == owner)
-		return RenderEquippedAtomic(atomic, render);
+	if (atomic && player) {
+		const void *owner = *reinterpret_cast<void *const *>(static_cast<const BYTE *>(atomic) + 0x3C);
+		if (owner && *reinterpret_cast<void *const *>(player + 0x4F4) == owner)
+			return RenderEquippedAtomic(atomic, render);
+	}
 	return render(atomic);
 }
 
 static DWORD g_origRainHaze = 0;
 static DWORD g_origRainSplash = 0;
+
+// In GTA:SA 1.0 US, CWeather::AddRain (0x72A9A0) and CWeather::RenderRainStreaks (0x72AF70)
+// call CCullZones::CamNoRain (0x72DDB0) / PlayerNoRain (0x72DDC0), which suppress rain under
+// bridges and overpasses. Restrict rain suppression strictly to interiors (CGame::currArea != 0).
+static int __cdecl hkWeatherCamNoRain()
+{
+	if (!g_cfg.rainFx && g_cfg.ssrQuality == 0)
+		return reinterpret_cast<bool(__cdecl *)()>(0x72DDB0)() ? 1 : 0;
+	return (*(const int *)0x00B72914 != 0) ? 1 : 0;
+}
+
+static int __cdecl hkWeatherPlayerNoRain()
+{
+	if (!g_cfg.rainFx && g_cfg.ssrQuality == 0)
+		return reinterpret_cast<bool(__cdecl *)()>(0x72DDC0)() ? 1 : 0;
+	return (*(const int *)0x00B72914 != 0) ? 1 : 0;
+}
 
 static void __cdecl hkGameProcess()
 {
@@ -367,19 +463,18 @@ static void __fastcall hkWheelSpray(void *fx, void *, void *vehicle, WheelPositi
 	((AddWheelSpray)g_origWheelSpray)(fx, vehicle, position, spinning, inWater, brightness);
 }
 
-static bool IsSystemD3D9(HMODULE mod, wchar_t *pathOut, DWORD cap)
+static bool IsSystemD3D9Path(const wchar_t *path)
 {
-	if (!mod || !GetModuleFileNameW(mod, pathOut, cap)) return false;
-
 	wchar_t sysDir[MAX_PATH] = {}, wowDir[MAX_PATH] = {};
 	GetSystemDirectoryW(sysDir, MAX_PATH);
 	GetSystemWow64DirectoryW(wowDir, MAX_PATH);
 
-	auto startsWithI = [](const wchar_t *s, const wchar_t *prefix) -> bool {
+	auto matches = [](const wchar_t *s, const wchar_t *prefix) -> bool {
 		size_t n = wcslen(prefix);
-		return n > 0 && _wcsnicmp(s, prefix, n) == 0 && (s[n] == L'\\' || s[n] == L'/');
+		return n > 0 && _wcsnicmp(s, prefix, n) == 0 &&
+		       (s[n] == L'\\' || s[n] == L'/') && _wcsicmp(s + n + 1, L"d3d9.dll") == 0;
 	};
-	return startsWithI(pathOut, sysDir) || startsWithI(pathOut, wowDir);
+	return matches(path, sysDir) || matches(path, wowDir);
 }
 
 static IDirect3D9 *WINAPI hkDirect3DCreate9(UINT sdkVersion)
@@ -396,12 +491,45 @@ static IDirect3D9 *WINAPI hkDirect3DCreate9(UINT sdkVersion)
 	return g_origDirect3DCreate9 ? g_origDirect3DCreate9(sdkVersion) : nullptr;
 }
 
+static bool IsPinnedD3D9Code(HMODULE module, FARPROC address)
+{
+	MEMORY_BASIC_INFORMATION region = {};
+	if (!address || !VirtualQuery(reinterpret_cast<const void *>(address), &region, sizeof(region)) ||
+	    region.AllocationBase != module || region.Type != MEM_IMAGE || region.State != MEM_COMMIT ||
+	    (region.Protect & PAGE_GUARD))
+		return false;
+	return (region.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
+static FARPROC ResolvePinnedD3D9Export(HMODULE module, const char *name)
+{
+	FARPROC address = GetProcAddress(module, name);
+	if (IsPinnedD3D9Code(module, address)) return address;
+
+	// The legacy display shim can redirect loader lookups. Read the direct export from the pinned image.
+	using FindImageExport = PVOID(NTAPI *)(PVOID, LPCSTR);
+	auto lookup = reinterpret_cast<FindImageExport>(
+		GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlFindExportedRoutineByName"));
+	FARPROC imageAddress = lookup ? reinterpret_cast<FARPROC>(lookup(module, name)) : nullptr;
+	if (IsPinnedD3D9Code(module, imageAddress)) {
+		Log("Compatibility: %s redirected by Windows; using the pinned d3d9.dll export", name);
+		return imageAddress;
+	}
+	Log("Compatibility: %s in d3d9.dll %p did not resolve to executable image code (loader=%p image=%p)",
+	    name, module, address, imageAddress);
+	return nullptr;
+}
+
 static void TryHookD3D9(HMODULE mod)
 {
 	if (g_d3d9Hooked || g_d3d9Incompatible || !mod) return;
 
 	wchar_t path[MAX_PATH] = {};
-	if (!IsSystemD3D9(mod, path, MAX_PATH)) {
+	const DWORD len = GetModuleFileNameW(mod, path, _countof(path));
+	if (!len || len >= _countof(path)) return;
+	const wchar_t *base = wcsrchr(path, L'\\');
+	if (!base || _wcsicmp(base + 1, L"d3d9.dll") != 0) return;
+	if (!IsSystemD3D9Path(path)) {
 		g_d3d9Incompatible = true;
 		char utf8[MAX_PATH * 2] = {};
 		WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, sizeof(utf8), nullptr, nullptr);
@@ -409,24 +537,32 @@ static void TryHookD3D9(HMODULE mod)
 		return;
 	}
 
-	auto fn9   = (Direct3DCreate9_t)GetProcAddress(mod, "Direct3DCreate9");
-	auto fn9Ex = (Direct3DCreate9Ex_t)GetProcAddress(mod, "Direct3DCreate9Ex");
-	if (!fn9 || !fn9Ex) {
+	if (InterlockedCompareExchange(&g_d3d9HookStarted, 1, 0) != 0) return;
+	HMODULE pinned = nullptr;
+	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, path, &pinned) || pinned != mod) {
 		g_d3d9Incompatible = true;
-		Log("Compatibility: Direct3DCreate9Ex unavailable in d3d9.dll");
+		Log("Compatibility: could not pin system d3d9.dll; using native Direct3D9");
 		return;
 	}
-	g_fnDirect3DCreate9Ex = fn9Ex;
+	FARPROC fn9 = ResolvePinnedD3D9Export(pinned, "Direct3DCreate9");
+	FARPROC fn9Ex = ResolvePinnedD3D9Export(pinned, "Direct3DCreate9Ex");
+	if (!fn9 || !fn9Ex) {
+		g_d3d9Incompatible = true;
+		Log("Compatibility: could not verify Direct3DCreate9 exports; using native Direct3D9");
+		return;
+	}
+	g_pinnedD3D9 = pinned;
+	g_fnDirect3DCreate9Ex = reinterpret_cast<Direct3DCreate9Ex_t>(fn9Ex);
 
 	void *tramp = nullptr;
 	if (HookHotpatchFn((void *)fn9, (void *)hkDirect3DCreate9, &tramp)) {
 		g_origDirect3DCreate9 = (Direct3DCreate9_t)tramp;
 		g_d3d9Hooked = true;
-		Log("Hook: system d3d9!Direct3DCreate9 hooked");
+		Log("Hook: pinned system d3d9.dll; Direct3DCreate9 hooked");
 	} else {
-		g_origDirect3DCreate9 = fn9;
+		g_origDirect3DCreate9 = reinterpret_cast<Direct3DCreate9_t>(fn9);
 		g_d3d9Hooked = true;
-		Log("Hook: using GetProcAddress hook for Direct3DCreate9");
+		Log("Hook: pinned system d3d9.dll; using GetProcAddress hook for Direct3DCreate9");
 	}
 }
 
@@ -446,7 +582,7 @@ static FARPROC WINAPI hkGetProcAddress(HMODULE mod, LPCSTR proc)
 {
 	if (!g_d3d9Incompatible && proc && ((uintptr_t)proc >> 16) != 0 && strcmp(proc, "Direct3DCreate9") == 0) {
 		TryHookD3D9(mod);
-		if (g_d3d9Hooked && !g_d3d9Incompatible)
+		if (g_d3d9Hooked && !g_d3d9Incompatible && mod == g_pinnedD3D9)
 			return (FARPROC)hkDirect3DCreate9;
 	}
 	return g_origGetProcAddress(mod, proc);
@@ -454,7 +590,7 @@ static FARPROC WINAPI hkGetProcAddress(HMODULE mod, LPCSTR proc)
 
 static void HookGtaInputMarker()
 {
-	auto tryHookCall = [](DWORD site, DWORD expectedTarget, void *detour, DWORD *origOut, const char *label) {
+	auto tryHookCall = [](DWORD site, DWORD expectedTarget, bool allowChained, void *detour, DWORD *origOut, const char *label) {
 		MEMORY_BASIC_INFORMATION mbi = {};
 		if (!VirtualQuery((void *)(uintptr_t)site, &mbi, sizeof(mbi)) ||
 		    mbi.State != MEM_COMMIT ||
@@ -464,27 +600,80 @@ static void HookGtaInputMarker()
 		if (p[0] == 0xE8) {
 			int32_t rel = 0;
 			memcpy(&rel, p + 1, 4);
-			if ((DWORD)(site + 5 + rel) == expectedTarget) {
+			DWORD curTarget = (DWORD)(site + 5 + rel);
+			if (curTarget == expectedTarget) {
 				if (HookCallSite(site, detour, origOut))
 					Log("%s hooked at 0x%08lX", label, site);
+			} else if (allowChained) {
+				// Another ASI (CLEO / FramerateVigilante / SilentPatch / SAMPFUNCS) already hooked this call site;
+				// verify this is GTA:SA 1.0 US and chain cleanly onto the existing target!
+				bool isUs10 = false;
+				__try {
+					isUs10 = (*(const DWORD *)0x0082457C == 0x94BFu || *(const DWORD *)0x008245BC == 0x94BFu);
+				} __except (EXCEPTION_EXECUTE_HANDLER) { isUs10 = false; }
+				MEMORY_BASIC_INFORMATION tmbi = {};
+				if (isUs10 && VirtualQuery((void *)(uintptr_t)curTarget, &tmbi, sizeof(tmbi)) &&
+				    tmbi.State == MEM_COMMIT && !(tmbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+					if (HookCallSite(site, detour, origOut))
+						Log("%s hooked at 0x%08lX (chained -> 0x%08lX)", label, site, curTarget);
+				}
 			}
 		}
 	};
 
 	// GTA:SA 1.0 US: CGame::Process call in Idle (0x53E981 -> 0x53BEE0), right before CPad::UpdatePads.
-	tryHookCall(0x53E981, 0x53BEE0, (void *)hkGameProcess, &g_origGameProcess, "Reflex: input marker");
+	// allowChained=true so we seamlessly chain on top of CLEO / SilentPatch / FramerateVigilante / SAMPFUNCS!
+	tryHookCall(0x53E981, 0x53BEE0, true, (void *)hkGameProcess, &g_origGameProcess, "Reflex: input marker");
 	// GTA:SA 1.0 US: RenderEffects + CPostEffects::Render call in Idle (0x53EAD3 -> 0x53E170).
 	// samp.dll overwrites 0x53EB12 (Render2dStuff), so hooking 0x53EAD3 and running NotifyBefore2dStuff()
 	// right after it returns guarantees we capture the complete 3D color + INTZ depth buffer BEFORE
 	// both SA-MP (chat/dialogs/nametags) and GTA SA (HUD/radar) draw any 2D UI.
-	tryHookCall(0x53EAD3, 0x53E170, (void *)hkRenderEffects, &g_origRenderEffects, "Graphics: 3D/2D boundary");
-	tryHookCall(0x6D2DA8, 0x49FB30, (void *)hkWheelSpray, &g_origWheelSpray, "Graphics: wheel spray in water");
-	tryHookCall(0x6D2FE7, 0x49FB30, (void *)hkWheelSpray, &g_origWheelSpray, "Graphics: wheel spray on roads");
-	tryHookCall(0x53439C, 0x749B20, (void *)hkEntityClumpRender, &g_origClumpRender, "Rain: player reflection");
+	tryHookCall(0x53EAD3, 0x53E170, true,  (void *)hkRenderEffects, &g_origRenderEffects, "Graphics: 3D/2D boundary");
+	tryHookCall(0x6D2DA8, 0x49FB30, false, (void *)hkWheelSpray, &g_origWheelSpray, "Graphics: wheel spray in water");
+	tryHookCall(0x6D2FE7, 0x49FB30, false, (void *)hkWheelSpray, &g_origWheelSpray, "Graphics: wheel spray on roads");
+	tryHookCall(0x53439C, 0x749B20, false, (void *)hkEntityClumpRender, &g_origClumpRender, "Rain: player reflection");
 	// RenderWeaponCB submits the positioned atomic through this call in both GTA and SilentPatch.
-	tryHookCall(0x7336D7, 0x7491C0, (void *)hkWeaponAtomicRender, &g_origWeaponAtomicRender, "Rain: equipped weapon");
-	tryHookCall(0x72AF59, 0x4AA440, (void *)hkRainHaze, &g_origRainHaze, "Rain: camera haze");
-	tryHookCall(0x72AD55, 0x4AA440, (void *)hkRainSplash, &g_origRainSplash, "Rain: surface splashes");
+	tryHookCall(0x7336D7, 0x7491C0, false, (void *)hkWeaponAtomicRender, &g_origWeaponAtomicRender, "Rain: equipped weapon");
+	tryHookCall(0x72AF59, 0x4AA440, false, (void *)hkRainHaze, &g_origRainHaze, "Rain: camera haze");
+	tryHookCall(0x72AD55, 0x4AA440, false, (void *)hkRainSplash, &g_origRainSplash, "Rain: surface splashes");
+
+	// Hook CCullZones::CamNoRain (0x72DDB0) and PlayerNoRain (0x72DDC0) calls inside
+	// CWeather::AddRain (0x72A9A0) and CWeather::RenderRainStreaks (0x72AF70) so rain does not
+	// vanish under bridges/overpasses and is suppressed only in real interiors (CGame::currArea != 0).
+	bool isUs10 = false;
+	__try {
+		isUs10 = (*(const DWORD *)0x0082457C == 0x94BFu || *(const DWORD *)0x008245BC == 0x94BFu);
+	} __except (EXCEPTION_EXECUTE_HANDLER) { isUs10 = false; }
+	if (isUs10) {
+		constexpr DWORD kWeatherRainStart = 0x72A9A0;
+		constexpr DWORD kWeatherRainEnd   = 0x72B630;
+		MEMORY_BASIC_INFORMATION mbi = {};
+		if (VirtualQuery((void *)(uintptr_t)kWeatherRainStart, &mbi, sizeof(mbi)) &&
+		    mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+		    (uintptr_t)mbi.BaseAddress + mbi.RegionSize >= (uintptr_t)kWeatherRainEnd) {
+			int hookedSites = 0;
+			for (DWORD addr = kWeatherRainStart; addr + 5 <= kWeatherRainEnd; ++addr) {
+				const BYTE *p = (const BYTE *)(uintptr_t)addr;
+				if (p[0] != 0xE8) continue;
+				int32_t rel = 0;
+				memcpy(&rel, p + 1, 4);
+				const DWORD target = (DWORD)(addr + 5 + rel);
+				if (target == 0x72DDB0) {
+					if (HookCallSite(addr, (void *)hkWeatherCamNoRain, nullptr)) {
+						++hookedSites;
+						addr += 4;
+					}
+				} else if (target == 0x72DDC0) {
+					if (HookCallSite(addr, (void *)hkWeatherPlayerNoRain, nullptr)) {
+						++hookedSites;
+						addr += 4;
+					}
+				}
+			}
+			if (hookedSites > 0)
+				Log("Rain: cull-zone suppression replaced with interior-only check (%d sites)", hookedSites);
+		}
+	}
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
@@ -544,16 +733,26 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
 			if (fnGcr && HookHotpatchFn(fnGcr, (void *)hkGetClientRect, &trampGcr)) {
 				g_origGetClientRect = (GetClientRect_t)trampGcr;
 				SetRawGetClientRectFn(g_origGetClientRect);
+			} else if (PatchIat(exe, "user32.dll", "GetClientRect", (void *)hkGetClientRect, (void **)&g_origGetClientRect)) {
+				SetRawGetClientRectFn(g_origGetClientRect);
 			}
 			void *fnStc = (void *)GetProcAddress(u32, "ScreenToClient");
 			void *trampStc = nullptr;
-			if (fnStc && HookHotpatchFn(fnStc, (void *)hkScreenToClient, &trampStc))
+			if (fnStc && HookHotpatchFn(fnStc, (void *)hkScreenToClient, &trampStc)) {
 				g_origScreenToClient = (ScreenToClient_t)trampStc;
+				SetRawScreenToClientFn(g_origScreenToClient);
+			} else if (PatchIat(exe, "user32.dll", "ScreenToClient", (void *)hkScreenToClient, (void **)&g_origScreenToClient)) {
+				SetRawScreenToClientFn(g_origScreenToClient);
+			}
 
 			void *fnCts = (void *)GetProcAddress(u32, "ClientToScreen");
 			void *trampCts = nullptr;
-			if (fnCts && HookHotpatchFn(fnCts, (void *)hkClientToScreen, &trampCts))
+			if (fnCts && HookHotpatchFn(fnCts, (void *)hkClientToScreen, &trampCts)) {
 				g_origClientToScreen = (ClientToScreen_t)trampCts;
+				SetRawClientToScreenFn(g_origClientToScreen);
+			} else if (PatchIat(exe, "user32.dll", "ClientToScreen", (void *)hkClientToScreen, (void **)&g_origClientToScreen)) {
+				SetRawClientToScreenFn(g_origClientToScreen);
+			}
 
 			void *fnDma = (void *)GetProcAddress(u32, "DispatchMessageA");
 			void *trampDma = nullptr;

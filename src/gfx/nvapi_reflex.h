@@ -25,13 +25,15 @@ enum class LowLatencyBackend : int {
 };
 
 struct ReflexStats {
-	float pcLatMs   = 0.0f;
-	float gpuMs     = 0.0f;
-	float osQueueMs = 0.0f;
-	bool  lowLat    = false;
-	bool  iFlip     = false;
-	bool  vrr       = false;
-	bool  valid     = false;
+	float    pcLatMs         = 0.0f;
+	float    gpuMs           = 0.0f;
+	float    osQueueMs       = 0.0f;
+	uint32_t sleepIntervalUs = 0;
+	bool     lowLat          = false;
+	bool     gameSleep       = false;
+	bool     iFlip           = false;
+	bool     vrr             = false;
+	bool     valid           = false;
 };
 
 class NvReflex {
@@ -48,10 +50,12 @@ public:
 	void     MarkFrame(uint64_t frameId, ReflexMarker type);
 
 	// Called on the main game thread right before GTA SA samples keyboard/mouse (CGame::Process).
-	// On AMD/Intel (UniversalDx11), waits for the DXGI frame latency waitable object BEFORE input
-	// sampling so the CPU never queues frames ahead of the GPU (cutting GPU-bound input lag by 40-60%).
-	int64_t  PreInputSync();
+	// On NVIDIA: calls NvAPI_D3D_Sleep() (true Game-Driven Reflex Sleep with marker optimization)
+	// so the driver paces CPU execution right before input sampling instead of stalling inside Present().
+	// On AMD/Intel (UniversalDx11): waits on GPU completion + DXGI frame latency waitable object.
+	int64_t  PreInputSync(bool allowSleep = true);
 	int64_t  CurrentInputSampleQpc() const;
+	bool     HasNvidiaSleepApi() const;
 
 	// Called strictly on the D3D11 present thread around GPU submission & Present().
 	void     BeginGpuWork(uint64_t frameId, int64_t inputSampleQpc);
@@ -65,7 +69,8 @@ public:
 	const char       *BackendName() const;
 	const char       *ShortHudTag() const;
 	bool              Available() const { return m_available; }
-	bool              Active() const { return m_available && m_mode != ReflexMode::Off; }
+	bool              Active() const { return m_available && GetMode() != ReflexMode::Off; }
+	ReflexMode        GetMode() const { return (ReflexMode)InterlockedCompareExchange(const_cast<volatile LONG *>(&m_modeAtomic), 0, 0); }
 	bool              IsNvidiaReflex() const { return m_backend == LowLatencyBackend::NvidiaReflex && m_available; }
 	bool              IsUniversalDx11() const { return m_backend == LowLatencyBackend::UniversalDx11 && m_available; }
 
@@ -95,7 +100,7 @@ private:
 	HANDLE               m_gpuDoneEvent = nullptr;
 	UINT                 m_vendorId = 0;
 	LowLatencyBackend    m_backend = LowLatencyBackend::None;
-	ReflexMode           m_mode = ReflexMode::Boost;
+	volatile LONG        m_modeAtomic = (LONG)ReflexMode::Boost;
 	bool                 m_available = false;
 	bool                 m_initialized = false;
 	bool                 m_verifiedLogged = false;
@@ -107,6 +112,7 @@ private:
 	UllQuerySlot         m_ull[kUllSlots] = {};
 	int                  m_ullWrite = 0;
 	int                  m_ullActiveSlot = -1;
+	int                  m_ullLastSubmittedSlot = -1;
 	bool                 m_ullQueriesReady = false;
 	float                m_emaPcLat = 0.0f;
 	float                m_emaGpu = 0.0f;
