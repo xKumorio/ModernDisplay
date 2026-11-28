@@ -107,13 +107,11 @@ static inline int64_t QueryQpcNow()
 
 } // namespace
 
-bool NvReflex::Init(ID3D11Device *dev11, ID3D11DeviceContext *ctx11, IDXGISwapChain2 *swapChain2,
-                    HANDLE waitableObj, UINT vendorId, ReflexMode initialMode, bool forceUniversal)
+bool NvReflex::Init(ID3D11Device *dev11, ID3D11DeviceContext *ctx11,
+                    UINT vendorId, ReflexMode initialMode, bool forceUniversal)
 {
 	m_dev = dev11;
 	m_ctx = ctx11;
-	m_swapChain2 = swapChain2;
-	m_waitableObj = waitableObj;
 	m_vendorId = vendorId;
 	InterlockedExchange(&m_modeAtomic, (LONG)initialMode);
 	m_available = false;
@@ -123,8 +121,8 @@ bool NvReflex::Init(ID3D11Device *dev11, ID3D11DeviceContext *ctx11, IDXGISwapCh
 	m_ullActiveSlot = -1;
 	m_ullLastSubmittedSlot = -1;
 	m_emaPcLat = m_emaGpu = m_emaOsQ = 0.0f;
-	InterlockedExchange(&m_presentSeq, 0);
-	m_lastWaitedSeq = 0;
+	InterlockedExchange(&m_paceWrite, 0);
+	m_paceReady = false;
 	QueryPerformanceFrequency(&m_qpcFreq);
 	if (!dev11) return false;
 
@@ -136,8 +134,9 @@ bool NvReflex::Init(ID3D11Device *dev11, ID3D11DeviceContext *ctx11, IDXGISwapCh
 
 	// Tier 2: Universal DX11 Pre-Input Low-Latency (AMD Radeon, Intel Arc/UHD/Xe, non-Reflex GPUs)
 	// Note: Official AMD Anti-Lag 2 (amdxx64.dll) and Intel XeLL (libxell.dll / D3D12) SDKs are 64-bit-only,
-	// whereas GTA:SA is 32-bit x86. ULL-DX11 delivers the exact same zero-queue pre-input sync algorithm
-	// (MaxFrameLatency=1 + pre-input DXGI waitable pacing + D3D11 HW timestamp telemetry) on all GPUs.
+	// whereas GTA:SA is 32-bit x86. ULL-DX11 delivers pre-input GPU fence pacing (IDXGIDevice2::EnqueueSetEvent
+	// 4-slot ring + IDXGIDevice1::SetMaximumFrameLatency(1) + D3D11 HW timestamp telemetry) without using
+	// DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT (which causes 0x887A0007 TDR with ALLOW_TEARING on AMD RDNA 4).
 	return InitUniversalDx11(initialMode);
 }
 
@@ -235,23 +234,37 @@ bool NvReflex::InitUniversalDx11(ReflexMode initialMode)
 
 	UINT maxLat = (initialMode != ReflexMode::Off) ? 1u : 2u;
 	ApplyDxgiMaxLatency(maxLat);
-	if (!m_gpuDoneEvent)
-		m_gpuDoneEvent = CreateEventW(nullptr, TRUE, TRUE, nullptr);
-	else
-		SetEvent(m_gpuDoneEvent);
+
+	// 4-slot hardware GPU completion fence ring via IDXGIDevice2::EnqueueSetEvent for race-free pre-input pacing
+	m_paceReady = false;
+	if (!m_dxgiDev2)
+		m_dev->QueryInterface(__uuidof(IDXGIDevice2), (void **)&m_dxgiDev2);
+	if (m_dxgiDev2) {
+		bool evOk = true;
+		for (int i = 0; i < kPaceSlots; ++i) {
+			if (!m_paceEv[i])
+				m_paceEv[i] = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+			else
+				SetEvent(m_paceEv[i]);
+			if (!m_paceEv[i]) evOk = false;
+		}
+		m_paceReady = evOk;
+	}
+	InterlockedExchange(&m_paceWrite, 0);
 
 	m_backend = LowLatencyBackend::UniversalDx11;
 	m_available = true;
 	AcquireSRWLockExclusive(&m_statsLock);
-	m_stats.lowLat = (initialMode != ReflexMode::Off);
-	m_stats.iFlip  = false;
-	m_stats.vrr    = false;
-	m_stats.valid  = false;
+	m_stats.lowLat    = (initialMode != ReflexMode::Off);
+	m_stats.gameSleep = (initialMode != ReflexMode::Off && m_paceReady);
+	m_stats.iFlip     = false;
+	m_stats.vrr       = false;
+	m_stats.valid     = false;
 	ReleaseSRWLockExclusive(&m_statsLock);
 
-	Log("LowLatency: %s Universal DX11 Low-Latency ready (mode=%s, MaxLat=%u, waitable=%d, hwTs=%d)",
+	Log("LowLatency: %s Universal DX11 Low-Latency ready (mode=%s, MaxLat=%u, gpuFence=%d, hwTs=%d)",
 		VendorLabel(m_vendorId), ReflexModeName(initialMode), maxLat,
-		m_waitableObj ? 1 : 0, m_ullQueriesReady ? 1 : 0);
+		m_paceReady ? 1 : 0, m_ullQueriesReady ? 1 : 0);
 	return true;
 }
 
@@ -263,12 +276,6 @@ void NvReflex::ApplyDxgiMaxLatency(UINT maxLat)
 			dxgiDev->SetMaximumFrameLatency(maxLat);
 			dxgiDev->Release();
 		}
-	}
-	if (m_swapChain2) {
-		// Waitable swapchain latency must be >= 2 so CPU can prepare frame N+1 while GPU renders frame N
-		// without serializing CPU/GPU or stalling on DWM VBlank on Intel/AMD iGPUs.
-		UINT swapLat = (maxLat < 2u) ? 2u : maxLat;
-		m_swapChain2->SetMaximumFrameLatency(swapLat);
 	}
 }
 
@@ -307,11 +314,17 @@ void NvReflex::ApplyMode(ReflexMode mode)
 	} else if (m_backend == LowLatencyBackend::UniversalDx11) {
 		UINT maxLat = (mode != ReflexMode::Off) ? 1u : 2u;
 		ApplyDxgiMaxLatency(maxLat);
+		if (mode == ReflexMode::Off && m_paceReady) {
+			for (int i = 0; i < kPaceSlots; ++i)
+				if (m_paceEv[i]) SetEvent(m_paceEv[i]);
+		}
 		AcquireSRWLockExclusive(&m_statsLock);
-		m_stats.lowLat = (mode != ReflexMode::Off);
+		m_stats.lowLat    = (mode != ReflexMode::Off);
+		m_stats.gameSleep = (mode != ReflexMode::Off && m_paceReady);
 		ReleaseSRWLockExclusive(&m_statsLock);
-		Log("LowLatency: %s ULL-DX11 switched to %s (MaxLat=%u)",
-			VendorLabel(m_vendorId), ReflexModeName(mode), maxLat);
+		Log("LowLatency: %s ULL-DX11 switched to %s (MaxLat=%u, gpuFence=%d)",
+			VendorLabel(m_vendorId), ReflexModeName(mode), maxLat,
+			(mode != ReflexMode::Off && m_paceReady) ? 1 : 0);
 	}
 }
 
@@ -323,17 +336,20 @@ void NvReflex::Disable()
 		g_fnSetSM(m_dev, &sm);
 	}
 	ReleaseUllQueries();
-	if (m_gpuDoneEvent) {
-		SetEvent(m_gpuDoneEvent);
-		CloseHandle(m_gpuDoneEvent);
-		m_gpuDoneEvent = nullptr;
+	for (int i = 0; i < kPaceSlots; ++i) {
+		if (m_paceEv[i]) {
+			SetEvent(m_paceEv[i]);
+			CloseHandle(m_paceEv[i]);
+			m_paceEv[i] = nullptr;
+		}
 	}
+	if (m_dxgiDev2) { m_dxgiDev2->Release(); m_dxgiDev2 = nullptr; }
+	m_paceReady = false;
+	InterlockedExchange(&m_paceWrite, 0);
 	m_available = false;
 	m_backend = LowLatencyBackend::None;
 	m_dev = nullptr;
 	m_ctx = nullptr;
-	m_swapChain2 = nullptr;
-	m_waitableObj = nullptr;
 }
 
 void NvReflex::Shutdown()
@@ -375,17 +391,18 @@ int64_t NvReflex::PreInputSync(bool allowSleep)
 	// Synchronize RIGHT BEFORE GTA SA samples keyboard/mouse (CGame::Process -> CPad::UpdatePads):
 	// - NVIDIA Reflex: calls NvAPI_D3D_Sleep() with bUseMarkersToOptimize=1 so the driver wakes
 	//   the main thread just-in-time for the GPU, collapsing OS/GPU render queues to ~0 frames.
-	// - AMD/Intel (UniversalDx11): waits for GPU completion + DXGI waitable latency object.
+	// - AMD/Intel (UniversalDx11): waits on Frame N-2 hardware GPU fence (IDXGIDevice2::EnqueueSetEvent)
+	//   so GPU queue depth stays <= 1 frame at full CPU/GPU pipeline overlap (zero FPS drop, no WAITABLE_OBJECT).
 	if (m_available && GetMode() != ReflexMode::Off && allowSleep) {
 		if (m_backend == LowLatencyBackend::NvidiaReflex) {
 			if (g_fnSleep && m_dev)
 				g_fnSleep(m_dev);
-		} else if (m_backend == LowLatencyBackend::UniversalDx11) {
-			LONG curSeq = InterlockedCompareExchange(&m_presentSeq, 0, 0);
-			if (curSeq != m_lastWaitedSeq) {
-				m_lastWaitedSeq = curSeq;
-				if (m_waitableObj)
-					WaitForSingleObject(m_waitableObj, 16);
+		} else if (m_backend == LowLatencyBackend::UniversalDx11 && m_paceReady) {
+			LONG written = InterlockedCompareExchange(&m_paceWrite, 0, 0);
+			if (written >= 2) {
+				HANDLE ev = m_paceEv[(written - 2) & (kPaceSlots - 1)];
+				if (ev)
+					WaitForSingleObject(ev, 16);
 			}
 		}
 	}
@@ -410,6 +427,10 @@ void NvReflex::BeginGpuWork(uint64_t frameId, int64_t inputSampleQpc)
 	m_ullActiveSlot = -1;
 	m_ullLastSubmittedSlot = -1;
 	if (!m_available || m_backend != LowLatencyBackend::UniversalDx11 || !m_ullQueriesReady || !m_ctx)
+		return;
+
+	// Throttle GPU timestamp queries to ~1 in 16 frames (avoids hammering AMD RDNA timestamp query ring at 1000+ FPS)
+	if (m_verifiedLogged && (frameId & 15u) != 0)
 		return;
 
 	int idx = m_ullWrite;
@@ -447,14 +468,19 @@ void NvReflex::OnPresentFinished()
 
 	// Never stall the D3D11 render thread waiting on GPU completion here — doing so holds the
 	// async slot hostage and serializes CPU + GPU (cutting FPS by 2-3x on Intel/AMD GPUs).
-	// GPU queue depth is bounded by IDXGIDevice1::SetMaximumFrameLatency + DXGI waitable object
-	// (latency >= 2), while PollUllTelemetry() reads timestamp queries non-blockingly.
-	if (m_gpuDoneEvent)
-		SetEvent(m_gpuDoneEvent);
-	InterlockedIncrement(&m_presentSeq);
-	// Keep DXGI waitable semaphore drained non-blockingly when ULL is switched OFF
-	if (GetMode() == ReflexMode::Off && m_waitableObj)
-		WaitForSingleObject(m_waitableObj, 0);
+	// Instead, enqueue a non-blocking hardware GPU fence into our 4-slot ring; PreInputSync()
+	// waits on Frame N-2 right before sampling mouse/keyboard so GPU queue stays <= 1 frame at full FPS.
+	if (m_paceReady && m_dxgiDev2 && GetMode() != ReflexMode::Off) {
+		LONG seq = InterlockedCompareExchange(&m_paceWrite, 0, 0);
+		int slot = (int)(seq & (kPaceSlots - 1));
+		HANDLE ev = m_paceEv[slot];
+		if (ev) {
+			ResetEvent(ev);
+			if (FAILED(m_dxgiDev2->EnqueueSetEvent(ev)))
+				SetEvent(ev);
+			InterlockedIncrement(&m_paceWrite);
+		}
+	}
 }
 
 void NvReflex::PollUllTelemetry()
@@ -471,6 +497,10 @@ void NvReflex::PollUllTelemetry()
 
 		BOOL done = FALSE;
 		HRESULT hrEv = m_ctx->GetData(s.doneEv, &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+		if (FAILED(hrEv)) {
+			s.inFlight = false;
+			continue;
+		}
 		if (hrEv != S_OK || !done)
 			continue;
 

@@ -555,6 +555,11 @@ float4 ps_blit(BlitOut inp) : SV_TARGET0
 	return g_tex0.SampleLevel(g_smp0, inp.uv, utilParam2.y);
 }
 
+float4 ps_simple_blit(BlitOut inp) : SV_TARGET0
+{
+	return float4(g_tex0.SampleLevel(g_smp0, inp.uv, 0.0f).rgb, 1.0f);
+}
+
 float4 vs_clear(uint vid : SV_VertexID) : SV_POSITION
 {
 	float2 corner = float2((vid == 1u || vid == 3u) ? 1.0f : 0.0f,

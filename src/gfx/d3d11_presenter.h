@@ -154,7 +154,6 @@ private:
 	void ReleaseWorldLightingTargets();
 	bool RenderWorldLighting(int slot, bool use3dTex, float sunShadowStr, float pbrStr, float skyCloudStr,
 	                         float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam);
-	void WarmupPipelines();
 	void UpdateLutIfChanged();
 	bool CreateHudPipeline();
 	bool AcquireBackBuffer();
@@ -167,8 +166,6 @@ private:
 	ID3D11DeviceContext      *m_ctx = nullptr;
 	IDXGIFactory5            *m_factory = nullptr;
 	IDXGISwapChain1          *m_swapChain = nullptr;
-	IDXGISwapChain2          *m_swapChain2 = nullptr;
-	HANDLE                    m_waitableObj = nullptr;
 	DXGI_FORMAT               m_swapFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 	ID3D11Texture2D          *m_backBuffer = nullptr;
@@ -201,6 +198,7 @@ private:
 
 	// Post-processing pipeline (Catmull-Rom SSAA + XeGTAO + 3D-Aware CAS + 3D LUT + Deband + Vibrance + Gamma LUT)
 	ID3D11VertexShader       *m_blitVS = nullptr;
+	ID3D11PixelShader        *m_simpleBlitPS = nullptr;
 	ID3D11PixelShader        *m_postPS = nullptr;
 	ID3D11PixelShader        *m_hudRestorePS = nullptr;
 	ID3D11PixelShader        *m_hudCoveragePS = nullptr;
@@ -407,6 +405,5 @@ private:
 	UINT                      m_gameW = 0;
 	UINT                      m_gameH = 0;
 	bool                      m_tearingSupported = false;
-	bool                      m_hasWaitable = false;
 	bool                      m_deviceLostLogged = false;
 };

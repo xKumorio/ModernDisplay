@@ -45,6 +45,7 @@ if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_ffp /Vn kFfpPS /Fh build\obj\ffp_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_blit /Vn kUtilBlitVS /Fh build\obj\util_blit_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_blit /Vn kUtilBlitPS /Fh build\obj\util_blit_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_simple_blit /Vn kSimpleBlitPS /Fh build\obj\simple_blit_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_clear /Vn kUtilClearVS /Fh build\obj\util_clear_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_clear /Vn kUtilClearPS /Fh build\obj\util_clear_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 

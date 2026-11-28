@@ -626,6 +626,7 @@ public:
 	{
 		if (m_inputSampledThisFrame) return;
 		m_inputSampledThisFrame = true;
+		FlushDeferredMouseMove();
 		// Cap FPS with high-res FramePacer FIRST, then run Reflex Sleep / ULL waitable sync
 		// right before sampling input so FramePacer never fights NvAPI_D3D_Sleep's wakeup phase.
 		if (!g_cfg.asyncPresent && m_presenter.Reflex().Active() && !m_isMinimized && m_hasPresented)

@@ -1021,6 +1021,7 @@ void ConfigLoad()
 
 	char fpsStr[16];
 	FormatFpsLimit(g_cfg.fpsLimit, fpsStr, sizeof(fpsStr));
+	Log("Config: path='%s'", path);
 	Log("Config: backend=%s, reflex=%s, async=%d, cache=%d, managed=%d, shot=%d, fps=%s, bgfps=%d, ao=%d(%.2f), aa=%d, ssr=%d, gi=%.2f, rainfx=%d, bloom=%.2f(flare=%d), fog=%.2f, tm=%d, clarity=%.2f, cas=%.2f(3d=%d), af=%dx, vib=%.2f, deband=%d, 10b=%d, lut='%s', ssaa=%.2f, scale=%s, gamma=%d, hud=%d, win=%d",
 		RenderBackendName(g_cfg.backend), ReflexModeName(g_cfg.reflex), g_cfg.asyncPresent ? 1 : 0, g_cfg.stateCache ? 1 : 0, g_cfg.smartManaged ? 1 : 0,
 		g_cfg.asyncScreenshot ? 1 : 0, fpsStr, g_cfg.bgFpsLimit,

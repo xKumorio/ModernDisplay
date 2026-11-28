@@ -893,11 +893,10 @@ void D3D11Device9::ApplyD3DCursor(bool forceIgnorePos)
 				return;
 		}
 	}
-	if (m_d3dCursorVisible) {
-		::SetCursor(m_hD3dCursor ? m_hD3dCursor : LoadCursorA(nullptr, IDC_ARROW));
-	} else {
-		::SetCursor(nullptr);
-	}
+	static HCURSOR s_arrowCursor = LoadCursorA(nullptr, IDC_ARROW);
+	HCURSOR want = m_d3dCursorVisible ? (m_hD3dCursor ? m_hD3dCursor : s_arrowCursor) : nullptr;
+	if (::GetCursor() != want)
+		::SetCursor(want);
 }
 
 void STDMETHODCALLTYPE D3D11Device9::SetCursorPosition(int X, int Y, DWORD)
@@ -916,8 +915,11 @@ void STDMETHODCALLTYPE D3D11Device9::SetCursorPosition(int X, int Y, DWORD)
 BOOL STDMETHODCALLTYPE D3D11Device9::ShowCursor(BOOL bShow)
 {
 	const BOOL prev = m_d3dCursorVisible ? TRUE : FALSE;
-	m_d3dCursorVisible = (bShow != FALSE);
-	ApplyD3DCursor(false);
+	const bool next = (bShow != FALSE);
+	if (m_d3dCursorVisible != next) {
+		m_d3dCursorVisible = next;
+		ApplyD3DCursor(false);
+	}
 	return prev;
 }
 
@@ -1026,8 +1028,12 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::CreateTexture(UINT Width, UINT Height, U
 			create = dev->CreateTexture2D(&td, nullptr, &tex);
 		}
 		if (FAILED(create) || !tex) {
-			Log("D3D11Backend: CreateTexture2D(%ux%u, mips=%u, fmt=%u, dxgi=%u) failed",
-			    Width, Height, mipCnt, (unsigned)Format, (unsigned)fi.texFmt);
+			static int s_texFailLogs = 0;
+			if (++s_texFailLogs <= 10) {
+				const HRESULT rem = dev->GetDeviceRemovedReason();
+				Log("D3D11Backend: CreateTexture2D(%ux%u, mips=%u, fmt=%u, dxgi=%u) failed (hr=0x%08lX, removed=0x%08lX)",
+				    Width, Height, mipCnt, (unsigned)Format, (unsigned)fi.texFmt, create, rem);
+			}
 			return D3DERR_OUTOFVIDEOMEMORY;
 		}
 
@@ -3126,7 +3132,9 @@ void D3D11Device9::MarkInputSampled()
 {
 	if (m_inputSampledThisFrame) return;
 	m_inputSampledThisFrame = true;
+	FlushDeferredMouseMove();
 	const bool prof = ProfIsActive();
+	if (prof) ProfStackFrameEnd();
 	if (!g_cfg.asyncPresent && m_presenter.Reflex().Active() && !m_isMinimized && m_hasPresented)
 		m_presenter.WaitSubmitIdle();
 	// Run high-res FramePacer FIRST, then NvAPI_D3D_Sleep() right before sampling input so the two
@@ -3519,6 +3527,7 @@ HRESULT D3D11Device9::FinishPresent()
 	m_hasSceneMats = false;
 	m_curInputQpc = 0;
 	m_profLastPresentExitQpc = prof ? ProfQpcNow() : 0;
+	if (prof) ProfStackFrameBegin(m_curFrameId + 1, m_profLastPresentExitQpc);
 	return S_OK;
 }
 
@@ -4011,9 +4020,10 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 		}
 		if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT && !self->m_isMinimized && !self->m_deactivating &&
 		    (self->m_isForeground || GetForegroundWindow() == hwnd)) {
-			::SetCursor(self->m_d3dCursorVisible
-				? (self->m_hD3dCursor ? self->m_hD3dCursor : LoadCursorA(nullptr, IDC_ARROW))
-				: nullptr);
+			static HCURSOR s_arrowCursor = LoadCursorA(nullptr, IDC_ARROW);
+			HCURSOR want = self->m_d3dCursorVisible ? (self->m_hD3dCursor ? self->m_hD3dCursor : s_arrowCursor) : nullptr;
+			if (::GetCursor() != want)
+				::SetCursor(want);
 			return TRUE;
 		}
 		if (msg == WM_SETFOCUS) {

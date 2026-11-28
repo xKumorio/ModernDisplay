@@ -38,10 +38,11 @@ struct ReflexStats {
 
 class NvReflex {
 public:
-	static constexpr int kUllSlots = 4;
+	static constexpr int kUllSlots  = 4;
+	static constexpr int kPaceSlots = 4;
 
-	bool Init(ID3D11Device *dev11, ID3D11DeviceContext *ctx11, IDXGISwapChain2 *swapChain2,
-	          HANDLE waitableObj, UINT vendorId, ReflexMode initialMode, bool forceUniversal = false);
+	bool Init(ID3D11Device *dev11, ID3D11DeviceContext *ctx11,
+	          UINT vendorId, ReflexMode initialMode, bool forceUniversal = false);
 	void ApplyMode(ReflexMode mode);
 	void Disable();
 	void Shutdown();
@@ -52,7 +53,8 @@ public:
 	// Called on the main game thread right before GTA SA samples keyboard/mouse (CGame::Process).
 	// On NVIDIA: calls NvAPI_D3D_Sleep() (true Game-Driven Reflex Sleep with marker optimization)
 	// so the driver paces CPU execution right before input sampling instead of stalling inside Present().
-	// On AMD/Intel (UniversalDx11): waits on GPU completion + DXGI frame latency waitable object.
+	// On AMD/Intel (UniversalDx11): waits on hardware GPU fence ring (IDXGIDevice2::EnqueueSetEvent)
+	// to bound GPU queue depth <= 1 frame without DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.
 	int64_t  PreInputSync(bool allowSleep = true);
 	int64_t  CurrentInputSampleQpc() const;
 	bool     HasNvidiaSleepApi() const;
@@ -95,9 +97,10 @@ private:
 	HMODULE              m_nvapi = nullptr;
 	ID3D11Device        *m_dev = nullptr;
 	ID3D11DeviceContext *m_ctx = nullptr;
-	IDXGISwapChain2     *m_swapChain2 = nullptr;
-	HANDLE               m_waitableObj = nullptr;
-	HANDLE               m_gpuDoneEvent = nullptr;
+	IDXGIDevice2        *m_dxgiDev2 = nullptr;
+	HANDLE               m_paceEv[kPaceSlots] = {};
+	volatile LONG        m_paceWrite = 0;
+	bool                 m_paceReady = false;
 	UINT                 m_vendorId = 0;
 	LowLatencyBackend    m_backend = LowLatencyBackend::None;
 	volatile LONG        m_modeAtomic = (LONG)ReflexMode::Boost;
@@ -106,8 +109,6 @@ private:
 	bool                 m_verifiedLogged = false;
 	volatile LONG64      m_frameId = 0;
 	volatile LONG64      m_curInputQpc = 0;
-	volatile LONG        m_presentSeq = 0;
-	LONG                 m_lastWaitedSeq = 0;
 	LARGE_INTEGER        m_qpcFreq = {};
 	UllQuerySlot         m_ull[kUllSlots] = {};
 	int                  m_ullWrite = 0;

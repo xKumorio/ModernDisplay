@@ -228,34 +228,111 @@ static int WINAPI hkMultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCCH lpMu
 		: 0;
 }
 
-static LRESULT WINAPI hkDispatchMessageA(const MSG *lpMsg)
+namespace {
+
+MSG       g_deferredMoveMsg = {};
+bool      g_deferredMoveWide = false;
+bool      g_hasDeferredMove = false;
+bool      g_inDeferredFlush = false;
+int64_t   g_lastMoveDispatchQpc = 0;
+int64_t   g_moveQpc1Ms = 0;
+LPARAM    g_lastMoveLParam = (LPARAM)-1;
+WPARAM    g_lastMoveWParam = (WPARAM)-1;
+
+static inline int64_t QueryMoveQpc()
 {
-	if (lpMsg && IsClientMouseMsg(lpMsg->message) && lpMsg->hwnd == GetActiveGameWindow() && NeedsVirtualClientMapping()) {
-		MSG m = *lpMsg;
+	LARGE_INTEGER q = {};
+	QueryPerformanceCounter(&q);
+	return q.QuadPart;
+}
+
+static inline void EnsureMoveQpcFreq()
+{
+	if (g_moveQpc1Ms == 0) {
+		LARGE_INTEGER f = {};
+		QueryPerformanceFrequency(&f);
+		g_moveQpc1Ms = (f.QuadPart >= 1000) ? (f.QuadPart / 1000) : 1;
+	}
+}
+
+static inline LRESULT DispatchMouseMapped(const MSG &inMsg, bool isWide)
+{
+	if (NeedsVirtualClientMapping()) {
+		MSG m = inMsg;
 		LONG mx = (LONG)(SHORT)LOWORD(m.lParam);
 		LONG my = (LONG)(SHORT)HIWORD(m.lParam);
 		MapPhysicalClientToGame(mx, my);
 		if (mx < -32768) mx = -32768; else if (mx > 32767) mx = 32767;
 		if (my < -32768) my = -32768; else if (my > 32767) my = 32767;
 		m.lParam = MAKELPARAM((WORD)(SHORT)mx, (WORD)(SHORT)my);
+		if (isWide) return g_origDispatchMessageW ? g_origDispatchMessageW(&m) : 0;
 		return g_origDispatchMessageA ? g_origDispatchMessageA(&m) : 0;
 	}
+	if (isWide) return g_origDispatchMessageW ? g_origDispatchMessageW(&inMsg) : 0;
+	return g_origDispatchMessageA ? g_origDispatchMessageA(&inMsg) : 0;
+}
+
+static LRESULT HandleDispatchMessage(const MSG *lpMsg, bool isWide)
+{
+	if (!lpMsg) return 0;
+	const HWND gameHwnd = GetActiveGameWindow();
+	if (gameHwnd && lpMsg->hwnd == gameHwnd && IsClientMouseMsg(lpMsg->message)) {
+		if (lpMsg->message == WM_MOUSEMOVE) {
+			// Zero-syscall 1000 Hz throttle for 4K/8K Hz mouse WM_MOUSEMOVE storms:
+			// never call PeekMessage here (avoids re-entering WH_GETMESSAGE / DINPUT8 hooks).
+			if (lpMsg->lParam == g_lastMoveLParam && lpMsg->wParam == g_lastMoveWParam)
+				return 0;
+
+			EnsureMoveQpcFreq();
+			const int64_t now = QueryMoveQpc();
+			if (!g_inDeferredFlush && g_lastMoveDispatchQpc != 0 &&
+			    (now - g_lastMoveDispatchQpc) < g_moveQpc1Ms &&
+			    lpMsg->wParam == g_lastMoveWParam) {
+				g_deferredMoveMsg = *lpMsg;
+				g_deferredMoveWide = isWide;
+				g_hasDeferredMove = true;
+				return 0;
+			}
+			g_hasDeferredMove = false;
+			g_lastMoveDispatchQpc = now;
+			g_lastMoveLParam = lpMsg->lParam;
+			g_lastMoveWParam = lpMsg->wParam;
+			return DispatchMouseMapped(*lpMsg, isWide);
+		}
+		// Flush latest deferred cursor position right before any mouse click/wheel so clicks stay pixel-exact
+		if (g_hasDeferredMove && !g_inDeferredFlush)
+			FlushDeferredMouseMove();
+		return DispatchMouseMapped(*lpMsg, isWide);
+	}
+	if (isWide) return g_origDispatchMessageW ? g_origDispatchMessageW(lpMsg) : 0;
 	return g_origDispatchMessageA ? g_origDispatchMessageA(lpMsg) : 0;
+}
+
+} // namespace
+
+void FlushDeferredMouseMove()
+{
+	if (!g_hasDeferredMove || g_inDeferredFlush) return;
+	MSG m = g_deferredMoveMsg;
+	bool isWide = g_deferredMoveWide;
+	g_hasDeferredMove = false;
+	if (!m.hwnd || !IsWindow(m.hwnd)) return;
+	g_inDeferredFlush = true;
+	g_lastMoveDispatchQpc = QueryMoveQpc();
+	g_lastMoveLParam = m.lParam;
+	g_lastMoveWParam = m.wParam;
+	DispatchMouseMapped(m, isWide);
+	g_inDeferredFlush = false;
+}
+
+static LRESULT WINAPI hkDispatchMessageA(const MSG *lpMsg)
+{
+	return HandleDispatchMessage(lpMsg, false);
 }
 
 static LRESULT WINAPI hkDispatchMessageW(const MSG *lpMsg)
 {
-	if (lpMsg && IsClientMouseMsg(lpMsg->message) && lpMsg->hwnd == GetActiveGameWindow() && NeedsVirtualClientMapping()) {
-		MSG m = *lpMsg;
-		LONG mx = (LONG)(SHORT)LOWORD(m.lParam);
-		LONG my = (LONG)(SHORT)HIWORD(m.lParam);
-		MapPhysicalClientToGame(mx, my);
-		if (mx < -32768) mx = -32768; else if (mx > 32767) mx = 32767;
-		if (my < -32768) my = -32768; else if (my > 32767) my = 32767;
-		m.lParam = MAKELPARAM((WORD)(SHORT)mx, (WORD)(SHORT)my);
-		return g_origDispatchMessageW ? g_origDispatchMessageW(&m) : 0;
-	}
-	return g_origDispatchMessageW ? g_origDispatchMessageW(lpMsg) : 0;
+	return HandleDispatchMessage(lpMsg, true);
 }
 
 static BOOL WINAPI hkSetCursorPos(int x, int y)
