@@ -18,7 +18,7 @@ namespace {
 constexpr unsigned kStackBytes = 4096;
 constexpr unsigned kMaxSamples = 1024;
 constexpr DWORD kSampleIntervalMs = 2;
-constexpr uint32_t kGameThresholdMs = 6;
+constexpr uint32_t kGameThresholdMs = 4;
 constexpr unsigned kMaxFrames = 10;
 
 struct StackSample {

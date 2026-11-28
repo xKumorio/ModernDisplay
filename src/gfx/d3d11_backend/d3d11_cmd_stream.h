@@ -3,6 +3,7 @@
 
 #include <d3d9.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <stdint.h>
 #include <string.h>
 #include <unordered_map>
@@ -189,6 +190,7 @@ public:
 	const uint8_t *CmdData() const { return m_cmds.data(); }
 	size_t         CmdSize() const { return m_cmdBytes; }
 	const uint8_t *ArenaData() const { return m_arena; }
+	uint8_t       *ArenaMut(uint32_t off) { return m_arena ? (m_arena + off) : nullptr; }
 	size_t         ArenaSize() const { return m_arenaBytes; }
 	bool           Empty() const { return m_cmdBytes == 0; }
 
@@ -341,7 +343,14 @@ struct PayCopyActorSlot {
 	int              slot;
 };
 
-// D3D11 Render-Thread Executor: owns PSO caches, ring dynamic VB/IB, FFP shaders & executes FrameCmdBuffer on m_ctx.
+struct ExecuteResult {
+	bool hudCoverage    = false;
+	bool useDirectDepth = false;
+	bool hasHudDraws    = true;
+};
+
+// D3D11 Render-Thread Executor: Two-Phase CB1-Ring + Front-to-Back Opaque/Cutout Sorting + Auto GPU Instancing +
+// Specialized FFP Pixel Shaders + Multi-Texture 2D Batching + CB Dedup + Zero-Copy Arena Ring + Lazy Snapshots.
 class D3D11Executor {
 public:
 	bool Init(ID3D11Device *dev);
@@ -349,10 +358,11 @@ public:
 
 	void BindSlotTargets(ID3D11Texture2D *const colorTex[2], ID3D11Texture2D *const world3dTex[2],
 	                     ID3D11Texture2D *const depthTex[2], ID3D11Texture2D *const depthSnapTex[2],
-	                     ID3D11Texture2D *const actorTex[2], ID3D11RenderTargetView *const hudRtv[2]);
+	                     ID3D11Texture2D *const actorTex[2], ID3D11RenderTargetView *const hudRtv[2],
+	                     bool hasDirectDepth = false);
 
 	// Replays all commands in cmd onto ctx (always called on the D3D11 Render Thread!)
-	bool Execute(ID3D11DeviceContext *ctx, const FrameCmdBuffer &cmd, int profSlot = -1);
+	ExecuteResult Execute(ID3D11DeviceContext *ctx, const FrameCmdBuffer &cmd, int profSlot = -1);
 
 	// Reset cached D3D11 context bindings at frame start (since D3D11Presenter modifies m_ctx between frames!)
 	void ResetContextCache();
@@ -360,53 +370,298 @@ public:
 	void ClearBoundResources();
 
 private:
-	static constexpr UINT kRingVbBytes = 8 * 1024 * 1024;  // 8 MB dynamic UP vertex ring
-	static constexpr UINT kRingIbBytes = 2 * 1024 * 1024;  // 2 MB dynamic UP / fan index ring
-	static constexpr UINT kFanMaxPrims = 65535;
+	static constexpr UINT kCbRingBytes        = 4 * 1024 * 1024; // 4 MB D3D11.1 CB1 ring (16384 x 256B slices)
+	static constexpr UINT kRingVbBytes        = 8 * 1024 * 1024; // 8 MB dynamic UP vertex ring
+	static constexpr UINT kRingIbBytes        = 2 * 1024 * 1024; // 2 MB dynamic UP / fan / 2D batch index ring
+	static constexpr UINT kInstMaxCount       = 16384;           // 16384 x 176B = 2.88 MB instancing StructuredBuffer
+	static constexpr UINT kBatchSlotMaxVerts = 262144;          // 262144 x 4B = 1 MB 2D batch texSlot stream
+	static constexpr UINT kFanMaxPrims       = 65535;
+	static constexpr UINT kOpaqueRunMaxDraws = 1024;
 
-	void ApplyDrawState(ID3D11DeviceContext *ctx, bool isUpDraw);
-	void EnsureBlendState(ID3D11DeviceContext *ctx);
-	void EnsureDepthState(ID3D11DeviceContext *ctx);
-	void EnsureRastState(ID3D11DeviceContext *ctx);
-	void EnsureSamplers(ID3D11DeviceContext *ctx, uint32_t mask);
-	void EnsureInputLayout(ID3D11DeviceContext *ctx);
-	void UploadFfpVsCB(ID3D11DeviceContext *ctx);
-	void UploadFfpPsCB(ID3D11DeviceContext *ctx);
-	void UploadCustomVsCB(ID3D11DeviceContext *ctx);
-	void UploadCustomPsCB(ID3D11DeviceContext *ctx);
+	struct CbSlice {
+		uint32_t byteOff  = 0xFFFFFFFFu;
+		uint32_t byteSize = 0; // multiple of 256
+		bool Valid() const { return byteOff != 0xFFFFFFFFu && byteSize > 0; }
+		bool operator==(const CbSlice &o) const { return byteOff == o.byteOff && byteSize == o.byteSize; }
+	};
 
-	UINT AppendRingVB(ID3D11DeviceContext *ctx, const void *data, UINT bytes);
-	UINT AppendRingIB(ID3D11DeviceContext *ctx, const void *data, UINT bytes);
+	struct GpuLightCB {
+		float posType[4];
+		float dirRange[4];
+		float diffuse[4];
+		float ambient[4];
+		float specular[4];
+		float attenSpot[4];
+		float spotExtra[4];
+	};
 
-	void ExecuteClear(ID3D11DeviceContext *ctx, const PayClear &p, const uint8_t *arena);
+	struct FfpVsDrawCBData {
+		float    mWorld[16];
+		float    mWVP[16];
+		float    mWorldInvT0[4]; // .w carries asfloat(baseInst) for instanced draws
+		float    mWorldInvT1[4];
+		float    mWorldInvT2[4];
+		float    matDiffuse[4];
+		float    matAmbient[4];
+		float    matSpecular[4]; // .w = power
+		float    matEmissive[4];
+		uint32_t flags[4];
+	};
+
+	struct FfpInstanceData {
+		float mWorld[16];
+		float mWVP[16];
+		float mWorldInvT0[4];
+		float mWorldInvT1[4];
+		float mWorldInvT2[4];
+	};
+
+	struct BoundCbState {
+		ID3D11Buffer *buf        = nullptr;
+		UINT          firstConst = 0xFFFFFFFFu;
+		UINT          numConsts  = 0;
+	};
+
+	struct BoundVbState {
+		ID3D11Buffer *vb     = nullptr;
+		UINT          stride = 0;
+		UINT          offset = 0xFFFFFFFFu;
+	};
+
+	enum class ReplayKind : uint8_t {
+		UploadBuffer,
+		UploadTex2D,
+		GenerateMips,
+		SetTargets,
+		SetViewport,
+		SetScissor,
+		Clear,
+		StretchRect,
+		Snapshot3D,
+		CopyActorSlot,
+		Draw,
+		DrawIndexed,
+		DrawInstanced,
+	};
+
+	struct DrawStatePacket {
+		ID3D11BlendState        *blend = nullptr;
+		float                    blendFactor[4] = {};
+		ID3D11DepthStencilState *depth = nullptr;
+		UINT                     stencilRef = 0;
+		ID3D11RasterizerState   *rast = nullptr;
+		ID3D11InputLayout       *il = nullptr;
+		ID3D11VertexShader      *vs = nullptr;
+		ID3D11PixelShader       *ps = nullptr;
+
+		bool    customVS = false;
+		bool    customPS = false;
+		bool    usesInstancing = false;
+		bool    usesBatchSlot = false;
+		bool    usesFfpTexCb = false;
+		CbSlice vsCb0, vsCb1, vsCb2, vsMetaCb;
+		CbSlice psCb0, psCb1, psCb2, psMetaCb;
+
+		uint32_t                  smpMask = 0;
+		uint32_t                  srvMask = 0;
+		ID3D11SamplerState       *smp[16] = {};
+		ID3D11ShaderResourceView *srv[16] = {};
+		ID3D11Texture2D          *srvTex[16] = {};
+
+		uint8_t       streamCount = 0;
+		ID3D11Buffer *vbs[15] = {};
+		UINT          vbStrides[15] = {};
+		UINT          vbOffsets[15] = {};
+		UINT          batchSlotByteOff = 0;
+
+		ID3D11Buffer            *ib = nullptr;
+		DXGI_FORMAT              ibFmt = DXGI_FORMAT_UNKNOWN;
+		UINT                     ibOff = 0;
+		D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+	};
+
+	struct ReplayOp {
+		ReplayKind kind = ReplayKind::Draw;
+		union {
+			PayUploadBuffer  upBuf;
+			PayUploadTex2D   upTex;
+			PayGenerateMips  genMips;
+			PaySetTargets    targets;
+			PaySetViewport   vp;
+			PaySetScissor    scissor;
+			PayClear         clear;
+			PayStretchRect   stretch;
+			PaySnapshot3D    snap;
+			PayCopyActorSlot actor;
+			struct {
+				UINT drawStateIdx;
+				UINT count;
+				UINT start;
+				INT  baseVertex;
+				UINT instanceCount;
+			} draw;
+		} u = {};
+		bool clearScissorEnable = false;
+	};
+
+	struct OpaqueDrawItem {
+		uint8_t         depthBucket = 0;
+		uint64_t        psoKey = 0;
+		uint64_t        meshKey = 0;
+		uint64_t        matKey = 0;
+
+		ID3D11BlendState        *blend = nullptr;
+		float                    blendFactor[4] = {};
+		ID3D11DepthStencilState *depth = nullptr;
+		UINT                     stencilRef = 0;
+		ID3D11RasterizerState   *rast = nullptr;
+		ID3D11InputLayout       *il = nullptr;
+		ID3D11PixelShader       *ps = nullptr;
+
+		CbSlice frameCb, psCb, texCb;
+		bool    usesTexCb = false;
+		FfpVsDrawCBData drawCb = {};
+
+		uint32_t                  smpMask = 0;
+		ID3D11SamplerState       *smp[4] = {};
+		ID3D11ShaderResourceView *srv[4] = {};
+		ID3D11Texture2D          *srvTex[4] = {};
+
+		ID3D11Buffer            *vb0 = nullptr;
+		UINT                     vbStride = 0;
+		UINT                     vbOff = 0;
+		ID3D11Buffer            *ib = nullptr;
+		DXGI_FORMAT              ibFmt = DXGI_FORMAT_R16_UINT;
+		D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+		UINT                     indexCount = 0;
+		UINT                     startIndex = 0;
+		INT                      baseVertex = 0;
+	};
+
+	struct Batch2DState {
+		bool                     active = false;
+		uint32_t                 subDraws = 0;
+		ID3D11BlendState        *blend = nullptr;
+		float                    blendFactor[4] = {};
+		ID3D11DepthStencilState *depth = nullptr;
+		UINT                     stencilRef = 0;
+		ID3D11RasterizerState   *rast = nullptr;
+		D11VertexDecl9          *vdecl = nullptr;
+		UINT                     stride = 0;
+		ID3D11SamplerState      *smp0 = nullptr;
+		uint32_t                 alphaFunc = 0;
+		uint32_t                 alphaRefBits = 0;
+		uint32_t                 effectiveAOp = 4u; // 4=MODULATE, 2=SELECTARG1(TEX), 0=DIFFUSE
+		CbSlice                  frameCb;
+		CbSlice                  drawCb;
+		uint32_t                 srvCount = 0;
+		ID3D11ShaderResourceView *srvs[8] = {};
+		ID3D11Texture2D          *srvTex[8] = {};
+		std::vector<uint8_t>     verts;
+		std::vector<uint32_t>    slots;
+		std::vector<uint32_t>    indices;
+		uint32_t                 vertCount = 0;
+	};
+
+	// Phase 1 state resolution (CPU-only, zero ctx calls!)
+	ID3D11BlendState        *ResolveBlendState();
+	ID3D11DepthStencilState *ResolveDepthState();
+	ID3D11RasterizerState   *ResolveRastState();
+	ID3D11SamplerState      *ResolveSampler(UINT s);
+	ID3D11InputLayout       *ResolveInputLayout(bool batch2d);
+	ID3D11PixelShader       *SelectFfpPixelShader(uint32_t boundMask, uint32_t activeStages, uint32_t projMask, uint32_t &outSmpMask) const;
+
+	void BuildFfpVsDrawCB(FfpVsDrawCBData &out, bool isRhw);
+	void EnsureFfpFrameCbSlice();
+	void EnsureFfpDrawCbSlice(bool isRhw);
+	void EnsureFfpTexCbSlice();
+	void EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveStages, uint32_t &outProjMask);
+	void EnsureCustomVsCbSlices();
+	void EnsureCustomPsCbSlices();
+	void ResolveSrvHazard(UINT s, ID3D11ShaderResourceView *&outSrv, ID3D11Texture2D *&outTex) const;
+
+	CbSlice AllocCbSlice(const void *data, uint32_t dataBytes);
+	CbSlice AllocCbSliceDedup(const void *data, uint32_t dataBytes);
+	UINT    AllocStagingVB(const void *data, UINT bytes);
+	UINT    AllocArenaVB(UINT arenaOff, UINT bytes);
+	UINT    AllocStagingIB(const void *data, UINT bytes);
+	UINT    AllocArenaIB(UINT arenaOff, UINT bytes);
+	UINT    AllocStagingBatchSlots(const uint32_t *slots, UINT count);
+
+	bool    OpaqueRunUsesBuf(ID3D11Buffer *buf) const;
+	bool    OpaqueRunUsesTex(ID3D11Texture2D *tex) const;
+	bool    OpaqueRunUsesSrv(ID3D11ShaderResourceView *srv) const;
+	bool    Batch2dUsesTex(ID3D11Texture2D *tex) const;
+	bool    Batch2dUsesSrv(ID3D11ShaderResourceView *srv) const;
+
+	void BeginChunk();
+	void FlushOpaqueRun(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, const uint8_t *arena, uint32_t &profDraws, uint32_t &profUpBuf, uint32_t &profUpTex);
+	void Flush2dBatch(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, const uint8_t *arena, uint32_t &profDraws, uint32_t &profUpBuf, uint32_t &profUpTex);
+	void FlushChunk(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, const uint8_t *arena, uint32_t &profDraws, uint32_t &profUpBuf, uint32_t &profUpTex, bool isFinal = false);
+	void FlushAllPending(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, const uint8_t *arena, uint32_t &profDraws, uint32_t &profUpBuf, uint32_t &profUpTex);
+
+	bool TryAppend2dBatch(D3DPRIMITIVETYPE type, UINT primCount, UINT vertCount, UINT stride,
+	                      const uint8_t *vertData, const void *idxData, UINT idxCount, bool idx32,
+	                      ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, const uint8_t *arena,
+	                      uint32_t &profDraws, uint32_t &profUpBuf, uint32_t &profUpTex);
+	bool TryAppendOpaque3D(const PayDrawIndexed &p, ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1,
+	                       const uint8_t *arena, uint32_t &profDraws, uint32_t &profUpBuf, uint32_t &profUpTex);
+	void CaptureDrawState(DrawStatePacket &pkt, bool isUpDraw);
+
+	// Phase 2 GPU replay helpers
+	void BindVsCbSlice(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, UINT slot, const CbSlice &sl, ID3D11Buffer *fallbackBuf);
+	void BindPsCbSlice(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, UINT slot, const CbSlice &sl, ID3D11Buffer *fallbackBuf);
+	void ApplyDrawStatePacket(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1, const DrawStatePacket &pkt);
+	void ExecuteClear(ID3D11DeviceContext *ctx, const PayClear &p, bool scissorEnable, const uint8_t *arena);
 	void ExecuteStretchRect(ID3D11DeviceContext *ctx, const PayStretchRect &p);
-	void BindDrawTargets(ID3D11DeviceContext *ctx);
+	void BindReplayTargets(ID3D11DeviceContext *ctx);
+
+	bool GrowRingVB(UINT needBytes);
+	bool GrowRingIB(UINT needBytes);
+	void ReleaseDeferredFrameRefs();
 
 	ID3D11Device *m_dev = nullptr;
+	bool          m_hasCbOffsetting = false;
 
-	// Precompiled FFP + Utility shaders
-	ID3D11VertexShader *m_ffp3dVS = nullptr;
-	ID3D11VertexShader *m_ffp2dVS = nullptr;
-	ID3D11PixelShader  *m_ffpPS   = nullptr;
-	ID3D11VertexShader *m_blitVS  = nullptr;
-	ID3D11PixelShader  *m_blitPS  = nullptr;
-	ID3D11VertexShader *m_clearVS = nullptr;
-	ID3D11PixelShader  *m_clearPS = nullptr;
+	// Precompiled FFP + Specialized + Utility shaders
+	ID3D11VertexShader *m_ffp3dVS      = nullptr;
+	ID3D11VertexShader *m_ffp3dInstVS  = nullptr;
+	ID3D11VertexShader *m_ffp2dVS      = nullptr;
+	ID3D11VertexShader *m_ffp2dBatchVS = nullptr;
+	ID3D11PixelShader  *m_ffpPS        = nullptr;
+	ID3D11PixelShader  *m_ffp1TexFastPS  = nullptr;
+	ID3D11PixelShader  *m_ffp1TexFogAtPS = nullptr;
+	ID3D11PixelShader  *m_ffpNoTexPS     = nullptr;
+	ID3D11PixelShader  *m_ffp2dBatchPS   = nullptr;
+	ID3D11VertexShader *m_blitVS       = nullptr;
+	ID3D11PixelShader  *m_blitPS       = nullptr;
+	ID3D11VertexShader *m_clearVS      = nullptr;
+	ID3D11PixelShader  *m_clearPS      = nullptr;
 
-	// Constant buffers
-	ID3D11Buffer *m_ffpVsCB    = nullptr;
-	ID3D11Buffer *m_ffpPsCB    = nullptr;
-	ID3D11Buffer *m_customVsCB = nullptr;
-	ID3D11Buffer *m_customPsCB = nullptr;
-	ID3D11Buffer *m_customICb   = nullptr;
-	ID3D11Buffer *m_customBCb   = nullptr;
-	ID3D11Buffer *m_customPsICb = nullptr;
-	ID3D11Buffer *m_customPsBCb = nullptr;
-	ID3D11Buffer *m_vsMetaCB    = nullptr;
-	ID3D11Buffer *m_psMetaCB    = nullptr;
-	ID3D11Buffer *m_utilCB      = nullptr;
+	// D3D11.1 CB1 Ring Buffer + Legacy Fallback CBs
+	ID3D11Buffer *m_cbRing        = nullptr;
+	UINT          m_cbRingCap     = 0;
+	ID3D11Buffer *m_ffpVsFrameCB  = nullptr;
+	ID3D11Buffer *m_ffpVsDrawCB   = nullptr;
+	ID3D11Buffer *m_ffpVsTexCB    = nullptr;
+	ID3D11Buffer *m_ffpPsCB       = nullptr;
+	ID3D11Buffer *m_customVsCB    = nullptr;
+	ID3D11Buffer *m_customPsCB    = nullptr;
+	ID3D11Buffer *m_customICb     = nullptr;
+	ID3D11Buffer *m_customBCb     = nullptr;
+	ID3D11Buffer *m_customPsICb   = nullptr;
+	ID3D11Buffer *m_customPsBCb   = nullptr;
+	ID3D11Buffer *m_vsMetaCB      = nullptr;
+	ID3D11Buffer *m_psMetaCB      = nullptr;
+	ID3D11Buffer *m_utilCB        = nullptr;
 
-	// Utility & ring buffers
+	// Instancing StructuredBuffer + 2D Batch Slot VB + Ring VB/IB + Utility resources
+	ID3D11Buffer             *m_instBuf     = nullptr;
+	ID3D11ShaderResourceView *m_instSrv     = nullptr;
+	UINT                      m_instCap     = 0;
+	ID3D11Buffer             *m_batchSlotVB = nullptr;
+	UINT                      m_batchSlotCap = 0;
+
 	ID3D11Buffer             *m_ringVB   = nullptr;
 	ID3D11Buffer             *m_ringIB   = nullptr;
 	ID3D11Buffer             *m_fanIB    = nullptr;
@@ -421,21 +676,39 @@ private:
 	ID3D11BlendState         *m_utilBlendNone   = nullptr;
 	ID3D11DepthStencilState  *m_utilDsOff       = nullptr;
 
-	UINT m_ringVbPos = 0;
-	UINT m_ringIbPos = 0;
 	UINT m_ringVbCap = 0;
 	UINT m_ringIbCap = 0;
 
 	// Slot target textures for fast GPU-side Snapshot3D / CopyActorSlot
-	ID3D11Texture2D *m_slotColorTex[2]     = {};
-	ID3D11Texture2D *m_slot3dTex[2]        = {};
-	ID3D11Texture2D *m_slotDepthTex[2]     = {};
-	ID3D11Texture2D *m_slotDepthSnapTex[2] = {};
-	ID3D11Texture2D *m_slotActorTex[2]     = {};
-	ID3D11RenderTargetView *m_slotHudRtv[2] = {};
-	ID3D11Texture2D *m_after3dColor = nullptr;
+	ID3D11Texture2D        *m_slotColorTex[2]     = {};
+	ID3D11Texture2D        *m_slot3dTex[2]        = {};
+	ID3D11Texture2D        *m_slotDepthTex[2]     = {};
+	ID3D11Texture2D        *m_slotDepthSnapTex[2] = {};
+	ID3D11Texture2D        *m_slotActorTex[2]     = {};
+	ID3D11RenderTargetView *m_slotHudRtv[2]       = {};
+	bool                    m_slotDirectDepthOk   = false;
+
+	// Phase 1 logical HUD & lazy-snapshot tracking state
+	ID3D11Texture2D        *m_after3dColor = nullptr;
 	ID3D11RenderTargetView *m_hudRtv = nullptr;
-	bool m_hudCoverageValid = false;
+	bool                    m_hudCoverageValid = false;
+	bool                    m_sawSnapshot = false;
+	bool                    m_snapFlushedEarly = false;
+	int                     m_snapSlot = -1;
+	size_t                  m_snapOpIdx = (size_t)-1;
+	bool                    m_post3dWroteColor = false;
+	bool                    m_post3dWroteDepth = false;
+
+	// Phase 2 replay target state
+	ID3D11RenderTargetView *m_repRtv[4] = {};
+	ID3D11Texture2D        *m_repRtTex[4] = {};
+	ID3D11DepthStencilView *m_repDsv = nullptr;
+	ID3D11Texture2D        *m_repDsTex = nullptr;
+	UINT                    m_repRtW = 1, m_repRtH = 1;
+	D3D11_VIEWPORT          m_repVp = { 0, 0, 1, 1, 0, 1 };
+	D3D11_RECT              m_repScissor = { 0, 0, 1, 1 };
+	ID3D11Texture2D        *m_repAfter3dColor = nullptr;
+	ID3D11RenderTargetView *m_repHudRtv = nullptr;
 
 	// PSO Caches
 	std::unordered_map<uint64_t, ID3D11BlendState *>        m_blendCache;
@@ -443,6 +716,39 @@ private:
 	std::unordered_map<uint64_t, ID3D11RasterizerState *>   m_rastCache;
 	std::unordered_map<uint64_t, ID3D11SamplerState *>      m_samplerCache;
 	std::unordered_map<uint64_t, ID3D11InputLayout *>       m_layoutCache;
+
+	// Phase 1 Staging Buffers, CB Dedup Cache & Replay Lists (reused across frames -> zero steady-state allocs)
+	static constexpr uint32_t kCbDedupSlots = 128u;
+	struct CbDedupEntry {
+		uint64_t hash = 0;
+		CbSlice  slice;
+	};
+	struct StagingCopySpan {
+		UINT dstOff;
+		UINT srcOff;
+		UINT bytes;
+		bool fromArena;
+	};
+	CbDedupEntry                 m_cbDedup[kCbDedupSlots] = {};
+	std::vector<uint8_t>         m_cbStaging;
+	std::vector<uint8_t>         m_vbStaging;
+	std::vector<uint8_t>         m_ibStaging;
+	std::vector<StagingCopySpan> m_vbSpans;
+	std::vector<StagingCopySpan> m_ibSpans;
+	UINT                         m_vbCursor = 0;
+	UINT                         m_ibCursor = 0;
+	std::vector<FfpInstanceData> m_instStaging;
+	std::vector<uint32_t>        m_batchSlotStaging;
+	std::vector<DrawStatePacket> m_drawStates;
+	std::vector<ReplayOp>        m_ops;
+	std::vector<OpaqueDrawItem>  m_opaqueRun;
+	std::vector<uint32_t>        m_opaqueOrder;
+	std::vector<ID3D11Buffer *>  m_opaqueUsedBufs;
+	Batch2DState                 m_2dBatch;
+
+	// Deferred COM/private releases held until end of Execute() so ReplayOps stay valid
+	std::vector<IUnknown *>                  m_deferredComRel;
+	std::vector<FrameCmdBuffer::RetainedRef> m_deferredPrivRel;
 
 	// Shadowed logical D3D9 state on Render Thread
 	uint32_t     m_profCbMaps = 0;
@@ -454,10 +760,14 @@ private:
 	ID3D11ShaderResourceView *m_texSrv[16] = {};
 	float        m_matView[16] = {};
 	float        m_matProj[16] = {};
+	float        m_matVP[16] = {};
+	bool         m_dirtyVpMat = true;
 	float        m_matWorld[16] = {};
+	bool         m_worldIsIdentity = true;
 	float        m_matTex[4][16] = {};
 	D3DMATERIAL9 m_mat = {};
 	D3DLIGHT9    m_lights[8] = {};
+	GpuLightCB   m_gpuLights[8] = {};
 	bool         m_lightOn[8] = {};
 	D11VertexShader9 *m_vs = nullptr;
 	D11PixelShader9  *m_ps = nullptr;
@@ -468,60 +778,101 @@ private:
 	int          m_psConstI[16][4] = {};
 	uint32_t     m_vsConstB[16] = {};
 	uint32_t     m_psConstB[16] = {};
+	bool         m_hasNonZeroVsI = false;
+	bool         m_hasNonZeroVsB = false;
+	bool         m_hasNonZeroPsI = false;
+	bool         m_hasNonZeroPsB = false;
 
 	struct StreamBind {
 		ID3D11Buffer *vb = nullptr;
 		UINT          offset = 0;
 		UINT          stride = 0;
 	};
-	StreamBind   m_streams[16] = {};
+	StreamBind       m_streams[16] = {};
 	D11IndexBuffer9 *m_ibObj = nullptr;
-	ID3D11Buffer *m_ib = nullptr;
-	DXGI_FORMAT  m_ibFmt = DXGI_FORMAT_R16_UINT;
-	const uint8_t *m_ibCpu = nullptr;
-	uint32_t     m_ibBytes = 0;
+	ID3D11Buffer    *m_ib = nullptr;
+	DXGI_FORMAT      m_ibFmt = DXGI_FORMAT_R16_UINT;
+	const uint8_t   *m_ibCpu = nullptr;
+	uint32_t         m_ibBytes = 0;
 
 	ID3D11RenderTargetView *m_curRtv[4] = {};
 	ID3D11Texture2D        *m_curRtTex[4] = {};
 	ID3D11DepthStencilView *m_curDsv = nullptr;
 	ID3D11Texture2D        *m_curDsTex = nullptr;
-	UINT         m_curRtW = 1, m_curRtH = 1;
+	UINT           m_curRtW = 1, m_curRtH = 1;
 	D3D11_VIEWPORT m_curVp = { 0, 0, 1, 1, 0, 1 };
-	D3D11_RECT   m_curScissor = { 0, 0, 1, 1 };
+	D3D11_RECT     m_curScissor = { 0, 0, 1, 1 };
 
-	// Dirty flags
-	bool m_dirtyBlend = true;
-	bool m_dirtyDepth = true;
-	bool m_dirtyRast  = true;
+	// Phase 1 resolved PSO cache & dirty flags
+	ID3D11BlendState        *m_curBlend = nullptr;
+	float                    m_curBlendFactor[4] = { 1, 1, 1, 1 };
+	ID3D11DepthStencilState *m_curDepth = nullptr;
+	UINT                     m_curStencilRef = 0;
+	ID3D11RasterizerState   *m_curRast = nullptr;
+	ID3D11SamplerState      *m_curSmp[16] = {};
+	ID3D11InputLayout       *m_curIl = nullptr;
+	ID3D11InputLayout       *m_curBatchIl = nullptr;
+
+	bool     m_dirtyBlend = true;
+	bool     m_dirtyDepth = true;
+	bool     m_dirtyRast  = true;
 	uint32_t m_dirtySamplers = 0xFFFFu;
-	bool m_dirtyFfpVs = true;
-	bool m_dirtyFfpPs = true;
+	bool     m_dirtyLayout = true;
+	bool     m_dirtyBatchLayout = true;
+
+	bool m_dirtyFfpFrame  = true;
+	bool m_dirtyFfpDraw   = true;
+	bool m_dirtyFfpTex    = true;
+	bool m_dirtyFfpPs     = true;
 	bool m_dirtyCustomVsF = true;
 	bool m_dirtyCustomPsF = true;
-	bool m_dirtyCustomIB = true;
-	bool m_dirtyVsMeta = true;
-	bool m_dirtyPsMeta = true;
-	bool m_dirtyLayout = true;
+	bool m_dirtyCustomVsI = true;
+	bool m_dirtyCustomVsB = true;
+	bool m_dirtyCustomPsI = true;
+	bool m_dirtyCustomPsB = true;
+	bool m_dirtyVsMeta    = true;
+	bool m_dirtyPsMeta    = true;
 
-	// Currently bound D3D11 context state (eliminates redundant D3D11 calls!)
-	ID3D11VertexShader      *m_boundVS = nullptr;
-	ID3D11PixelShader       *m_boundPS = nullptr;
-	ID3D11InputLayout       *m_boundIL = nullptr;
-	ID3D11BlendState        *m_boundBlend = nullptr;
-	float                    m_boundBlendFactor[4] = { -1, -1, -1, -1 };
-	ID3D11DepthStencilState *m_boundDepth = nullptr;
-	UINT                     m_boundStencilRef = 0xFFFFFFFFu;
-	ID3D11RasterizerState   *m_boundRast = nullptr;
-	ID3D11SamplerState      *m_boundSmp[16] = {};
+	CbSlice  m_curFfpFrameSlice;
+	CbSlice  m_curFfpDrawSlice;
+	CbSlice  m_curFfpTexSlice;
+	CbSlice  m_curFfpPsSlice;
+	uint32_t m_curFfpPsBoundMask = 0xFFFFFFFFu;
+	uint32_t m_curFfpPsActiveStages = 0;
+	uint32_t m_curFfpPsProjMask = 0;
+	uint32_t m_curFfpTtfPack = 0;
+	CbSlice  m_curCustomVsFSlice;
+	CbSlice  m_curCustomVsISlice;
+	CbSlice  m_curCustomVsBSlice;
+	CbSlice  m_curCustomPsFSlice;
+	CbSlice  m_curCustomPsISlice;
+	CbSlice  m_curCustomPsBSlice;
+	CbSlice  m_curVsMetaSlice;
+	CbSlice  m_curPsMetaSlice;
+
+	// Phase 2 currently bound D3D11 context state (eliminates redundant D3D11 driver calls!)
+	ID3D11VertexShader       *m_boundVS = nullptr;
+	ID3D11PixelShader        *m_boundPS = nullptr;
+	ID3D11InputLayout        *m_boundIL = nullptr;
+	ID3D11BlendState         *m_boundBlend = nullptr;
+	float                     m_boundBlendFactor[4] = { -1, -1, -1, -1 };
+	ID3D11DepthStencilState  *m_boundDepth = nullptr;
+	UINT                      m_boundStencilRef = 0xFFFFFFFFu;
+	ID3D11RasterizerState    *m_boundRast = nullptr;
+	ID3D11SamplerState       *m_boundSmp[16] = {};
 	ID3D11ShaderResourceView *m_boundSrv[16] = {};
-	ID3D11Texture2D         *m_boundSrvTex[16] = {};
-	D3D11_PRIMITIVE_TOPOLOGY m_boundTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-	ID3D11Buffer            *m_boundIb = nullptr;
-	DXGI_FORMAT              m_boundIbFmt = DXGI_FORMAT_UNKNOWN;
-	UINT                     m_boundIbOff = 0xFFFFFFFFu;
-	bool                     m_dummyBound = false;
-	std::vector<uint16_t>    m_fanScratch16;
-	std::vector<uint32_t>    m_fanScratch32;
+	ID3D11Texture2D          *m_boundSrvTex[16] = {};
+	ID3D11ShaderResourceView *m_boundVsSrv0 = nullptr;
+	BoundCbState              m_boundVsCb[16] = {};
+	BoundCbState              m_boundPsCb[16] = {};
+	BoundVbState              m_boundVb[16] = {};
+	D3D11_PRIMITIVE_TOPOLOGY  m_boundTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	ID3D11Buffer             *m_boundIb = nullptr;
+	DXGI_FORMAT               m_boundIbFmt = DXGI_FORMAT_UNKNOWN;
+	UINT                      m_boundIbOff = 0xFFFFFFFFu;
+	bool                      m_dummyBound = false;
+	std::vector<uint16_t>     m_fanScratch16;
+	std::vector<uint32_t>     m_fanScratch32;
 };
 
 } // namespace d11

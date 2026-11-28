@@ -799,7 +799,8 @@ public:
 						if (!(range > 0.5f && range < 220.0f)) continue;
 						float maxC = (cr > cg) ? ((cr > cb) ? cr : cb) : ((cg > cb) ? cg : cb);
 						if (!(maxC > 0.02f && maxC < 20.0f)) continue;
-						if (!isfinite(lx) || !isfinite(ly) || !isfinite(lz)) continue;
+						auto isFinF = [](float v) { uint32_t b = 0; memcpy(&b, &v, 4); return (b & 0x7F800000u) != 0x7F800000u; };
+						if (!isFinF(lx) || !isFinF(ly) || !isFinF(lz)) continue;
 						const float dx = lx - camX, dy = ly - camY, dz = lz - camZ;
 						const float distSq = dx * dx + dy * dy + dz * dz;
 						const float maxDist = range + 140.0f;

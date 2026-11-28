@@ -6,6 +6,7 @@
 #include "hud_coverage_bc.h"
 #include "road_puddles_bc.h"
 #include "ao_reuse_bc.h"
+#include "depth_pyramid_cs_bc.h"
 #include "world_lighting_bc.h"
 #include "lut_loader.h"
 #include "../core/log.h"
@@ -23,6 +24,17 @@ template <typename T>
 static inline void SafeRelease(T *&p)
 {
 	if (p) { p->Release(); p = nullptr; }
+}
+
+static bool CreateImmutableCB(ID3D11Device *dev, const void *data, UINT bytes, ID3D11Buffer **out)
+{
+	if (!dev || !data || !bytes || !out) return false;
+	D3D11_BUFFER_DESC cbd = {};
+	cbd.ByteWidth = (bytes + 15u) & ~15u;
+	cbd.Usage = D3D11_USAGE_IMMUTABLE;
+	cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	D3D11_SUBRESOURCE_DATA sd = { data, 0, 0 };
+	return SUCCEEDED(dev->CreateBuffer(&cbd, &sd, out)) && *out != nullptr;
 }
 
 static std::string WideToUtf8(const wchar_t *ws)
@@ -442,7 +454,6 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	UINT vendorId = 0;
 	IDXGIDevice1 *dxgiDev = nullptr;
 	IDXGIAdapter *adapter = nullptr;
-	const UINT initMaxLat = (g_cfg.reflex != ReflexMode::Off) ? 1u : 2u;
 	if (SUCCEEDED(m_dev->QueryInterface(__uuidof(IDXGIDevice1), (void **)&dxgiDev)) && dxgiDev) {
 		if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
 			DXGI_ADAPTER_DESC desc = {};
@@ -454,6 +465,7 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 		}
 		dxgiDev->Release();
 	}
+	const UINT initMaxLat = (vendorId != 0x10DE && g_cfg.reflex != ReflexMode::Off) ? 1u : 2u;
 
 	BOOL tear = FALSE;
 	if (SUCCEEDED(m_factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear))))
@@ -474,7 +486,7 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 		scd.Format = fmt;
 		scd.SampleDesc.Count = 1;
 		scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-		scd.BufferCount = 3;
+		scd.BufferCount = 4;
 		scd.Scaling = DXGI_SCALING_STRETCH;
 		scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 		scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -604,6 +616,8 @@ void D3D11Presenter::Shutdown()
 	SafeRelease(m_aoBlurCB);
 	SafeRelease(m_aoCB);
 	SafeRelease(m_aoDepthCB);
+	SafeRelease(m_depthPyrCsCB);
+	SafeRelease(m_depthPyrCS);
 	SafeRelease(m_aoTemporalPS);
 	SafeRelease(m_aoBlurPS);
 	SafeRelease(m_aoDenoise2dPS);
@@ -730,6 +744,16 @@ bool D3D11Presenter::CreateAoPipeline()
 {
 	if (FAILED(m_dev->CreatePixelShader(kAoDepthLinPS, sizeof(kAoDepthLinPS), nullptr, &m_aoDepthLinPS))) return false;
 	if (FAILED(m_dev->CreatePixelShader(kAoDepthMipPS, sizeof(kAoDepthMipPS), nullptr, &m_aoDepthMipPS))) return false;
+	if (m_dev->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0 &&
+	    SUCCEEDED(m_dev->CreateComputeShader(kDepthPyramidCS, sizeof(kDepthPyramidCS), nullptr, &m_depthPyrCS))) {
+		D3D11_BUFFER_DESC csd = {};
+		csd.ByteWidth = 16u;
+		csd.Usage = D3D11_USAGE_DYNAMIC;
+		csd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		csd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		if (FAILED(m_dev->CreateBuffer(&csd, nullptr, &m_depthPyrCsCB)))
+			SafeRelease(m_depthPyrCS);
+	}
 	if (FAILED(m_dev->CreatePixelShader(kAoPS, sizeof(kAoPS), nullptr, &m_aoPS))) return false;
 	if (m_dev->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0 &&
 	    SUCCEEDED(m_dev->CreatePixelShader(kAoReusePS, sizeof(kAoReusePS), nullptr, &m_aoReusePS))) {
@@ -771,9 +795,14 @@ bool D3D11Presenter::CreateAoPipeline()
 void D3D11Presenter::ReleaseDepthPyramid()
 {
 	for (UINT m = 0; m < kAoDepthMips; ++m) {
+		SafeRelease(m_aoDepthMipUav[m]);
 		SafeRelease(m_aoDepthMipSrv[m]);
 		SafeRelease(m_aoDepthMipRtv[m]);
 	}
+	for (UINT m = 0; m + 1 < kAoDepthMips; ++m)
+		SafeRelease(m_aoDepthMipCB[m]);
+	m_hasLastDepthLin = false;
+	m_hasLastDepthCs = false;
 	SafeRelease(m_aoDepthSrv);
 	SafeRelease(m_aoDepthTex);
 	SafeRelease(m_aoPrevDepthSrv);
@@ -799,9 +828,20 @@ bool D3D11Presenter::EnsureDepthPyramid(UINT w, UINT h)
 	dtd.SampleDesc.Count = 1;
 	dtd.Usage = D3D11_USAGE_DEFAULT;
 	dtd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+	bool useUav = (m_depthPyrCS != nullptr);
+	if (useUav) dtd.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
 	if (FAILED(m_dev->CreateTexture2D(&dtd, nullptr, &m_aoDepthTex)) || !m_aoDepthTex) {
-		ReleaseDepthPyramid();
-		return false;
+		if (useUav) {
+			useUav = false;
+			dtd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+			if (FAILED(m_dev->CreateTexture2D(&dtd, nullptr, &m_aoDepthTex)) || !m_aoDepthTex) {
+				ReleaseDepthPyramid();
+				return false;
+			}
+		} else {
+			ReleaseDepthPyramid();
+			return false;
+		}
 	}
 
 	D3D11_SHADER_RESOURCE_VIEW_DESC srvAll = {};
@@ -832,6 +872,16 @@ bool D3D11Presenter::EnsureDepthPyramid(UINT w, UINT h)
 			ReleaseDepthPyramid();
 			return false;
 		}
+		if (useUav) {
+			D3D11_UNORDERED_ACCESS_VIEW_DESC uavM = {};
+			uavM.Format = DXGI_FORMAT_R32_FLOAT;
+			uavM.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+			uavM.Texture2D.MipSlice = m;
+			if (FAILED(m_dev->CreateUnorderedAccessView(m_aoDepthTex, &uavM, &m_aoDepthMipUav[m]))) {
+				for (UINT k = 0; k <= m; ++k) SafeRelease(m_aoDepthMipUav[k]);
+				useUav = false;
+			}
+		}
 	}
 
 	D3D11_TEXTURE2D_DESC pdtd = dtd;
@@ -843,6 +893,15 @@ bool D3D11Presenter::EnsureDepthPyramid(UINT w, UINT h)
 		return false;
 	}
 
+	// Pre-create static immutable CBs for depth pyramid mips 1..4 (fallback PS path)
+	UINT parentW = w, parentH = h;
+	for (UINT m = 1; m < kAoDepthMips; ++m) {
+		AoDepthCBData cb = { 1.0f / (float)parentW, 1.0f / (float)parentH, 0.0f, 0.0f };
+		CreateImmutableCB(m_dev, &cb, sizeof(cb), &m_aoDepthMipCB[m - 1]);
+		parentW = (parentW > 1u) ? (parentW >> 1) : 1u;
+		parentH = (parentH > 1u) ? (parentH >> 1) : 1u;
+	}
+
 	m_aoDepthW = w;
 	m_aoDepthH = h;
 	return true;
@@ -850,9 +909,42 @@ bool D3D11Presenter::EnsureDepthPyramid(UINT w, UINT h)
 
 bool D3D11Presenter::BuildDepthPyramid(int slot, const FrameCameraParams &cam)
 {
-	if (!m_aoDepthLinPS || !m_aoDepthMipPS || !m_aoDepthCB || !m_sharedDepthSrv[slot] || m_gameW == 0 || m_gameH == 0)
+	(void)slot;
+	ID3D11ShaderResourceView *depthSrv = m_activeDepthSrv;
+	if (!depthSrv || m_gameW == 0 || m_gameH == 0)
 		return false;
 	if (!EnsureDepthPyramid(m_gameW, m_gameH))
+		return false;
+
+	// Fast path: Single-Pass CS 5.0 builds ALL 5 depth mips in ONE Dispatch via LDS!
+	if (m_depthPyrCS && m_depthPyrCsCB && m_aoDepthMipUav[0] && m_aoDepthMipUav[kAoDepthMips - 1]) {
+		uint32_t words[4] = { m_gameW, m_gameH, 0u, 0u };
+		memcpy(&words[2], &cam.nearZ, 4);
+		memcpy(&words[3], &cam.farZ, 4);
+		if (!m_hasLastDepthCs || memcmp(m_lastDepthCsWords, words, sizeof(words)) != 0) {
+			D3D11_MAPPED_SUBRESOURCE ms = {};
+			if (SUCCEEDED(m_ctx->Map(m_depthPyrCsCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+				memcpy(ms.pData, words, sizeof(words));
+				m_ctx->Unmap(m_depthPyrCsCB, 0);
+				memcpy(m_lastDepthCsWords, words, sizeof(words));
+				m_hasLastDepthCs = true;
+			}
+		}
+		ID3D11RenderTargetView *nullRtv = nullptr;
+		m_ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+		m_ctx->CSSetShader(m_depthPyrCS, nullptr, 0);
+		m_ctx->CSSetConstantBuffers(0, 1, &m_depthPyrCsCB);
+		m_ctx->CSSetShaderResources(0, 1, &depthSrv);
+		m_ctx->CSSetUnorderedAccessViews(0, kAoDepthMips, m_aoDepthMipUav, nullptr);
+		m_ctx->Dispatch((m_gameW + 15u) / 16u, (m_gameH + 15u) / 16u, 1u);
+		ID3D11UnorderedAccessView *nullUavs[kAoDepthMips] = {};
+		ID3D11ShaderResourceView *nullSrv = nullptr;
+		m_ctx->CSSetUnorderedAccessViews(0, kAoDepthMips, nullUavs, nullptr);
+		m_ctx->CSSetShaderResources(0, 1, &nullSrv);
+		return true;
+	}
+
+	if (!m_aoDepthLinPS || !m_aoDepthMipPS || !m_aoDepthCB)
 		return false;
 
 	ID3D11ShaderResourceView *nullSrv = nullptr;
@@ -867,18 +959,19 @@ bool D3D11Presenter::BuildDepthPyramid(int slot, const FrameCameraParams &cam)
 
 	D3D11_VIEWPORT vpMip = { 0.0f, 0.0f, (float)m_gameW, (float)m_gameH, 0.0f, 1.0f };
 	m_ctx->RSSetViewports(1, &vpMip);
+	const float linParams[4] = { 1.0f / (float)m_gameW, 1.0f / (float)m_gameH, cam.nearZ, cam.farZ };
 	D3D11_MAPPED_SUBRESOURCE ms = {};
-	if (SUCCEEDED(m_ctx->Map(m_aoDepthCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
-		auto *cb = (AoDepthCBData *)ms.pData;
-		cb->v0 = 1.0f / (float)m_gameW;
-		cb->v1 = 1.0f / (float)m_gameH;
-		cb->v2 = cam.nearZ;
-		cb->v3 = cam.farZ;
-		m_ctx->Unmap(m_aoDepthCB, 0);
+	if (!m_hasLastDepthLin || memcmp(m_lastDepthLinParams, linParams, sizeof(linParams)) != 0) {
+		if (SUCCEEDED(m_ctx->Map(m_aoDepthCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+			memcpy(ms.pData, linParams, sizeof(linParams));
+			m_ctx->Unmap(m_aoDepthCB, 0);
+			memcpy(m_lastDepthLinParams, linParams, sizeof(linParams));
+			m_hasLastDepthLin = true;
+		}
 	}
 	m_ctx->OMSetRenderTargets(1, &m_aoDepthMipRtv[0], nullptr);
 	m_ctx->PSSetShader(m_aoDepthLinPS, nullptr, 0);
-	m_ctx->PSSetShaderResources(0, 1, &m_sharedDepthSrv[slot]);
+	m_ctx->PSSetShaderResources(0, 1, &depthSrv);
 	m_ctx->Draw(3, 0);
 	m_ctx->PSSetShaderResources(0, 1, &nullSrv);
 
@@ -890,13 +983,17 @@ bool D3D11Presenter::BuildDepthPyramid(int slot, const FrameCameraParams &cam)
 		vpMip.Width  = (float)curW;
 		vpMip.Height = (float)curH;
 		m_ctx->RSSetViewports(1, &vpMip);
-		if (SUCCEEDED(m_ctx->Map(m_aoDepthCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+		if (m_aoDepthMipCB[m - 1]) {
+			m_ctx->PSSetConstantBuffers(0, 1, &m_aoDepthMipCB[m - 1]);
+		} else if (SUCCEEDED(m_ctx->Map(m_aoDepthCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 			auto *cb = (AoDepthCBData *)ms.pData;
 			cb->v0 = 1.0f / (float)parentW;
 			cb->v1 = 1.0f / (float)parentH;
 			cb->v2 = 0.0f;
 			cb->v3 = 0.0f;
 			m_ctx->Unmap(m_aoDepthCB, 0);
+			m_hasLastDepthLin = false;
+			m_ctx->PSSetConstantBuffers(0, 1, &m_aoDepthCB);
 		}
 		m_ctx->OMSetRenderTargets(1, &m_aoDepthMipRtv[m], nullptr);
 		m_ctx->PSSetShaderResources(0, 1, &m_aoDepthMipSrv[m - 1]);
@@ -931,16 +1028,31 @@ void D3D11Presenter::ReleaseAoTargets()
 	SafeRelease(m_prevRawRtv);
 	SafeRelease(m_prevRawSrv);
 	m_prevRawQuality = 0;
+	SafeRelease(m_aoBlurVCB);
+	SafeRelease(m_aoBlurHCB);
+	SafeRelease(m_aoBlur2dCB);
+	m_aoBlurBaseMip = -1.0f;
 	SafeRelease(m_aoRawRtv);
 	SafeRelease(m_aoRawTex);
 	m_aoW = m_aoH = 0;
 }
 
-bool D3D11Presenter::EnsureAoTargets(UINT w, UINT h)
+bool D3D11Presenter::EnsureAoTargets(UINT w, UINT h, float baseMip)
 {
 	if (w == 0 || h == 0 || !m_dev) return false;
-	if (m_aoFinalSrv && m_aoW == w && m_aoH == h)
+	if (m_aoFinalSrv && m_aoW == w && m_aoH == h) {
+		if (m_aoBlurBaseMip != baseMip || !m_aoBlur2dCB || !m_aoBlurHCB || !m_aoBlurVCB) {
+			SafeRelease(m_aoBlur2dCB); SafeRelease(m_aoBlurHCB); SafeRelease(m_aoBlurVCB);
+			AoBlurCBData b2d = { 1.0f / (float)w, 1.0f / (float)h, baseMip, 1.65f, { 0, 0, 0, 0 } };
+			AoBlurCBData bh  = { 1.0f / (float)w, 0.0f,            baseMip, 1.65f, { 0, 0, 0, 0 } };
+			AoBlurCBData bv  = { 0.0f,            1.0f / (float)h, baseMip, 1.65f, { 0, 0, 0, 0 } };
+			CreateImmutableCB(m_dev, &b2d, sizeof(b2d), &m_aoBlur2dCB);
+			CreateImmutableCB(m_dev, &bh,  sizeof(bh),  &m_aoBlurHCB);
+			CreateImmutableCB(m_dev, &bv,  sizeof(bv),  &m_aoBlurVCB);
+			m_aoBlurBaseMip = baseMip;
+		}
 		return true;
+	}
 
 	ReleaseAoTargets();
 
@@ -980,18 +1092,29 @@ bool D3D11Presenter::EnsureAoTargets(UINT w, UINT h)
 		}
 	}
 	m_aoH = h;
+	{
+		AoBlurCBData b2d = { 1.0f / (float)w, 1.0f / (float)h, baseMip, 1.65f, { 0, 0, 0, 0 } };
+		AoBlurCBData bh  = { 1.0f / (float)w, 0.0f,            baseMip, 1.65f, { 0, 0, 0, 0 } };
+		AoBlurCBData bv  = { 0.0f,            1.0f / (float)h, baseMip, 1.65f, { 0, 0, 0, 0 } };
+		CreateImmutableCB(m_dev, &b2d, sizeof(b2d), &m_aoBlur2dCB);
+		CreateImmutableCB(m_dev, &bh,  sizeof(bh),  &m_aoBlurHCB);
+		CreateImmutableCB(m_dev, &bv,  sizeof(bv),  &m_aoBlurVCB);
+		m_aoBlurBaseMip = baseMip;
+	}
 	return true;
 }
 
 void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const float reProj[16], bool useHist, const FrameCameraParams &cam)
 {
+	(void)slot;
 	if (!m_aoPS || !m_aoBlurPS || !m_aoCB || !m_aoBlurCB || !m_aoDepthSrv || m_gameW == 0 || m_gameH == 0)
 		return;
 
 	const bool halfRes = (quality == 1);
+	const float baseMip = halfRes ? 1.0f : 0.0f;
 	UINT aoW = halfRes ? ((m_gameW / 2) > 320u ? (m_gameW / 2) : 320u) : m_gameW;
 	UINT aoH = halfRes ? ((m_gameH / 2) > 180u ? (m_gameH / 2) : 180u) : m_gameH;
-	if (!EnsureAoTargets(aoW, aoH))
+	if (!EnsureAoTargets(aoW, aoH, baseMip))
 		return;
 
 	static bool s_aoActiveLogged = false;
@@ -1015,7 +1138,6 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 	ID3D11SamplerState *aoSmps[2] = { m_smpPoint, halfRes ? m_smpPointMipLin : m_smpLinear };
 	m_ctx->PSSetSamplers(0, 2, aoSmps);
 
-	const float baseMip = halfRes ? 1.0f : 0.0f;
 	const bool canTemporal = (m_aoTemporalPS != nullptr && m_aoTemporalCB != nullptr &&
 	                          m_aoHistSrv[0] != nullptr && m_aoHistSrv[1] != nullptr &&
 	                          m_aoPrevDepthSrv != nullptr && cam.hasViewProj);
@@ -1049,7 +1171,7 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 			m_ctx->ClearDepthStencilView(m_aoStencil, D3D11_CLEAR_STENCIL, 1, 0);
 			m_ctx->OMSetRenderTargets(1, &m_aoRawRtv, m_aoStencil);
 			m_ctx->OMSetDepthStencilState(m_markReused, 1);
-			ID3D11ShaderResourceView *sources[] = { m_prevRawSrv, m_sharedDepthSrv[slot], m_aoDepthSrv, m_aoPrevDepthSrv };
+			ID3D11ShaderResourceView *sources[] = { m_prevRawSrv, m_activeDepthSrv, m_aoDepthSrv, m_aoPrevDepthSrv };
 			m_ctx->PSSetShaderResources(0, 4, sources);
 			m_ctx->PSSetConstantBuffers(0, 1, &m_aoTemporalCB);
 			m_ctx->PSSetShader(m_aoReusePS, nullptr, 0);
@@ -1072,7 +1194,8 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 	m_ctx->PSSetSamplers(0, 2, blurSmps);
 	ID3D11ShaderResourceView *hInputSrv = m_aoRawSrv;
 	if (m_aoDenoise2dPS) {
-		if (SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+		ID3D11Buffer *cb2d = m_aoBlur2dCB;
+		if (!cb2d && SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 			auto *cb = (AoBlurCBData *)ms.pData;
 			cb->texelStepX    = 1.0f / (float)aoW;
 			cb->texelStepY    = 1.0f / (float)aoH;
@@ -1080,19 +1203,21 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 			cb->edgeSharpness = 1.65f;
 			cb->padBlur[0] = cb->padBlur[1] = cb->padBlur[2] = cb->padBlur[3] = 0.0f;
 			m_ctx->Unmap(m_aoBlurCB, 0);
+			cb2d = m_aoBlurCB;
 		}
 		ID3D11ShaderResourceView *d2Srvs[2] = { m_aoRawSrv, m_aoDepthSrv };
 		m_ctx->OMSetRenderTargets(1, &m_aoFinalRtv, nullptr);
 		m_ctx->PSSetShader(m_aoDenoise2dPS, nullptr, 0);
-		m_ctx->PSSetConstantBuffers(0, 1, &m_aoBlurCB);
+		m_ctx->PSSetConstantBuffers(0, 1, &cb2d);
 		m_ctx->PSSetShaderResources(0, 2, d2Srvs);
 		m_ctx->Draw(3, 0);
 		m_ctx->PSSetShaderResources(0, 2, nullSrvs);
 		hInputSrv = m_aoFinalSrv;
 	}
 
-	// Stage 2b-H + 2b-V: Plane-Aware Bayer-Notch 9x9 Denoiser
-	if (SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+	// Stage 2b-H + 2b-V: Plane-Aware Bayer-Notch 9x9 Denoiser (static immutable CBs -> 0 maps/frame)
+	ID3D11Buffer *cbH = m_aoBlurHCB;
+	if (!cbH && SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 		auto *cb = (AoBlurCBData *)ms.pData;
 		cb->texelStepX    = 1.0f / (float)aoW;
 		cb->texelStepY    = 0.0f;
@@ -1100,16 +1225,18 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 		cb->edgeSharpness = 1.65f;
 		cb->padBlur[0] = cb->padBlur[1] = cb->padBlur[2] = cb->padBlur[3] = 0.0f;
 		m_ctx->Unmap(m_aoBlurCB, 0);
+		cbH = m_aoBlurCB;
 	}
 	ID3D11ShaderResourceView *blurHSrvs[2] = { hInputSrv, m_aoDepthSrv };
 	m_ctx->OMSetRenderTargets(1, &m_aoTmpRtv, nullptr);
 	m_ctx->PSSetShader(m_aoBlurPS, nullptr, 0);
-	m_ctx->PSSetConstantBuffers(0, 1, &m_aoBlurCB);
+	m_ctx->PSSetConstantBuffers(0, 1, &cbH);
 	m_ctx->PSSetShaderResources(0, 2, blurHSrvs);
 	m_ctx->Draw(3, 0);
 	m_ctx->PSSetShaderResources(0, 2, nullSrvs);
 
-	if (SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+	ID3D11Buffer *cbV = m_aoBlurVCB;
+	if (!cbV && SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 		auto *cb = (AoBlurCBData *)ms.pData;
 		cb->texelStepX    = 0.0f;
 		cb->texelStepY    = 1.0f / (float)aoH;
@@ -1117,9 +1244,11 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 		cb->edgeSharpness = 1.65f;
 		cb->padBlur[0] = cb->padBlur[1] = cb->padBlur[2] = cb->padBlur[3] = 0.0f;
 		m_ctx->Unmap(m_aoBlurCB, 0);
+		cbV = m_aoBlurCB;
 	}
 	ID3D11ShaderResourceView *blurVSrvs[2] = { m_aoTmpSrv, m_aoDepthSrv };
 	m_ctx->OMSetRenderTargets(1, &m_aoFinalRtv, nullptr);
+	m_ctx->PSSetConstantBuffers(0, 1, &cbV);
 	m_ctx->PSSetShaderResources(0, 2, blurVSrvs);
 	m_ctx->Draw(3, 0);
 	m_ctx->PSSetShaderResources(0, 2, nullSrvs);
@@ -1145,7 +1274,7 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 		ID3D11ShaderResourceView *tSrvs[5] = {
 			m_aoFinalSrv,
 			m_aoHistSrv[readIdx],
-			m_sharedDepthSrv[slot],
+			m_activeDepthSrv,
 			m_aoDepthSrv,
 			m_aoPrevDepthSrv
 		};
@@ -1194,6 +1323,8 @@ bool D3D11Presenter::CreateSsrPipeline()
 
 void D3D11Presenter::ReleaseSsrTargets()
 {
+	SafeRelease(m_ssrBlurVCB);
+	SafeRelease(m_ssrBlurHCB);
 	SafeRelease(m_puddleSrv);
 	SafeRelease(m_puddleRtv);
 	m_puddleW = m_puddleH = 0;
@@ -1229,6 +1360,10 @@ bool D3D11Presenter::EnsureSsrTargets(UINT w, UINT h)
 		ReleaseSsrTargets();
 		return false;
 	}
+	AoBlurCBData cbH = { 1.0f / (float)w, 0.0f, 1.0f, 1.0f, { 0.0f, 0.0f, 0.0f, 0.0f } };
+	AoBlurCBData cbV = { 0.0f, 1.0f / (float)h, 1.0f, 1.0f, { 0.0f, 0.0f, 0.0f, 0.0f } };
+	CreateImmutableCB(m_dev, &cbH, sizeof(cbH), &m_ssrBlurHCB);
+	CreateImmutableCB(m_dev, &cbV, sizeof(cbV), &m_ssrBlurVCB);
 	m_ssrW = w;
 	m_ssrH = h;
 	return true;
@@ -1256,9 +1391,10 @@ bool D3D11Presenter::EnsurePuddleTarget()
 	return ok;
 }
 
-ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool use3dTex, bool rainFx, const FrameCameraParams &cam)
+ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool use3dTex, bool rainFx, const FrameCameraParams &cam,
+                                                    const double *sharedInvVpD, const float *sharedCamPosW)
 {
-	if (!use3dTex || !m_shared3dSrv[slot] || !m_ssrPS || !m_ssrCB || !m_aoDepthSrv || !cam.hasViewProj || cam.inInterior || m_gameW == 0 || m_gameH == 0)
+	if (!use3dTex || !m_activeRaw3dSrv || !m_ssrPS || !m_ssrCB || !m_aoDepthSrv || !cam.hasViewProj || cam.inInterior || m_gameW == 0 || m_gameH == 0)
 		return nullptr;
 	ID3D11ShaderResourceView *colSrv = m_active3dSrv;
 	if (!colSrv) return nullptr;
@@ -1267,12 +1403,23 @@ ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool 
 	UINT ssrH = (m_gameH / 2) > 180u ? (m_gameH / 2) : 180u;
 	if (!EnsureSsrTargets(ssrW, ssrH)) return nullptr;
 
-	double viewD[16], invViewD[16], vpD[16], invVpD[16];
-	for (int k = 0; k < 16; ++k) {
-		viewD[k] = (double)cam.viewMat[k];
-		vpD[k]   = (double)cam.viewProj[k];
+	double localInvVpD[16];
+	const double *invVpPtr = sharedInvVpD;
+	if (!invVpPtr) {
+		double vpD[16];
+		for (int k = 0; k < 16; ++k) vpD[k] = (double)cam.viewProj[k];
+		if (!Invert4x4Double(vpD, localInvVpD)) return nullptr;
+		invVpPtr = localInvVpD;
 	}
-	if (!Invert4x4Double(viewD, invViewD) || !Invert4x4Double(vpD, invVpD)) return nullptr;
+	float localCamPosW[3];
+	const float *camPosPtr = sharedCamPosW;
+	if (!camPosPtr) {
+		const float *vm = cam.viewMat;
+		localCamPosW[0] = -(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]);
+		localCamPosW[1] = -(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]);
+		localCamPosW[2] = -(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]);
+		camPosPtr = localCamPosW;
+	}
 
 	// Only wet asphalt during actual rain (prevents dry foggy/Halloween concrete from turning into mirrors!)
 	float wetAmt = 0.0f;
@@ -1282,19 +1429,19 @@ ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool 
 		wetAmt = (cam.wetRoads - 0.65f) * 1.4f;
 	if (wetAmt > 1.0f) wetAmt = 1.0f;
 	const bool roadPuddles = rainFx && wetAmt > 0.01f && use3dTex && cam.hasRoadGrid &&
-	                         m_roadPuddlesPS && m_roadGridSrv && m_sharedDepthSrv[slot];
+	                         m_roadPuddlesPS && m_roadGridSrv && m_activeDepthSrv;
 	const auto &roadGrid = m_roadGrids[slot];
 
 	D3D11_MAPPED_SUBRESOURCE ms = {};
 	if (SUCCEEDED(m_ctx->Map(m_ssrCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 		auto *cb = (SsrCBData *)ms.pData;
 		for (int k = 0; k < 16; ++k) {
-			cb->invViewProj[k] = (float)invVpD[k];
+			cb->invViewProj[k] = (float)invVpPtr[k];
 			cb->viewProj[k]    = cam.viewProj[k];
 		}
-		cb->camPosW[0] = (float)invViewD[12];
-		cb->camPosW[1] = (float)invViewD[13];
-		cb->camPosW[2] = (float)invViewD[14];
+		cb->camPosW[0] = camPosPtr[0];
+		cb->camPosW[1] = camPosPtr[1];
+		cb->camPosW[2] = camPosPtr[2];
 		cb->nearZ      = cam.nearZ;
 		cb->invW       = 1.0f / (float)ssrW;
 		cb->invH       = 1.0f / (float)ssrH;
@@ -1334,8 +1481,9 @@ ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool 
 	m_ctx->PSSetShaderResources(0, 2, null2);
 
 	// 2-pass depth-aware separable bilateral roughness filter (eliminates 100% of half-res pixelation & edge bleed!)
-	if (m_ssrBlurPS && m_aoBlurCB && m_ssrTmpRtv && m_ssrTmpSrv) {
-		if (SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+	if (m_ssrBlurPS && (m_ssrBlurHCB || m_aoBlurCB) && m_ssrTmpRtv && m_ssrTmpSrv) {
+		ID3D11Buffer *cbH = m_ssrBlurHCB;
+		if (!cbH && m_aoBlurCB && SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 			auto *cb = (AoBlurCBData *)ms.pData;
 			cb->texelStepX = 1.0f / (float)ssrW;
 			cb->texelStepY = 0.0f;
@@ -1343,16 +1491,18 @@ ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool 
 			cb->edgeSharpness = 1.0f;
 			cb->padBlur[0] = cb->padBlur[1] = cb->padBlur[2] = cb->padBlur[3] = 0.0f;
 			m_ctx->Unmap(m_aoBlurCB, 0);
+			cbH = m_aoBlurCB;
 		}
 		ID3D11ShaderResourceView *bh[2] = { m_ssrSrv, m_aoDepthSrv };
 		m_ctx->OMSetRenderTargets(1, &m_ssrTmpRtv, nullptr);
 		m_ctx->PSSetShader(m_ssrBlurPS, nullptr, 0);
-		m_ctx->PSSetConstantBuffers(0, 1, &m_aoBlurCB);
+		m_ctx->PSSetConstantBuffers(0, 1, &cbH);
 		m_ctx->PSSetShaderResources(0, 2, bh);
 		m_ctx->Draw(3, 0);
 		m_ctx->PSSetShaderResources(0, 2, null2);
 
-		if (SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+		ID3D11Buffer *cbV = m_ssrBlurVCB;
+		if (!cbV && m_aoBlurCB && SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 			auto *cb = (AoBlurCBData *)ms.pData;
 			cb->texelStepX = 0.0f;
 			cb->texelStepY = 1.0f / (float)ssrH;
@@ -1360,9 +1510,11 @@ ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool 
 			cb->edgeSharpness = 1.0f;
 			cb->padBlur[0] = cb->padBlur[1] = cb->padBlur[2] = cb->padBlur[3] = 0.0f;
 			m_ctx->Unmap(m_aoBlurCB, 0);
+			cbV = m_aoBlurCB;
 		}
 		ID3D11ShaderResourceView *bv[2] = { m_ssrTmpSrv, m_ssrSrv ? m_aoDepthSrv : nullptr };
 		m_ctx->OMSetRenderTargets(1, &m_ssrRtv, nullptr);
+		m_ctx->PSSetConstantBuffers(0, 1, &cbV);
 		m_ctx->PSSetShaderResources(0, 2, bv);
 		m_ctx->Draw(3, 0);
 		m_ctx->PSSetShaderResources(0, 2, null2);
@@ -1380,7 +1532,7 @@ ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool 
 			m_uploadedRoadGridRev = roadGrid.revision;
 		}
 		ID3D11ShaderResourceView *roadSrvs[] = {
-			colSrv, m_aoDepthSrv, m_sharedDepthSrv[slot], m_roadGridSrv, m_ssrSrv, m_actorSrv[slot]
+			colSrv, m_aoDepthSrv, m_activeDepthSrv, m_roadGridSrv, m_ssrSrv, m_actorSrv[slot]
 		};
 		if (native) {
 			vp.Width = (float)m_gameW;
@@ -1409,6 +1561,9 @@ bool D3D11Presenter::CreateSsgiPipeline()
 
 void D3D11Presenter::ReleaseSsgiTargets()
 {
+	SafeRelease(m_ssgiBlurVCB);
+	SafeRelease(m_ssgiBlurHCB);
+	m_ssgiBlurDepthMip = -1.0f;
 	for (int i = 0; i < 2; ++i) {
 		SafeRelease(m_ssgiHistSrv[i]);
 		SafeRelease(m_ssgiHistRtv[i]);
@@ -1427,11 +1582,23 @@ void D3D11Presenter::ReleaseSsgiTargets()
 	m_ssgiW = m_ssgiH = 0;
 }
 
-bool D3D11Presenter::EnsureSsgiTargets(UINT w, UINT h)
+bool D3D11Presenter::EnsureSsgiTargets(UINT w, UINT h, float depthMip)
 {
 	if (w == 0 || h == 0 || !m_dev) return false;
-	if (m_ssgiRawSrv && m_ssgiTmpSrv && m_ssgiHistSrv[0] && m_ssgiHistSrv[1] && m_ssgiW == w && m_ssgiH == h)
+	const bool targetsOk = m_ssgiRawSrv && m_ssgiTmpSrv && m_ssgiHistSrv[0] && m_ssgiHistSrv[1] &&
+	                       m_ssgiW == w && m_ssgiH == h;
+	if (targetsOk) {
+		if (m_ssgiBlurHCB && m_ssgiBlurVCB && m_ssgiBlurDepthMip == depthMip)
+			return true;
+		SafeRelease(m_ssgiBlurVCB);
+		SafeRelease(m_ssgiBlurHCB);
+		AoBlurCBData cbH = { 1.0f / (float)w, 0.0f, depthMip, 1.0f, { 0.0f, 0.0f, 0.0f, 0.0f } };
+		AoBlurCBData cbV = { 0.0f, 1.0f / (float)h, depthMip, 1.0f, { 0.0f, 0.0f, 0.0f, 0.0f } };
+		CreateImmutableCB(m_dev, &cbH, sizeof(cbH), &m_ssgiBlurHCB);
+		CreateImmutableCB(m_dev, &cbV, sizeof(cbV), &m_ssgiBlurVCB);
+		m_ssgiBlurDepthMip = depthMip;
 		return true;
+	}
 	ReleaseSsgiTargets();
 
 	D3D11_TEXTURE2D_DESC td = {};
@@ -1453,6 +1620,11 @@ bool D3D11Presenter::EnsureSsgiTargets(UINT w, UINT h)
 		ReleaseSsgiTargets();
 		return false;
 	}
+	AoBlurCBData cbH = { 1.0f / (float)w, 0.0f, depthMip, 1.0f, { 0.0f, 0.0f, 0.0f, 0.0f } };
+	AoBlurCBData cbV = { 0.0f, 1.0f / (float)h, depthMip, 1.0f, { 0.0f, 0.0f, 0.0f, 0.0f } };
+	CreateImmutableCB(m_dev, &cbH, sizeof(cbH), &m_ssgiBlurHCB);
+	CreateImmutableCB(m_dev, &cbV, sizeof(cbV), &m_ssgiBlurVCB);
+	m_ssgiBlurDepthMip = depthMip;
 	m_ssgiW = w;
 	m_ssgiH = h;
 	return true;
@@ -1460,6 +1632,7 @@ bool D3D11Presenter::EnsureSsgiTargets(UINT w, UINT h)
 
 void D3D11Presenter::RenderSsgi(int slot, bool use3dTex, const float reProj[16], bool useHist, const FrameCameraParams &cam)
 {
+	(void)slot;
 	m_ssgiOutputSrv = nullptr;
 	if (!m_ssgiPS || !m_ssgiBlurPS || !m_aoCB || !m_aoBlurCB || !m_aoDepthSrv || m_gameW == 0 || m_gameH == 0)
 		return;
@@ -1478,7 +1651,7 @@ void D3D11Presenter::RenderSsgi(int slot, bool use3dTex, const float reProj[16],
 	const UINT giH = (std::max)(180u, giBaseH / 2);
 	const float depthMip = (giBaseW == m_gameW && giBaseH == m_gameH) ? 1.0f :
 	                      log2f((std::max)((float)m_gameW / giW, (float)m_gameH / giH));
-	if (!EnsureSsgiTargets(giW, giH)) return;
+	if (!EnsureSsgiTargets(giW, giH, depthMip)) return;
 	static bool loggedDisplayRes = false;
 	if (!loggedDisplayRes && g_cfg.ssgiDisplayRes && (giBaseW != m_gameW || giBaseH != m_gameH)) {
 		loggedDisplayRes = true;
@@ -1527,37 +1700,42 @@ void D3D11Presenter::RenderSsgi(int slot, bool use3dTex, const float reProj[16],
 	ID3D11SamplerState *blSmps[2] = { m_smpPoint, m_smpLinear };
 	m_ctx->PSSetSamplers(0, 2, blSmps);
 	m_ctx->PSSetShader(m_ssgiBlurPS, nullptr, 0);
-	m_ctx->PSSetConstantBuffers(0, 1, &m_aoBlurCB);
 
-	if (SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+	ID3D11Buffer *cbH = m_ssgiBlurHCB;
+	if (!cbH && SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 		auto *cb = (AoBlurCBData *)ms.pData;
 		cb->texelStepX = 1.0f / (float)giW; cb->texelStepY = 0.0f;
 		cb->depthBaseMip = depthMip; cb->edgeSharpness = 1.0f;
 		cb->padBlur[0] = cb->padBlur[1] = cb->padBlur[2] = cb->padBlur[3] = 0.0f;
 		m_ctx->Unmap(m_aoBlurCB, 0);
+		cbH = m_aoBlurCB;
 	}
 	ID3D11ShaderResourceView *bh[2] = { m_ssgiRawSrv, m_aoDepthSrv };
 	m_ctx->OMSetRenderTargets(1, &m_ssgiTmpRtv, nullptr);
+	m_ctx->PSSetConstantBuffers(0, 1, &cbH);
 	m_ctx->PSSetShaderResources(0, 2, bh);
 	m_ctx->Draw(3, 0);
 	m_ctx->PSSetShaderResources(0, 2, null5);
 
-	if (SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+	ID3D11Buffer *cbV = m_ssgiBlurVCB;
+	if (!cbV && SUCCEEDED(m_ctx->Map(m_aoBlurCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 		auto *cb = (AoBlurCBData *)ms.pData;
 		cb->texelStepX = 0.0f; cb->texelStepY = 1.0f / (float)giH;
 		cb->depthBaseMip = depthMip; cb->edgeSharpness = 1.0f;
 		cb->padBlur[0] = cb->padBlur[1] = cb->padBlur[2] = cb->padBlur[3] = 0.0f;
 		m_ctx->Unmap(m_aoBlurCB, 0);
+		cbV = m_aoBlurCB;
 	}
 	ID3D11ShaderResourceView *bv[2] = { m_ssgiTmpSrv, m_aoDepthSrv };
 	m_ctx->OMSetRenderTargets(1, &m_ssgiRawRtv, nullptr);
+	m_ctx->PSSetConstantBuffers(0, 1, &cbV);
 	m_ctx->PSSetShaderResources(0, 2, bv);
 	m_ctx->Draw(3, 0);
 	m_ctx->PSSetShaderResources(0, 2, null5);
 
 	// Stage 3: Camera-reprojected temporal accumulation (100% smooth & flicker-free)
 	m_ssgiOutputSrv = m_ssgiRawSrv;
-	if (m_ssgiTemporalPS && m_aoTemporalCB && m_aoPrevDepthSrv && m_sharedDepthSrv[slot] && cam.hasViewProj) {
+	if (m_ssgiTemporalPS && m_aoTemporalCB && m_aoPrevDepthSrv && m_activeDepthSrv && cam.hasViewProj) {
 		const int readIdx  = m_ssgiHistIdx;
 		const int writeIdx = m_ssgiHistIdx ^ 1;
 		if (SUCCEEDED(m_ctx->Map(m_aoTemporalCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
@@ -1576,7 +1754,7 @@ void D3D11Presenter::RenderSsgi(int slot, bool use3dTex, const float reProj[16],
 		ID3D11ShaderResourceView *ts[5] = {
 			m_ssgiRawSrv,
 			m_ssgiHistSrv[readIdx],
-			m_sharedDepthSrv[slot],
+			m_activeDepthSrv,
 			m_aoDepthSrv,
 			m_aoPrevDepthSrv
 		};
@@ -1610,6 +1788,13 @@ bool D3D11Presenter::CreateBloomPipeline()
 
 void D3D11Presenter::ReleaseBloomTargets()
 {
+	for (int f = 0; f < 2; ++f) {
+		SafeRelease(m_bloomPreCB[f]);
+		for (UINT i = 0; i < kBloomMips - 1; ++i)
+			SafeRelease(m_bloomUpCB[f][i]);
+	}
+	for (UINT i = 0; i < kBloomMips - 1; ++i)
+		SafeRelease(m_bloomDownCB[i]);
 	for (UINT i = 0; i < kBloomMips; ++i) {
 		SafeRelease(m_bloomDownSrv[i]);
 		SafeRelease(m_bloomDownRtv[i]);
@@ -1629,10 +1814,13 @@ bool D3D11Presenter::EnsureBloomTargets(UINT w, UINT h)
 	if (m_bloomUpSrv[0] && m_bloomW == w && m_bloomH == h) return true;
 	ReleaseBloomTargets();
 
+	UINT mipW[kBloomMips], mipH[kBloomMips];
 	UINT mw = w >> 1, mh = h >> 1;
 	for (UINT i = 0; i < kBloomMips; ++i) {
 		UINT cw = mw > 4u ? mw : 4u;
 		UINT ch = mh > 4u ? mh : 4u;
+		mipW[i] = cw;
+		mipH[i] = ch;
 		D3D11_TEXTURE2D_DESC td = {};
 		td.Width = cw; td.Height = ch; td.MipLevels = 1; td.ArraySize = 1;
 		td.Format = DXGI_FORMAT_R11G11B10_FLOAT;
@@ -1655,6 +1843,21 @@ bool D3D11Presenter::EnsureBloomTargets(UINT w, UINT h)
 		}
 		mw >>= 1; mh >>= 1;
 	}
+
+	// Pre-create immutable CBs for all 9 bloom passes (eliminates 9 Map/Unmap calls per frame!)
+	for (int f = 0; f < 2; ++f) {
+		BloomCBData pre = { 1.0f / (float)w, 1.0f / (float)h, 0.88f, 0.14f, (uint32_t)f, { 0.0f, 0.0f, 0.0f } };
+		CreateImmutableCB(m_dev, &pre, sizeof(pre), &m_bloomPreCB[f]);
+		for (UINT i = 0; i < kBloomMips - 1; ++i) {
+			BloomCBData up = { 1.0f / (float)mipW[i + 1], 1.0f / (float)mipH[i + 1], 0.58f, (i == 2u) ? 1.0f : 0.0f, (uint32_t)f, { 0.0f, 0.0f, 0.0f } };
+			CreateImmutableCB(m_dev, &up, sizeof(up), &m_bloomUpCB[f][i]);
+		}
+	}
+	for (UINT i = 1; i < kBloomMips; ++i) {
+		BloomCBData dn = { 1.0f / (float)mipW[i - 1], 1.0f / (float)mipH[i - 1], 0.0f, 0.0f, 0u, { 0.0f, 0.0f, 0.0f } };
+		CreateImmutableCB(m_dev, &dn, sizeof(dn), &m_bloomDownCB[i - 1]);
+	}
+
 	m_bloomW = w;
 	m_bloomH = h;
 	return true;
@@ -1676,6 +1879,7 @@ void D3D11Presenter::RenderBloom(int slot, bool use3dTex, bool flareOn)
 		mw >>= 1; mh >>= 1;
 	}
 
+	const int flareIdx = flareOn ? 1 : 0;
 	ID3D11ShaderResourceView *null2[2] = {};
 	m_ctx->RSSetState(m_rsNoCull);
 	m_ctx->OMSetBlendState(m_bsOpaque, nullptr, 0xFFFFFFFF);
@@ -1684,11 +1888,11 @@ void D3D11Presenter::RenderBloom(int slot, bool use3dTex, bool flareOn)
 	m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	m_ctx->VSSetShader(m_blitVS, nullptr, 0);
 	m_ctx->PSSetSamplers(0, 1, &m_smpLinear);
-	m_ctx->PSSetConstantBuffers(0, 1, &m_bloomCB);
 
 	// Prefilter (Karis average + soft knee bright-pass on 3D-only world)
 	D3D11_MAPPED_SUBRESOURCE ms = {};
-	if (SUCCEEDED(m_ctx->Map(m_bloomCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+	ID3D11Buffer *preCb = m_bloomPreCB[flareIdx];
+	if (!preCb && SUCCEEDED(m_ctx->Map(m_bloomCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 		auto *cb = (BloomCBData *)ms.pData;
 		cb->invSrcW   = 1.0f / (float)m_gameW;
 		cb->invSrcH   = 1.0f / (float)m_gameH;
@@ -1697,11 +1901,13 @@ void D3D11Presenter::RenderBloom(int slot, bool use3dTex, bool flareOn)
 		cb->flareOn   = flareOn ? 1u : 0u;
 		cb->padBloom[0] = cb->padBloom[1] = cb->padBloom[2] = 0.0f;
 		m_ctx->Unmap(m_bloomCB, 0);
+		preCb = m_bloomCB;
 	}
 	D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)mipW[0], (float)mipH[0], 0.0f, 1.0f };
 	m_ctx->RSSetViewports(1, &vp);
 	m_ctx->OMSetRenderTargets(1, &m_bloomDownRtv[0], nullptr);
 	m_ctx->PSSetShader(m_bloomPrePS, nullptr, 0);
+	m_ctx->PSSetConstantBuffers(0, 1, &preCb);
 	m_ctx->PSSetShaderResources(0, 1, &srcSrv);
 	m_ctx->Draw(3, 0);
 	m_ctx->PSSetShaderResources(0, 1, null2);
@@ -1711,14 +1917,18 @@ void D3D11Presenter::RenderBloom(int slot, bool use3dTex, bool flareOn)
 	for (UINT i = 1; i < kBloomMips; ++i) {
 		vp.Width = (float)mipW[i]; vp.Height = (float)mipH[i];
 		m_ctx->RSSetViewports(1, &vp);
-		if (SUCCEEDED(m_ctx->Map(m_bloomCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+		ID3D11Buffer *dnCb = m_bloomDownCB[i - 1];
+		if (!dnCb && SUCCEEDED(m_ctx->Map(m_bloomCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 			auto *cb = (BloomCBData *)ms.pData;
 			cb->invSrcW = 1.0f / (float)mipW[i - 1];
 			cb->invSrcH = 1.0f / (float)mipH[i - 1];
 			cb->threshold = 0.0f; cb->knee = 0.0f; cb->flareOn = 0u;
+			cb->padBloom[0] = cb->padBloom[1] = cb->padBloom[2] = 0.0f;
 			m_ctx->Unmap(m_bloomCB, 0);
+			dnCb = m_bloomCB;
 		}
 		m_ctx->OMSetRenderTargets(1, &m_bloomDownRtv[i], nullptr);
+		m_ctx->PSSetConstantBuffers(0, 1, &dnCb);
 		m_ctx->PSSetShaderResources(0, 1, &m_bloomDownSrv[i - 1]);
 		m_ctx->Draw(3, 0);
 		m_ctx->PSSetShaderResources(0, 1, null2);
@@ -1730,17 +1940,21 @@ void D3D11Presenter::RenderBloom(int slot, bool use3dTex, bool flareOn)
 		vp.Width = (float)mipW[i]; vp.Height = (float)mipH[i];
 		m_ctx->RSSetViewports(1, &vp);
 		ID3D11ShaderResourceView *lowSrv = (i == (int)kBloomMips - 2) ? m_bloomDownSrv[i + 1] : m_bloomUpSrv[i + 1];
-		if (SUCCEEDED(m_ctx->Map(m_bloomCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+		ID3D11Buffer *upCb = m_bloomUpCB[flareIdx][i];
+		if (!upCb && SUCCEEDED(m_ctx->Map(m_bloomCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 			auto *cb = (BloomCBData *)ms.pData;
 			cb->invSrcW   = 1.0f / (float)mipW[i + 1];
 			cb->invSrcH   = 1.0f / (float)mipH[i + 1];
 			cb->threshold = 0.58f; // Energy-conserving lerp weight between high & low mip
 			cb->knee      = (i == 2) ? 1.0f : 0.0f; // Anamorphic flare streak on 1/8 mip
 			cb->flareOn   = flareOn ? 1u : 0u;
+			cb->padBloom[0] = cb->padBloom[1] = cb->padBloom[2] = 0.0f;
 			m_ctx->Unmap(m_bloomCB, 0);
+			upCb = m_bloomCB;
 		}
 		ID3D11ShaderResourceView *upSrvs[2] = { lowSrv, m_bloomDownSrv[i] };
 		m_ctx->OMSetRenderTargets(1, &m_bloomUpRtv[i], nullptr);
+		m_ctx->PSSetConstantBuffers(0, 1, &upCb);
 		m_ctx->PSSetShaderResources(0, 2, upSrvs);
 		m_ctx->Draw(3, 0);
 		m_ctx->PSSetShaderResources(0, 2, null2);
@@ -1799,9 +2013,9 @@ bool D3D11Presenter::EnsureTaaTargets(UINT w, UINT h)
 
 void D3D11Presenter::RenderTaa(int slot, bool use3dTex, bool hasSmaa, const float reProj[16], bool useHist, const FrameCameraParams &cam)
 {
-	(void)cam;
+	(void)slot; (void)cam;
 	m_taaOutputSrv = nullptr;
-	if (!m_taaPS || !m_taaCB || !m_aoDepthSrv || !m_aoPrevDepthSrv || !m_sharedDepthSrv[slot] || m_gameW == 0 || m_gameH == 0)
+	if (!m_taaPS || !m_taaCB || !m_aoDepthSrv || !m_aoPrevDepthSrv || !m_activeDepthSrv || m_gameW == 0 || m_gameH == 0)
 		return;
 	ID3D11ShaderResourceView *currSrv = (use3dTex && m_active3dSrv) ? m_active3dSrv : m_activeFullSrv;
 	if (!currSrv || !EnsureTaaTargets(m_gameW, m_gameH)) return;
@@ -1831,7 +2045,7 @@ void D3D11Presenter::RenderTaa(int slot, bool use3dTex, bool hasSmaa, const floa
 		currSrv,
 		m_taaHistSrv[readIdx],
 		(hasSmaa && m_smaaWeightSrv) ? m_smaaWeightSrv : nullptr,
-		m_sharedDepthSrv[slot],
+		m_activeDepthSrv,
 		m_aoDepthSrv,
 		m_aoPrevDepthSrv
 	};
@@ -1872,6 +2086,7 @@ bool D3D11Presenter::CreateSmaaPipeline()
 
 void D3D11Presenter::ReleaseSmaaTargets()
 {
+	m_hasLastSmaa = false;
 	SafeRelease(m_smaaWeightSrv);
 	SafeRelease(m_smaaWeightRtv);
 	SafeRelease(m_smaaWeightTex);
@@ -1919,6 +2134,7 @@ bool D3D11Presenter::EnsureSmaaTargets(UINT w, UINT h)
 
 void D3D11Presenter::RenderSmaa(int slot, int quality, bool use3dTex, bool hasDepth, ID3D11ShaderResourceView *aoSrv, const FrameCameraParams &cam)
 {
+	(void)slot;
 	if (!m_smaaEdgePS || !m_smaaWeightPS || !m_smaaCB || m_gameW == 0 || m_gameH == 0)
 		return;
 	ID3D11ShaderResourceView *srcSrv = (use3dTex && m_active3dSrv) ? m_active3dSrv : m_activeFullSrv;
@@ -1930,21 +2146,27 @@ void D3D11Presenter::RenderSmaa(int slot, int quality, bool use3dTex, bool hasDe
 	ID3D11ShaderResourceView *nullSrvs[3] = {};
 
 	uint32_t edgeFlags = 0u;
-	if (quality >= 2 && hasDepth && m_sharedDepthSrv[slot] != nullptr) edgeFlags |= 1u;
+	if (quality >= 2 && hasDepth && m_activeDepthSrv != nullptr) edgeFlags |= 1u;
 	if (aoSrv != nullptr) edgeFlags |= 2u;
 
-	D3D11_MAPPED_SUBRESOURCE ms = {};
-	if (SUCCEEDED(m_ctx->Map(m_smaaCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
-		auto *cb = (SmaaCBData *)ms.pData;
-		cb->invW        = 1.0f / (float)m_gameW;
-		cb->invH        = 1.0f / (float)m_gameH;
-		cb->threshold   = (quality >= 2) ? 0.075f : 0.10f;
-		cb->depthThresh = 0.045f;
-		cb->maxSearch   = (quality >= 2) ? 18u : 10u;
-		cb->useDepth    = edgeFlags;
-		cb->nearZ       = cam.nearZ;
-		cb->farZ        = cam.farZ;
-		m_ctx->Unmap(m_smaaCB, 0);
+	SmaaCBData smaaData = {};
+	smaaData.invW        = 1.0f / (float)m_gameW;
+	smaaData.invH        = 1.0f / (float)m_gameH;
+	smaaData.threshold   = (quality >= 2) ? 0.075f : 0.10f;
+	smaaData.depthThresh = 0.045f;
+	smaaData.maxSearch   = (quality >= 2) ? 18u : 10u;
+	smaaData.useDepth    = edgeFlags;
+	smaaData.nearZ       = cam.nearZ;
+	smaaData.farZ        = cam.farZ;
+	static_assert(sizeof(SmaaCBData) == sizeof(m_lastSmaaWords), "SmaaCBData cache size");
+	if (!m_hasLastSmaa || memcmp(m_lastSmaaWords, &smaaData, sizeof(smaaData)) != 0) {
+		D3D11_MAPPED_SUBRESOURCE ms = {};
+		if (SUCCEEDED(m_ctx->Map(m_smaaCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+			memcpy(ms.pData, &smaaData, sizeof(smaaData));
+			m_ctx->Unmap(m_smaaCB, 0);
+			memcpy(m_lastSmaaWords, &smaaData, sizeof(smaaData));
+			m_hasLastSmaa = true;
+		}
 	}
 
 	m_ctx->RSSetViewports(1, &vp);
@@ -1960,7 +2182,7 @@ void D3D11Presenter::RenderSmaa(int slot, int quality, bool use3dTex, bool hasDe
 	// Pass 1: Color + Depth + AO Edge Detection
 	ID3D11ShaderResourceView *edgeSrvs[3] = {
 		srcSrv,
-		(edgeFlags & 1u) ? m_sharedDepthSrv[slot] : nullptr,
+		(edgeFlags & 1u) ? m_activeDepthSrv : nullptr,
 		(edgeFlags & 2u) ? aoSrv : nullptr
 	};
 	m_ctx->OMSetRenderTargets(1, &m_smaaEdgeRtv, nullptr);
@@ -2078,40 +2300,53 @@ bool D3D11Presenter::EnsureWorldLightingTargets(UINT w, UINT h)
 	return true;
 }
 
-bool D3D11Presenter::RenderWorldLighting(int slot, bool use3dTex, float sunShadowStr, float pbrStr, float skyCloudStr,
-                                         float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam)
+bool D3D11Presenter::RenderWorldLighting(int slot, bool use3dTex, bool skipFullOut, float sunShadowStr, float pbrStr, float skyCloudStr,
+                                         float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam,
+                                         const double *sharedInvVpD, const float *sharedCamPosW)
 {
-	if (!m_worldLightPS || !m_worldLightCB || !m_aoDepthSrv || !m_sharedDepthSrv[slot] ||
+	if (!m_worldLightPS || !m_worldLightCB || !m_aoDepthSrv || !m_activeDepthSrv ||
 	    !cam.hasViewProj || m_gameW == 0 || m_gameH == 0)
 		return false;
 	if (!EnsureWorldLightingTargets(m_gameW, m_gameH))
 		return false;
 
-	double vpD[16], invVpD[16];
-	for (int k = 0; k < 16; ++k) vpD[k] = (double)cam.viewProj[k];
-	if (!Invert4x4Double(vpD, invVpD))
-		return false;
+	double localInvVpD[16];
+	const double *invVpPtr = sharedInvVpD;
+	if (!invVpPtr) {
+		double vpD[16];
+		for (int k = 0; k < 16; ++k) vpD[k] = (double)cam.viewProj[k];
+		if (!Invert4x4Double(vpD, localInvVpD))
+			return false;
+		invVpPtr = localInvVpD;
+	}
 
-	// Camera world position from inverse rigid view matrix: -R^T * t
-	const float *vm = cam.viewMat;
-	const float camX = -(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]);
-	const float camY = -(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]);
-	const float camZ = -(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]);
+	float localCamPosW[3];
+	const float *camPosPtr = sharedCamPosW;
+	if (!camPosPtr) {
+		// Camera world position from inverse rigid view matrix: -R^T * t
+		const float *vm = cam.viewMat;
+		localCamPosW[0] = -(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]);
+		localCamPosW[1] = -(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]);
+		localCamPosW[2] = -(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]);
+		camPosPtr = localCamPosW;
+	}
 
 	uint32_t wlFlags = 0u;
-	if (use3dTex && m_shared3dSrv[slot]) wlFlags |= 1u;
+	if (use3dTex && m_activeRaw3dSrv) wlFlags |= 1u;
 	if (cam.inInterior)                  wlFlags |= 2u;
+	const bool doSkipFull = skipFullOut && ((wlFlags & 1u) != 0u);
+	if (doSkipFull)                      wlFlags |= 4u;
 
 	D3D11_MAPPED_SUBRESOURCE ms = {};
 	if (SUCCEEDED(m_ctx->Map(m_worldLightCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 		auto *cb = (WorldLightCBData *)ms.pData;
 		for (int k = 0; k < 16; ++k) {
-			cb->invViewProj[k] = (float)invVpD[k];
+			cb->invViewProj[k] = (float)invVpPtr[k];
 			cb->viewProj[k]    = cam.viewProj[k];
 		}
-		cb->camPosW[0]       = camX;
-		cb->camPosW[1]       = camY;
-		cb->camPosW[2]       = camZ;
+		cb->camPosW[0]       = camPosPtr[0];
+		cb->camPosW[1]       = camPosPtr[1];
+		cb->camPosW[2]       = camPosPtr[2];
 		cb->nearZ            = cam.nearZ;
 		cb->invRes[0]        = 1.0f / (float)m_gameW;
 		cb->invRes[1]        = 1.0f / (float)m_gameH;
@@ -2153,13 +2388,13 @@ bool D3D11Presenter::RenderWorldLighting(int slot, bool use3dTex, float sunShado
 	}
 
 	D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)m_gameW, (float)m_gameH, 0.0f, 1.0f };
-	ID3D11RenderTargetView *rtvs[2] = { m_litFullRtv, m_lit3dRtv };
+	ID3D11RenderTargetView *rtvs[2] = { doSkipFull ? nullptr : m_litFullRtv, m_lit3dRtv };
 	ID3D11SamplerState *smps[2] = { m_smpPoint, m_smpLinear };
 	ID3D11ShaderResourceView *srvs[5] = {
-		m_sharedSrv[slot],
-		(wlFlags & 1u) ? m_shared3dSrv[slot] : m_sharedSrv[slot],
+		doSkipFull ? nullptr : m_sharedSrv[slot],
+		(wlFlags & 1u) ? m_activeRaw3dSrv : m_sharedSrv[slot],
 		m_aoDepthSrv,
-		m_sharedDepthSrv[slot],
+		m_activeDepthSrv,
 		m_skyLayersSrv,
 	};
 
@@ -2193,14 +2428,14 @@ void D3D11Presenter::UpdateSwapFormatIfChanged()
 	DrainAsync();
 	ReleaseBackBuffer();
 	UINT flags = m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
-	HRESULT hr = m_swapChain->ResizeBuffers(3, m_swapW, m_swapH, wantFmt, flags);
+	HRESULT hr = m_swapChain->ResizeBuffers(4, m_swapW, m_swapH, wantFmt, flags);
 	if (SUCCEEDED(hr)) {
 		m_swapFormat = wantFmt;
 		Log("DXGI: live swapchain format switched to %s",
 			(m_swapFormat == DXGI_FORMAT_R10G10B10A2_UNORM) ? "10-bit (R10G10B10A2)" : "8-bit (B8G8R8A8)");
 	} else {
 		// Revert cleanly to previous format if 10-bit isn't supported
-		m_swapChain->ResizeBuffers(3, m_swapW, m_swapH, m_swapFormat, flags);
+		m_swapChain->ResizeBuffers(4, m_swapW, m_swapH, m_swapFormat, flags);
 		Log("DXGI: live format switch failed (0x%08lX), staying on %s", hr,
 			(m_swapFormat == DXGI_FORMAT_R10G10B10A2_UNORM) ? "10-bit" : "8-bit");
 	}
@@ -2363,8 +2598,10 @@ void D3D11Presenter::UnbindSharedTextures()
 		SafeRelease(m_actorSrv[i]);
 		SafeRelease(m_actorTex[i]);
 		SafeRelease(m_sharedDepthSrv[i]);
+		SafeRelease(m_directDepthSrv[i]);
 		SafeRelease(m_sharedDepthTex[i]);
 	}
+	m_activeFullSrv = m_active3dSrv = m_activeRaw3dSrv = m_activeDepthSrv = nullptr;
 }
 
 bool D3D11Presenter::BindSharedTextures(const HANDLE colorHandles[kNumSlots],
@@ -2413,7 +2650,8 @@ bool D3D11Presenter::BindNativeTextures(ID3D11Texture2D *const colorTex[kNumSlot
                                         ID3D11Texture2D *const actorTex[kNumSlots],
                                         ID3D11ShaderResourceView *const actorSrv[kNumSlots],
                                         ID3D11ShaderResourceView *const hudWeightSrv[kNumSlots],
-                                        UINT gameW, UINT gameH)
+                                        UINT gameW, UINT gameH,
+                                        ID3D11ShaderResourceView *const depthDirectSrv[kNumSlots])
 {
 	UnbindSharedTextures();
 	m_gameW = gameW;
@@ -2435,6 +2673,10 @@ bool D3D11Presenter::BindNativeTextures(ID3D11Texture2D *const colorTex[kNumSlot
 			bindSlot(world3dTex[i], world3dSrv[i], m_shared3dTex[i], m_shared3dSrv[i]);
 		if (depthTex && depthSrv)
 			bindSlot(depthTex[i], depthSrv[i], m_sharedDepthTex[i], m_sharedDepthSrv[i]);
+		if (depthDirectSrv && depthDirectSrv[i]) {
+			m_directDepthSrv[i] = depthDirectSrv[i];
+			m_directDepthSrv[i]->AddRef();
+		}
 		if (actorTex && actorSrv)
 			bindSlot(actorTex[i], actorSrv[i], m_actorTex[i], m_actorSrv[i]);
 		if (hudWeightSrv && hudWeightSrv[i]) {
@@ -2453,7 +2695,7 @@ bool D3D11Presenter::ResizeSwapChain(UINT swapW, UINT swapH)
 	DrainAsync();
 	ReleaseBackBuffer();
 	UINT flags = m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
-	HRESULT hr = m_swapChain->ResizeBuffers(3, swapW, swapH, m_swapFormat, flags);
+	HRESULT hr = m_swapChain->ResizeBuffers(4, swapW, swapH, m_swapFormat, flags);
 	if (FAILED(hr)) {
 		Log("DXGI: ResizeBuffers(%ux%u) failed (0x%08lX)", swapW, swapH, hr);
 		AcquireBackBuffer();
@@ -2650,11 +2892,14 @@ void D3D11Presenter::SubmitFrame(int slot, uint64_t frameId, bool async, bool is
 	} else {
 		WaitSubmitIdle();
 		if (needGpuSlotFence && m_queueDevice && !skipPresent) ResetEvent(m_slotReady[slot]);
-		if (!qf.skipPresent)
+		if (!qf.skipPresent) {
 			m_reflex.BeginGpuWork(qf.frameId, qf.inputQpc);
-		const bool hudCoverage = qf.prePresent && qf.prePresent(qf.prePresentUser, qf.slot, m_ctx);
+			if (qf.prePresent)
+				m_reflex.MarkFrame(qf.frameId, RM_RENDERSUBMIT_START);
+		}
+		const PrePresentResult pre = qf.prePresent ? qf.prePresent(qf.prePresentUser, qf.slot, m_ctx) : PrePresentResult{};
 		if (!qf.skipPresent)
-			PresentSlotOnD3D11(qf, hudCoverage);
+			PresentSlotOnD3D11(qf, pre);
 	}
 	if (isMinimized && g_cfg.bgFpsLimit <= 0)
 		Sleep(16);
@@ -2703,11 +2948,14 @@ void D3D11Presenter::ThreadLoop()
 			continue;
 		}
 
-		if (!qf.skipPresent)
+		if (!qf.skipPresent) {
 			m_reflex.BeginGpuWork(qf.frameId, qf.inputQpc);
-		const bool hudCoverage = qf.prePresent && qf.prePresent(qf.prePresentUser, qf.slot, m_ctx);
+			if (qf.prePresent)
+				m_reflex.MarkFrame(qf.frameId, RM_RENDERSUBMIT_START);
+		}
+		const PrePresentResult pre = qf.prePresent ? qf.prePresent(qf.prePresentUser, qf.slot, m_ctx) : PrePresentResult{};
 		if (!qf.skipPresent)
-			PresentSlotOnD3D11(qf, hudCoverage);
+			PresentSlotOnD3D11(qf, pre);
 
 		EnterCriticalSection(&m_asyncCs);
 		m_slotBusy[qf.slot] = false;
@@ -2870,7 +3118,7 @@ void D3D11Presenter::RenderHudOverlay(bool showTelemetry, float compareSplitPx)
 	m_ctx->PSSetShaderResources(0, 1, &nullSrv);
 }
 
-void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, bool hudCoverage)
+void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentResult &pre)
 {
 	const int slot = qf.slot;
 	if (!m_swapChain || !m_backBuffer || slot < 0 || slot >= kNumSlots || !m_sharedTex[slot]) {
@@ -2911,9 +3159,11 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, bool hudCoverage)
 	float dynLightStr  = world ? g_cfg.dynLights  : 0.0f;
 	int tonemapMode = world ? g_cfg.tonemapMode : 0;
 	float clarity = world ? g_cfg.clarity : 0;
-	bool has3dMask = world && qf.has3dMask && m_shared3dSrv[slot] && (g_cfg.depthCas || g_cfg.brightness != 100 || ssrQuality > 0);
+	m_activeDepthSrv = (pre.useDirectDepth && m_directDepthSrv[slot]) ? m_directDepthSrv[slot] : m_sharedDepthSrv[slot];
+	m_activeRaw3dSrv = pre.hasHudDraws ? m_shared3dSrv[slot] : m_sharedSrv[slot];
+	bool has3dMask = world && qf.has3dMask && m_activeRaw3dSrv && (g_cfg.depthCas || g_cfg.brightness != 100 || ssrQuality > 0);
 	bool hasLut = world && (m_lutSrv != nullptr && m_lutSize >= 2.0f);
-	bool hasDepth = world && qf.hasDepth && (m_sharedDepthSrv[slot] != nullptr);
+	bool hasDepth = world && qf.hasDepth && (m_activeDepthSrv != nullptr);
 
 	// Live Before/After split-screen wipe position (0..1 within active viewport, < 0 when OFF)
 	int compareMode = world ? g_cfg.compareMode : 0;
@@ -2950,22 +3200,34 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, bool hudCoverage)
 
 	bool depthPyrReady = wantDepthPyr && BuildDepthPyramid(slot, qf.cam);
 
-	bool hasWorldLight = false;
-	if (wantWorldLight && depthPyrReady) {
-		hasWorldLight = RenderWorldLighting(slot, has3dMask, sunShadowStr, pbrStr, skyCloudStr, dynLightStr, compareSplitNorm, qf.cam);
-	}
-	m_activeFullSrv = hasWorldLight ? m_litFullSrv : m_sharedSrv[slot];
-	m_active3dSrv   = hasWorldLight ? m_lit3dSrv   : m_shared3dSrv[slot];
-
-	// Compute shared exact 64-bit currClip -> prevClip reprojection matrix ONCE for Temporal XeGTAO, SSGI & SMAA T2x
+	// Compute shared exact 64-bit inverse ViewProj and camera world pos ONCE for WorldLighting, SSR, and Temporal passes
 	double currVP[16] = {};
-	float reProjF[16] = {};
-	bool validCurrVP = false;
-	bool useTempHist = false;
-	if (depthPyrReady && (wantAo || wantSsgi || wantTaa) && qf.cam.hasViewProj) {
-		double invCurrVP[16] = {};
+	double invCurrVP[16] = {};
+	float  camPosW[3] = {};
+	bool   validCurrVP = false;
+	if (depthPyrReady && qf.cam.hasViewProj && (wantWorldLight || wantSsr || wantAo || wantSsgi || wantTaa)) {
 		for (int k = 0; k < 16; ++k) currVP[k] = (double)qf.cam.viewProj[k];
 		validCurrVP = Invert4x4Double(currVP, invCurrVP);
+		const float *vm = qf.cam.viewMat;
+		camPosW[0] = -(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]);
+		camPosW[1] = -(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]);
+		camPosW[2] = -(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]);
+	}
+
+	const bool needHudRestore = pre.hasHudDraws && has3dMask && g_cfg.depthCas && m_hudRestorePS;
+	const bool skipWlFull = (!pre.hasHudDraws || needHudRestore) && has3dMask;
+	bool hasWorldLight = false;
+	if (wantWorldLight && depthPyrReady && validCurrVP) {
+		hasWorldLight = RenderWorldLighting(slot, has3dMask, skipWlFull, sunShadowStr, pbrStr, skyCloudStr, dynLightStr,
+		                                    compareSplitNorm, qf.cam, invCurrVP, camPosW);
+	}
+	m_activeFullSrv = (hasWorldLight && !skipWlFull) ? m_litFullSrv : m_sharedSrv[slot];
+	m_active3dSrv   = hasWorldLight ? m_lit3dSrv : m_activeRaw3dSrv;
+
+	// Compute shared currClip -> prevClip reprojection matrix ONCE for Temporal XeGTAO, SSGI & SMAA T2x
+	float reProjF[16] = {};
+	bool useTempHist = false;
+	if (depthPyrReady && (wantAo || wantSsgi || wantTaa) && qf.cam.hasViewProj) {
 		useTempHist = m_hasPrevViewProj && validCurrVP;
 		if (useTempHist) {
 			for (int r = 0; r < 4; ++r) {
@@ -2989,8 +3251,8 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, bool hudCoverage)
 		m_prevRawQuality = 0;
 	bool hasAo = wantAo && depthPyrReady && (m_aoOutputSrv != nullptr);
 
-	ID3D11ShaderResourceView *ssrOutput = (wantSsr && depthPyrReady) ?
-		RenderSsr(slot, ssrQuality, has3dMask, rainFx, qf.cam) : nullptr;
+	ID3D11ShaderResourceView *ssrOutput = (wantSsr && depthPyrReady && validCurrVP) ?
+		RenderSsr(slot, ssrQuality, has3dMask, rainFx, qf.cam, invCurrVP, camPosW) : nullptr;
 	bool hasSsr = ssrOutput != nullptr;
 
 	if (wantSsgi && depthPyrReady)
@@ -3158,16 +3420,16 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, bool hudCoverage)
 			m_ctx->Unmap(m_postCB, 0);
 		}
 
-		const bool protectHud = has3dMask && g_cfg.depthCas && m_hudRestorePS;
+		const bool use3dForPost0 = (needHudRestore || !pre.hasHudDraws) && (m_active3dSrv != nullptr);
 		ID3D11SamplerState *smps[2] = { m_smpLinear, m_smpPoint };
 		ID3D11ShaderResourceView *srvs[11] = {
-			protectHud ? m_active3dSrv : m_activeFullSrv,
+			use3dForPost0 ? m_active3dSrv : m_activeFullSrv,
 			m_gammaSrv,
 			has3dMask ? m_active3dSrv : nullptr,
 			hasAo ? m_aoOutputSrv : nullptr,
 			hasLut ? m_lutSrv : nullptr,
 			hasSmaa ? m_smaaWeightSrv : nullptr,
-			hasDepth ? m_sharedDepthSrv[slot] : nullptr,
+			hasDepth ? m_activeDepthSrv : nullptr,
 			ssrOutput,
 			hasBloom ? m_bloomUpSrv[0] : nullptr,
 			hasTaa ? m_taaOutputSrv : nullptr,
@@ -3190,9 +3452,9 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, bool hudCoverage)
 
 		ID3D11ShaderResourceView *nullSrvs[11] = {};
 		m_ctx->PSSetShaderResources(0, 11, nullSrvs);
-		if (protectHud) {
+		if (needHudRestore) {
 			// Apply spatial filters to the world first. Restore pixels drawn after the 3D snapshot.
-			const bool exactHud = hudCoverage && m_hudWeightSrv[slot] && m_hudCoveragePS && m_bsHudCoverage &&
+			const bool exactHud = pre.hudCoverage && m_hudWeightSrv[slot] && m_hudCoveragePS && m_bsHudCoverage &&
 			                      vp.Width == (float)m_gameW && vp.Height == (float)m_gameH;
 			ID3D11ShaderResourceView *hudSources[] = {
 				m_sharedSrv[slot], m_shared3dSrv[slot], exactHud ? m_hudWeightSrv[slot] : nullptr,
@@ -3260,7 +3522,7 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, bool hudCoverage)
 		    (unsigned long long)qf.frameId, slot, m_gameW, m_gameH, m_swapW, m_swapH,
 		    (unsigned)m_swapFormat, (unsigned)scd.Format, (unsigned)scd.Flags, syncInterval, flags);
 		Log("DXGI: State 10bit=%d needShader=%d hudCov=%d mask3d=%d depth=%d frontEnd=%d tear=%d async=%d lowLat=%s",
-		    is10Bit ? 1 : 0, needShader ? 1 : 0, hudCoverage ? 1 : 0, has3dMask ? 1 : 0, hasDepth ? 1 : 0,
+		    is10Bit ? 1 : 0, needShader ? 1 : 0, pre.hudCoverage ? 1 : 0, has3dMask ? 1 : 0, hasDepth ? 1 : 0,
 		    qf.frontEnd ? 1 : 0, m_tearingSupported ? 1 : 0,
 		    (g_cfg.asyncPresent && m_thread) ? 1 : 0, m_reflex.BackendName());
 	}

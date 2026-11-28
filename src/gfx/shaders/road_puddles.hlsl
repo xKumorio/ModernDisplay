@@ -186,8 +186,8 @@ float4 TraceReflection(float3 surface, float3 floorNormal, float3 direction)
         float2 uv = (startUVw + alongUVw * dist) * rcp(w);
         if (any(uv <= 0) || any(uv >= 1)) break;
 
-        // Use mip 1 beyond 5 m for 4x better L1 texture cache locality; keep mip 0 for close contact & refinement.
-        float sampleMip = dist > 5.0 ? 1.0 : 0.0;
+        // Use coarser depth mips at range for better L1 texture cache locality; keep mip 0 for close contact & refinement.
+        float sampleMip = dist > 22.0 ? 2.0 : (dist > 5.0 ? 1.0 : 0.0);
         float delta = w - linearDepth.SampleLevel(pointSampler, uv, sampleMip);
         if (dist < 1.0 && delta >= 0) {
             float2 center = (floor(uv * extent) + 0.5) * invExtent;
@@ -293,22 +293,6 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
         float grazing = 1.0 - saturate(dot(view, normal));
         float g2 = grazing * grazing;
         float fresnel = 0.025 + 0.975 * (g2 * g2 * grazing);
-        float elevation = saturate(ray.z * 1.6);
-        float3 sky = lerp(skyBottom, skyTop, elevation);
-        float3 reflectedSky = max(sky, float3(0.25, 0.265, 0.285)) * lerp(1.08, 0.94, elevation);
-        // The sky actually drawn by weather mods can differ from the timecycle colours.
-        float4 farClip = mul(float4(ray, 0), viewProj);
-        if (farClip.w > 0.001) {
-            float2 farUV = farClip.xy * rcp(farClip.w) * float2(0.5, -0.5) + 0.5;
-            float border = saturate(min(min(farUV.x, farUV.y), min(1.0 - farUV.x, 1.0 - farUV.y)) * 18.0);
-            if (border > 0.001) {
-                float skyWeight = border * smoothstep(farZ * 0.8, farZ * 0.98, linearDepth.SampleLevel(pointSampler, farUV, 1));
-                if (skyWeight > 0.001)
-                    reflectedSky = lerp(reflectedSky, worldColor.SampleLevel(linearSampler, farUV, 0).rgb, skyWeight);
-            }
-        }
-        float skyLuma = dot(reflectedSky, float3(0.2126, 0.7152, 0.0722));
-        reflectedSky = lerp(reflectedSky, skyLuma.xxx, 0.30 * wetness);
         float3 floorNormal = normalize(surfaceNormal) * sign(surfaceNormal.z);
         float4 actor = (distance < 32.0) ? PlayerSample(world, ray) : float4(0, 0, 0, 0);
         float4 hit = 0;
@@ -318,6 +302,24 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
             hit = TraceReflection(world, floorNormal, ray);
             hit.a *= traceFade;
         }
+        float elevation = saturate(ray.z * 1.6);
+        float3 sky = lerp(skyBottom, skyTop, elevation);
+        float3 reflectedSky = max(sky, float3(0.25, 0.265, 0.285)) * lerp(1.08, 0.94, elevation);
+        // Only sample screen-space sky when reflection ray did not fully hit geometry or player!
+        if (hit.a < 0.995 && actor.a < 0.995) {
+            float4 farClip = mul(float4(ray, 0), viewProj);
+            if (farClip.w > 0.001) {
+                float2 farUV = farClip.xy * rcp(farClip.w) * float2(0.5, -0.5) + 0.5;
+                float border = saturate(min(min(farUV.x, farUV.y), min(1.0 - farUV.x, 1.0 - farUV.y)) * 18.0);
+                if (border > 0.001) {
+                    float skyWeight = border * smoothstep(farZ * 0.8, farZ * 0.98, linearDepth.SampleLevel(pointSampler, farUV, 1));
+                    if (skyWeight > 0.001)
+                        reflectedSky = lerp(reflectedSky, worldColor.SampleLevel(linearSampler, farUV, 0).rgb, skyWeight);
+                }
+            }
+        }
+        float skyLuma = dot(reflectedSky, float3(0.2126, 0.7152, 0.0722));
+        reflectedSky = lerp(reflectedSky, skyLuma.xxx, 0.30 * wetness);
         float3 farRefl = lerp(reflectedSky, classic.rgb, classic.a * 0.65);
         float3 reflected = lerp(farRefl, hit.rgb, hit.a);
         reflected = lerp(reflected, actor.rgb, actor.a);

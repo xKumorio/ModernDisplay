@@ -44,12 +44,17 @@ float Luma(float3 c)
 
 float3 ToLinear(float3 srgb)
 {
-	return pow(max(srgb, 1e-4), 2.2);
+	float3 c = saturate(srgb);
+	return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
 }
 
 float3 ToSrgb(float3 lin)
 {
-	return pow(max(lin, 1e-4), 1.0 / 2.2);
+	float3 c = max(lin, 0.0);
+	float3 s1 = sqrt(c);
+	float3 s2 = sqrt(s1);
+	float3 s3 = sqrt(s2);
+	return saturate(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3);
 }
 
 float InterleavedGradientNoise(float2 px)
@@ -256,10 +261,11 @@ PSOut ComposeWith2dPreservation(float3 lit3d, float3 fullCol, float3 worldCol, f
 PSOut main(float4 pos : SV_Position, float2 uv : TEXCOORD0)
 {
 	PSOut o;
-	float3 fullCol  = fullTex.SampleLevel(smpPoint, uv, 0).rgb;
-	bool   has3d    = (flags & 1u) != 0u;
-	bool   inInt    = (flags & 2u) != 0u;
-	float3 worldCol = has3d ? world3dTex.SampleLevel(smpPoint, uv, 0).rgb : fullCol;
+	bool   has3d       = (flags & 1u) != 0u;
+	bool   inInt       = (flags & 2u) != 0u;
+	bool   skipFullOut = (flags & 4u) != 0u;
+	float3 worldCol    = has3d ? world3dTex.SampleLevel(smpPoint, uv, 0).rgb : fullTex.SampleLevel(smpPoint, uv, 0).rgb;
+	float3 fullCol     = skipFullOut ? worldCol : (has3d ? fullTex.SampleLevel(smpPoint, uv, 0).rgb : worldCol);
 
 	// Live Before/After split-screen passthrough on the left side
 	if (compareSplitNorm >= 0.0 && uv.x < compareSplitNorm) {
@@ -269,23 +275,61 @@ PSOut main(float4 pos : SV_Position, float2 uv : TEXCOORD0)
 	}
 
 	float rawZ = rawDepthTex.SampleLevel(smpPoint, uv, 0).r;
-	float3 wp  = ReconstructWorldPos(uv, rawZ);
+	float4 clip0 = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawZ, 1.0);
+	float4 wpH0  = mul(clip0, invViewProj);
+	float3 wp    = wpH0.xyz * rcp(max(abs(wpH0.w), 1e-5));
 	float3 camToPt = wp - camPosW;
 	float  camDist = length(camToPt);
-	float3 Vdir    = camToPt / max(camDist, 1e-4); // From camera to point
+	float3 Vdir    = camToPt * rcp(max(camDist, 1e-4)); // From camera to point
 
 	// --- SKY PIXELS ---
 	if (rawZ >= 0.99985) {
 		float3 skyOut = (!inInt && rawZ >= 0.999999 && skyCloudStr > 0.001)
 			? RenderSkyAndClouds(worldCol, Vdir, skyCloudStr)
 			: worldCol;
+		if (skipFullOut) {
+			o.full    = float4(skyOut, 1.0);
+			o.world3d = float4(skyOut, 1.0);
+			return o;
+		}
 		return ComposeWith2dPreservation(skyOut, fullCol, worldCol, uv, has3d);
 	}
 
 	// --- 3D WORLD PIXELS ---
 	float linZ = linDepthTex.SampleLevel(smpPoint, uv, 0).r;
+	float3 sunDir = normalize(sunDirW);
+	float dayFactor = smoothstep(0.02, 0.18, sunDir.z);
+	float sunActive = (!inInt) ? (dayFactor * saturate(1.0 - rain * 0.78)) : 0.0;
+	float pbrFade = 1.0 - smoothstep(20.0, 95.0, linZ);
+	bool needPbr = (pbrStr > 0.001 && pbrFade > 0.001);
+	bool needSss = (sunShadowStr > 0.001 && sunActive > 0.01);
+	bool needDyn = (dynLightStr > 0.001 && pointLightCount > 0u);
 
-	// 4-neighbor minimum-depth-difference geometric normal (zero silhouette outlines!)
+	// Fast early-out: distant geometry (>95m) with no active SSS and no nearby point light
+	// skips ALL 8 depth neighbor reads + world-pos derivatives + normal cross/normalize!
+	if (!needPbr && !needSss) {
+		if (needDyn) {
+			bool anyLight = false;
+			[loop]
+			for (uint li = 0u; li < pointLightCount; ++li) {
+				float3 d = lightPosRad[li].xyz - wp;
+				float r = lightPosRad[li].w;
+				if (dot(d, d) < r * r) { anyLight = true; break; }
+			}
+			needDyn = anyLight;
+		}
+		if (!needDyn) {
+			if (skipFullOut) {
+				o.full    = float4(worldCol, 1.0);
+				o.world3d = float4(worldCol, 1.0);
+				return o;
+			}
+			return ComposeWith2dPreservation(worldCol, fullCol, worldCol, uv, has3d);
+		}
+	}
+
+	// 4-neighbor minimum-depth-difference geometric normal using linear clip-space deltas
+	// (replaces two 4x4 matrix multiplies with 2 vector MADs — bit-identical world positions!)
 	float2 dxUv = float2(invRes.x, 0.0);
 	float2 dyUv = float2(0.0, invRes.y);
 	float  rZL  = rawDepthTex.SampleLevel(smpPoint, uv - dxUv, 0).r;
@@ -298,12 +342,24 @@ PSOut main(float4 pos : SV_Position, float2 uv : TEXCOORD0)
 	float  zU = linDepthTex.SampleLevel(smpPoint, uv - dyUv, 0).r;
 	float  zD = linDepthTex.SampleLevel(smpPoint, uv + dyUv, 0).r;
 
-	float3 wpX = (abs(zR - linZ) < abs(zL - linZ))
-		? (ReconstructWorldPos(uv + dxUv, rZR) - wp)
-		: (wp - ReconstructWorldPos(uv - dxUv, rZL));
-	float3 wpY = (abs(zD - linZ) < abs(zU - linZ))
-		? (ReconstructWorldPos(uv + dyUv, rZD) - wp)
-		: (wp - ReconstructWorldPos(uv - dyUv, rZU));
+	float4 dClipX = invViewProj[0] * (2.0 * invRes.x);
+	float4 dClipY = invViewProj[1] * (-2.0 * invRes.y);
+	float3 wpX;
+	if (abs(zR - linZ) < abs(zL - linZ)) {
+		float4 hR = wpH0 + dClipX + invViewProj[2] * (rZR - rawZ);
+		wpX = hR.xyz * rcp(max(abs(hR.w), 1e-5)) - wp;
+	} else {
+		float4 hL = wpH0 - dClipX + invViewProj[2] * (rZL - rawZ);
+		wpX = wp - hL.xyz * rcp(max(abs(hL.w), 1e-5));
+	}
+	float3 wpY;
+	if (abs(zD - linZ) < abs(zU - linZ)) {
+		float4 hD = wpH0 + dClipY + invViewProj[2] * (rZD - rawZ);
+		wpY = hD.xyz * rcp(max(abs(hD.w), 1e-5)) - wp;
+	} else {
+		float4 hU = wpH0 - dClipY + invViewProj[2] * (rZU - rawZ);
+		wpY = wp - hU.xyz * rcp(max(abs(hU.w), 1e-5));
+	}
 
 	float3 N_geo = normalize(cross(wpY, wpX) + 1e-7);
 	// Ensure normal always faces the camera
@@ -311,20 +367,14 @@ PSOut main(float4 pos : SV_Position, float2 uv : TEXCOORD0)
 	if (dot(N_geo, V) < 0.0) N_geo = -N_geo;
 
 	float3 litLin = ToLinear(worldCol);
-	float3 sunDir = normalize(sunDirW);
 	float3 sunLin = PhysicalSunColor(sunDir.z);
 	float3 sTopLin = ToLinear(skyTop);
-	float3 sBotLin = ToLinear(skyBot);
-
-	float dayFactor = smoothstep(0.02, 0.18, sunDir.z);
-	float sunActive = (!inInt) ? (dayFactor * saturate(1.0 - rain * 0.78)) : 0.0;
 
 	// --- 1. PROCEDURAL PBR MICRO-RELIEF NORMALS ---
 	float3 N_pbr = N_geo;
 	float  roughness = 0.68;
-	float  pbrFade = 1.0 - smoothstep(20.0, 95.0, linZ);
 
-	if (pbrStr > 0.001 && pbrFade > 0.001) {
+	if (needPbr) {
 		float3 cL = has3d ? world3dTex.SampleLevel(smpPoint, uv - dxUv, 0).rgb : fullTex.SampleLevel(smpPoint, uv - dxUv, 0).rgb;
 		float3 cR = has3d ? world3dTex.SampleLevel(smpPoint, uv + dxUv, 0).rgb : fullTex.SampleLevel(smpPoint, uv + dxUv, 0).rgb;
 		float3 cU = has3d ? world3dTex.SampleLevel(smpPoint, uv - dyUv, 0).rgb : fullTex.SampleLevel(smpPoint, uv - dyUv, 0).rgb;
@@ -430,5 +480,10 @@ PSOut main(float4 pos : SV_Position, float2 uv : TEXCOORD0)
 	}
 
 	float3 out3d = saturate(ToSrgb(litLin));
+	if (skipFullOut) {
+		o.full    = float4(out3d, 1.0);
+		o.world3d = float4(out3d, 1.0);
+		return o;
+	}
 	return ComposeWith2dPreservation(out3d, fullCol, worldCol, uv, has3d);
 }

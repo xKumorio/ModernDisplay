@@ -113,7 +113,8 @@ bool ParseFloatToken(const char *&p, const char *end, float &outVal)
 	auto res = std::from_chars(start, end, v);
 	if (res.ec != std::errc{} || res.ptr == start) return false;
 	if (res.ptr < end && *res.ptr != ' ' && *res.ptr != '\t') return false;
-	if (!std::isfinite(v)) return false;
+	uint32_t vBits = 0; memcpy(&vBits, &v, 4);
+	if ((vBits & 0x7F800000u) == 0x7F800000u) return false;
 
 	p = res.ptr;
 	outVal = v;
@@ -238,7 +239,8 @@ bool ParseCubeLutBuffer(const std::string &buf, Lut3DData &out)
 		if (!dataStarted) {
 			for (int c = 0; c < 3; ++c) {
 				const float range = domMax[c] - domMin[c];
-				if (!(range > 1e-6f) || !std::isfinite(range))
+				uint32_t rBits = 0; memcpy(&rBits, &range, 4);
+				if (!(range > 1e-6f) || (rBits & 0x7F800000u) == 0x7F800000u)
 					return false;
 				invRange[c] = 1.0f / range;
 			}

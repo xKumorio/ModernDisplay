@@ -27,6 +27,7 @@ struct TranspiledShader {
 	std::vector<D3D9InlineConst> inlineConsts;
 	std::vector<D3D9VsInputDecl> vsInputs;
 	uint32_t                    samplerMask = 0;
+	uint32_t                    maxConstF = 256; // highest cN register + 1 (16-const aligned when !usesRelativeConst)
 	bool                        usesRelativeConst = false;
 	ID3D11VertexShader         *vs = nullptr;
 	ID3D11PixelShader          *ps = nullptr;

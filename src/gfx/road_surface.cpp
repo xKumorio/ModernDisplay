@@ -28,8 +28,9 @@ float SampleHeight(float x, float y, float z, bool &groundKnown)
 	using ProcessVerticalLine = bool(__cdecl *)(const Point3 &, float, CollisionPoint &, void *&,
 	                                            bool, bool, bool, bool, bool, bool, void *);
 	constexpr uintptr_t kProcessVerticalLine = 0x5674E0;
-	auto classify = [](bool found, const CollisionPoint &h, float startZ, bool &known) -> float {
-		known = found && std::isfinite(h.point.z) && h.point.z < startZ - 0.03f;
+	auto isFinF = [](float v) { uint32_t b = 0; memcpy(&b, &v, 4); return (b & 0x7F800000u) != 0x7F800000u; };
+	auto classify = [isFinF](bool found, const CollisionPoint &h, float startZ, bool &known) -> float {
+		known = found && isFinF(h.point.z) && h.point.z < startZ - 0.03f;
 		if (known && IsPavedSurface(h.surfaceB[0]) && h.normal.z > 0.72f)
 			return h.point.z + (h.surfaceB[0] == 0 ? kUnknownMaterialOffset : 0.0f);
 		return kNoRoadHeight;
@@ -47,7 +48,7 @@ float SampleHeight(float x, float y, float z, bool &groundKnown)
 		// Probe again from under the deck (at most camera height z) so roads beneath bridges keep puddles,
 		// while falling back to firstHeight for genuine uphill roads ahead of the camera.
 		if (!firstKnown || hit.point.z > z - 0.35f) {
-			const float lowerZ = (found && std::isfinite(hit.point.z) && hit.point.z - 0.5f < z)
+			const float lowerZ = (found && isFinF(hit.point.z) && hit.point.z - 0.5f < z)
 			                     ? (hit.point.z - 0.5f) : z;
 			Point3 lowerStart = { x, y, lowerZ };
 			CollisionPoint lowerHit = {};

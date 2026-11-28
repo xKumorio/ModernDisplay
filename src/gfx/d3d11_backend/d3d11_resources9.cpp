@@ -477,6 +477,10 @@ D11Surface9::D11Surface9(D3D11Device9 *dev, IUnknown *ownerContainer, ID3D11Text
 
 D11Surface9::~D11Surface9()
 {
+	if (m_borrowedBuf && m_dev && m_dev == GetActiveD3D11Device()) {
+		m_dev->ReleaseTexLockScratch(m_borrowedBuf);
+	}
+	m_borrowedBuf = nullptr;
 	if (m_dc) {
 		DeleteDC(m_dc);
 		if (m_dcBmp) DeleteObject(m_dcBmp);
@@ -600,15 +604,45 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 	if (pRect || (Flags & D3DLOCK_NO_DIRTY_UPDATE) || (!hadCpuBuf && m_uploadedOnce)) {
 		m_keepCpuShadow = true;
 	}
-	EnsureCpuBuf();
-	if (m_cpuBuf.empty()) return D3DERR_INVALIDCALL;
 
-	// Read back from GPU for render targets / backbuffer, or whenever a previously uploaded surface
-	// whose CPU shadow was freed is re-locked without D3DLOCK_DISCARD (D3D9 preserves prior pixels!).
 	const bool isRT = m_isMainBB || ((m_desc.Usage & D3DUSAGE_RENDERTARGET) != 0);
-	const bool needGpuRestore = !hadCpuBuf && m_uploadedOnce && !(Flags & D3DLOCK_DISCARD);
-	if (m_dev && m_tex && (isRT || needGpuRestore)) {
-		m_dev->ReadbackSurfaceToCpu(this);
+	const FormatInfo fi = GetFormatInfo(m_desc.Format, false, m_desc.Width, m_desc.Height);
+
+	// Fast path for one-shot static texture streaming loads: borrow a persistent uninitialized
+	// scratch buffer on D3D11Device9 instead of VirtualAlloc + zero-fill + VirtualFree TLB shootdowns!
+	const bool canBorrowScratch =
+		!hadCpuBuf && !m_uploadedOnce && !pRect && !m_keepCpuShadow && !isRT &&
+		!(Flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE)) &&
+		!(m_desc.Usage & D3DUSAGE_DYNAMIC) &&
+		m_desc.Pool != D3DPOOL_SYSTEMMEM && m_desc.Pool != D3DPOOL_SCRATCH &&
+		!(m_needsCpuConv && fi.isBlockCompressed) &&
+		m_dev != nullptr && m_tex != nullptr;
+
+	if (m_borrowedBuf && m_dev) {
+		m_dev->ReleaseTexLockScratch(m_borrowedBuf);
+		m_borrowedBuf = nullptr;
+	}
+
+	uint8_t *basePtr = nullptr;
+	if (canBorrowScratch) {
+		const UINT pitch = CalcMipRowPitch(m_desc.Format, m_desc.Width);
+		const UINT bytes = CalcMipSliceSize(m_desc.Format, m_desc.Width, m_desc.Height);
+		m_borrowedBuf = m_dev->BorrowTexLockScratch(bytes);
+		if (m_borrowedBuf) {
+			m_cpuPitch = (int)pitch;
+			basePtr = m_borrowedBuf;
+		}
+	}
+	if (!basePtr) {
+		EnsureCpuBuf();
+		if (m_cpuBuf.empty()) return D3DERR_INVALIDCALL;
+		basePtr = m_cpuBuf.data();
+		// Read back from GPU for render targets / backbuffer, or whenever a previously uploaded surface
+		// whose CPU shadow was freed is re-locked without D3DLOCK_DISCARD (D3D9 preserves prior pixels!).
+		const bool needGpuRestore = !hadCpuBuf && m_uploadedOnce && !(Flags & D3DLOCK_DISCARD);
+		if (m_dev && m_tex && (isRT || needGpuRestore)) {
+			m_dev->ReadbackSurfaceToCpu(this);
+		}
 	}
 
 	m_isLocked = true;
@@ -625,7 +659,6 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 		m_lockRect = { 0, 0, (LONG)m_desc.Width, (LONG)m_desc.Height };
 	}
 
-	const FormatInfo fi = GetFormatInfo(m_desc.Format, false, m_desc.Width, m_desc.Height);
 	size_t byteOff = 0;
 	if (fi.isBlockCompressed) {
 		byteOff = (size_t)(m_lockRect.top / 4) * (size_t)m_cpuPitch + (size_t)(m_lockRect.left / 4) * fi.bytesPerPixel;
@@ -633,7 +666,7 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 		byteOff = (size_t)m_lockRect.top * (size_t)m_cpuPitch + (size_t)m_lockRect.left * fi.bytesPerPixel;
 	}
 	pLockedRect->Pitch = m_cpuPitch;
-	pLockedRect->pBits = m_cpuBuf.data() + byteOff;
+	pLockedRect->pBits = basePtr + byteOff;
 	return S_OK;
 }
 
@@ -658,11 +691,28 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 {
 	if (!m_isLocked) return S_OK;
 	m_isLocked = false;
-	if (m_lockReadOnly || !m_dev || !m_tex || m_desc.Pool == D3DPOOL_SYSTEMMEM || m_desc.Pool == D3DPOOL_SCRATCH)
+	uint8_t *borrowed = m_borrowedBuf;
+	m_borrowedBuf = nullptr;
+	auto releaseBorrowed = [&]() {
+		if (borrowed && m_dev) m_dev->ReleaseTexLockScratch(borrowed);
+		borrowed = nullptr;
+	};
+	if (m_lockReadOnly || !m_dev || !m_tex || m_desc.Pool == D3DPOOL_SYSTEMMEM || m_desc.Pool == D3DPOOL_SCRATCH) {
+		releaseBorrowed();
 		return S_OK;
+	}
+
+	const uint8_t *srcMem = borrowed ? borrowed : m_cpuBuf.data();
+	if (!srcMem) {
+		releaseBorrowed();
+		return S_OK;
+	}
 
 	RECT rc = m_hasLockRect ? m_lockRect : RECT{ 0, 0, (LONG)m_desc.Width, (LONG)m_desc.Height };
-	if (rc.right <= rc.left || rc.bottom <= rc.top) return S_OK;
+	if (rc.right <= rc.left || rc.bottom <= rc.top) {
+		releaseBorrowed();
+		return S_OK;
+	}
 
 	const FormatInfo fi = GetFormatInfo(m_desc.Format, (m_desc.Usage & D3DUSAGE_RENDERTARGET) != 0, m_desc.Width, m_desc.Height);
 
@@ -677,10 +727,10 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 		const bool fullSub = (rc.left == 0 && rc.top == 0 && rw == m_desc.Width && rh == m_desc.Height);
 		uint8_t *conv = GetUnlockScratch((size_t)rw * rh * 4u);
 		if (conv) {
-			const uint8_t *srcBase = m_cpuBuf.data() + (size_t)rc.top * (size_t)m_cpuPitch + (size_t)rc.left * fi.bytesPerPixel;
+			const uint8_t *srcBase = srcMem + (size_t)rc.top * (size_t)m_cpuPitch + (size_t)rc.left * fi.bytesPerPixel;
 			ConvertSurfaceRectToBgra8(m_desc.Format, srcBase, m_cpuPitch, conv, (int)(rw * 4u), rw, rh);
 			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, (UINT)rc.left, (UINT)rc.top, rw, rh,
-			                         conv, rw * 4u, m_autogenMips && m_subresource == 0, fullSub);
+			                         conv, rw * 4u, m_autogenMips && m_subresource == 0, fullSub, false);
 		}
 	} else if (fi.isBlockCompressed) {
 		// Align to 4x4 block boundaries for D3D11 BC UpdateSubresource
@@ -698,14 +748,20 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 		const UINT rowBlocks = bw / 4u;
 		const UINT colBlocks = bh / 4u;
 		const UINT subPitch = rowBlocks * fi.bytesPerPixel;
-		uint8_t *packed = GetUnlockScratch((size_t)subPitch * colBlocks);
-		if (packed) {
-			for (UINT by = 0; by < colBlocks; ++by) {
-				const uint8_t *srcRow = m_cpuBuf.data() + (size_t)((y0 / 4u) + by) * (size_t)m_cpuPitch + (size_t)(x0 / 4u) * fi.bytesPerPixel;
-				memcpy(packed + (size_t)by * subPitch, srcRow, subPitch);
+		if (x0 == 0 && (UINT)m_cpuPitch == subPitch) {
+			const uint8_t *srcBase = srcMem + (size_t)(y0 / 4u) * (size_t)m_cpuPitch;
+			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, 0, y0, bw, bh,
+			                         srcBase, subPitch, false, fullSub, true);
+		} else {
+			uint8_t *packed = GetUnlockScratch((size_t)subPitch * colBlocks);
+			if (packed) {
+				for (UINT by = 0; by < colBlocks; ++by) {
+					const uint8_t *srcRow = srcMem + (size_t)((y0 / 4u) + by) * (size_t)m_cpuPitch + (size_t)(x0 / 4u) * fi.bytesPerPixel;
+					memcpy(packed + (size_t)by * subPitch, srcRow, subPitch);
+				}
+				m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, x0, y0, bw, bh,
+				                         packed, subPitch, false, fullSub, true);
 			}
-			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, x0, y0, bw, bh,
-			                         packed, subPitch, false, fullSub);
 		}
 	} else {
 		const UINT rw = (UINT)(rc.right - rc.left);
@@ -713,21 +769,22 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 		const bool fullSub = (rc.left == 0 && rc.top == 0 && rw == m_desc.Width && rh == m_desc.Height);
 		const UINT subPitch = rw * fi.bytesPerPixel;
 		if (rc.left == 0 && rw == m_desc.Width && (UINT)m_cpuPitch == subPitch) {
-			const uint8_t *srcBase = m_cpuBuf.data() + (size_t)rc.top * (size_t)m_cpuPitch;
+			const uint8_t *srcBase = srcMem + (size_t)rc.top * (size_t)m_cpuPitch;
 			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, 0, (UINT)rc.top, rw, rh,
-			                         srcBase, subPitch, m_autogenMips && m_subresource == 0, fullSub);
+			                         srcBase, subPitch, m_autogenMips && m_subresource == 0, fullSub, false);
 		} else {
 			uint8_t *packed = GetUnlockScratch((size_t)subPitch * rh);
 			if (packed) {
 				for (UINT y = 0; y < rh; ++y) {
-					const uint8_t *srcRow = m_cpuBuf.data() + (size_t)(rc.top + (LONG)y) * (size_t)m_cpuPitch + (size_t)rc.left * fi.bytesPerPixel;
+					const uint8_t *srcRow = srcMem + (size_t)(rc.top + (LONG)y) * (size_t)m_cpuPitch + (size_t)rc.left * fi.bytesPerPixel;
 					memcpy(packed + (size_t)y * subPitch, srcRow, subPitch);
 				}
 				m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, (UINT)rc.left, (UINT)rc.top, rw, rh,
-				                         packed, subPitch, m_autogenMips && m_subresource == 0, fullSub);
+				                         packed, subPitch, m_autogenMips && m_subresource == 0, fullSub, false);
 			}
 		}
 	}
+	releaseBorrowed();
 	m_uploadedOnce = true;
 	// Release CPU shadow copy for large one-shot static GPU textures right after queuing upload
 	// (saves ~1-2 GB of 32-bit virtual address space in modded GTA:SA / modloader packs).
@@ -793,10 +850,11 @@ HRESULT STDMETHODCALLTYPE D11Surface9::ReleaseDC(HDC hdc)
 // D11Texture9
 // ============================================================================
 
-D11Texture9::D11Texture9(D3D11Device9 *dev, UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
-                         ID3D11Texture2D *d3dTex, ID3D11ShaderResourceView *srv, const FormatInfo &fi, bool autogenMips)
-	: m_dev(dev), m_w(w), m_h(h), m_levels(levels), m_usage(usage), m_fmt(fmt), m_pool(pool),
-	  m_fi(fi), m_autogenMips(autogenMips), m_tex(d3dTex), m_srv(srv)
+D11Texture9::D11Texture9(D3D11Device9 *dev, UINT w, UINT h, UINT levels, UINT gpuMips, DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
+                         ID3D11Texture2D *d3dTex, ID3D11ShaderResourceView *srv, const FormatInfo &fi, bool autogenMips,
+                         bool poolable)
+	: m_dev(dev), m_w(w), m_h(h), m_levels(levels), m_gpuMips(gpuMips), m_usage(usage), m_fmt(fmt), m_pool(pool),
+	  m_fi(fi), m_autogenMips(autogenMips), m_poolable(poolable), m_tex(d3dTex), m_srv(srv)
 {
 	m_surfaces.resize(m_levels, nullptr);
 }
@@ -805,6 +863,12 @@ D11Texture9::~D11Texture9()
 {
 	for (D11Surface9 *s : m_surfaces) delete s;
 	m_surfaces.clear();
+	if (m_poolable && m_tex && m_srv && m_dev && m_dev == GetActiveD3D11Device() &&
+	    m_dev->RecyclePooledTex2D(m_w, m_h, m_gpuMips, m_fi.texFmt, m_autogenMips, m_tex, m_srv)) {
+		m_tex = nullptr;
+		m_srv = nullptr;
+		return;
+	}
 	SafeRel(m_srv);
 	SafeRel(m_tex);
 }
@@ -1043,34 +1107,7 @@ HRESULT STDMETHODCALLTYPE D11CubeTexture9::UnlockRect(D3DCUBEMAP_FACES FaceType,
 // ============================================================================
 
 static constexpr UINT kMinTrackedVertexRange = 64u * 1024u;
-static constexpr UINT kMaxWatchedVertexBuffer = 4u * 1024u * 1024u;
 static constexpr UINT kVertexCompareBlock = 512;
-
-static void NarrowWatchedVertexRange(uint8_t *cpu, UINT &start, UINT &end)
-{
-	void *pages[64];
-	ULONG_PTR count = _countof(pages);
-	DWORD pageBytes = 0;
-	if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, cpu + start, end - start, pages, &count, &pageBytes) ||
-	    count >= _countof(pages) || !pageBytes) return;
-	if (count == 0) {
-		end = start;
-		return;
-	}
-
-	UINT first = end;
-	UINT last = start;
-	for (ULONG_PTR i = 0; i < count; ++i) {
-		const UINT offset = static_cast<UINT>(reinterpret_cast<uintptr_t>(pages[i]) - reinterpret_cast<uintptr_t>(cpu));
-		first = (std::min)(first, offset);
-		last = (std::max)(last, offset + static_cast<UINT>(pageBytes));
-	}
-	first = (std::max)(first, start);
-	last = (std::min)(last, end);
-	// Preserve the existing comparison blocks at both ends of the lock.
-	start += (first - start) / kVertexCompareBlock * kVertexCompareBlock;
-	end -= (end - last) / kVertexCompareBlock * kVertexCompareBlock;
-}
 
 static bool VertexUploadBytesEqual(const uint8_t *left, const uint8_t *right, UINT bytes)
 {
@@ -1116,7 +1153,11 @@ D11VertexBuffer9::D11VertexBuffer9(D3D11Device9 *dev, UINT length, DWORD usage, 
 
 D11VertexBuffer9::~D11VertexBuffer9()
 {
-	if (m_watchedCpuBuf) VirtualFree(m_watchedCpuBuf, 0, MEM_RELEASE);
+	if (m_buf && m_dev && m_dev == GetActiveD3D11Device() &&
+	    m_dev->RecyclePooledBuffer((m_length + 15u) & ~15u, D3D11_BIND_VERTEX_BUFFER, m_buf)) {
+		m_buf = nullptr;
+		return;
+	}
 	SafeRel(m_buf);
 }
 
@@ -1144,28 +1185,31 @@ HRESULT STDMETHODCALLTYPE D11VertexBuffer9::GetDevice(IDirect3DDevice9 **ppDevic
 	*ppDevice = m_dev; m_dev->AddRef(); return S_OK;
 }
 
-bool D11VertexBuffer9::CanDeferUploads() const
-{
-	return IsDynamic() && (m_usage & D3DUSAGE_WRITEONLY) &&
-	       m_length >= kMinTrackedVertexRange && m_length <= kMaxWatchedVertexBuffer;
-}
-
 void D11VertexBuffer9::SyncPendingUpload(UINT start, UINT end)
 {
 	const UINT requestedStart = (std::max)(m_pendingStart, start);
 	const UINT requestedEnd = (std::min)(m_pendingEnd, end);
-	if (requestedStart >= requestedEnd) return;
+	if (requestedStart >= requestedEnd || !m_dev || !m_buf || m_cpuBuf.empty()) {
+		if (start == 0 && end >= m_length) m_pendingStart = m_pendingEnd = 0;
+		return;
+	}
 
 	start = requestedStart;
 	end = requestedEnd;
-	// Reset dirty-page tracking only when everything outstanding will be synchronized.
-	if (start == m_pendingStart && end == m_pendingEnd && end - start >= kMinTrackedVertexRange)
-		NarrowWatchedVertexRange(m_watchedCpuBuf, start, end);
-	TrimVertexUpload(m_watchedCpuBuf, m_uploadBaseline.data(), m_baselineStart, start, end);
+	if (end - start >= kMinTrackedVertexRange) {
+		if (m_uploadBaseline.empty()) {
+			m_uploadBaseline.resize(m_length);
+			m_baselineStart = m_length;
+		}
+		TrimVertexUpload(m_cpuBuf.data(), m_uploadBaseline.data(), m_baselineStart, start, end);
+	}
 	if (start < end) {
-		const uint8_t *source = m_watchedCpuBuf + start;
+		const uint8_t *source = m_cpuBuf.data() + start;
 		m_dev->RecordUploadBuffer(this, m_buf, start, source, end - start, false, false, false);
-		memcpy(m_uploadBaseline.data() + start, source, end - start);
+		if (!m_uploadBaseline.empty()) {
+			memcpy(m_uploadBaseline.data() + start, source, end - start);
+			if (end >= m_baselineStart) m_baselineStart = (std::min)(m_baselineStart, start);
+		}
 	}
 	if (requestedStart == m_pendingStart) m_pendingStart = requestedEnd;
 	else if (requestedEnd == m_pendingEnd) m_pendingEnd = requestedStart;
@@ -1175,16 +1219,10 @@ HRESULT STDMETHODCALLTYPE D11VertexBuffer9::Lock(UINT OffsetToLock, UINT SizeToL
 {
 	if (!ppbData) return D3DERR_INVALIDCALL;
 	if (OffsetToLock >= m_length) return D3DERR_INVALIDCALL;
-	const bool hadCpuBuf = m_watchedCpuBuf || m_cpuBuf.size() >= m_length;
+	const bool hadCpuBuf = m_cpuBuf.size() >= m_length;
 	if (!hadCpuBuf && m_uploadedOnce) m_keepCpuShadow = true;
-	if (!hadCpuBuf) {
-		if (IsDynamic() && m_length >= kMinTrackedVertexRange && m_length <= kMaxWatchedVertexBuffer) {
-			m_watchedCpuBuf = static_cast<uint8_t *>(VirtualAlloc(nullptr, m_length, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-			                                                     PAGE_READWRITE));
-		}
-		if (!m_watchedCpuBuf) m_cpuBuf.resize(m_length, 0);
-	}
-	uint8_t *cpu = m_watchedCpuBuf ? m_watchedCpuBuf : m_cpuBuf.data();
+	if (!hadCpuBuf) m_cpuBuf.resize(m_length, 0);
+	uint8_t *cpu = m_cpuBuf.data();
 	if (!hadCpuBuf && m_uploadedOnce && !(Flags & D3DLOCK_DISCARD) && m_dev && m_buf) {
 		m_dev->ReadbackBufferToCpu(m_buf, cpu, m_length);
 	}
@@ -1199,43 +1237,33 @@ HRESULT STDMETHODCALLTYPE D11VertexBuffer9::Lock(UINT OffsetToLock, UINT SizeToL
 
 HRESULT STDMETHODCALLTYPE D11VertexBuffer9::Unlock()
 {
-	uint8_t *cpu = m_watchedCpuBuf ? m_watchedCpuBuf : m_cpuBuf.data();
-	if ((m_lockFlags & D3DLOCK_READONLY) || !m_dev || !m_buf || m_lockSize == 0 || !cpu) {
+	if ((m_lockFlags & D3DLOCK_READONLY) || !m_dev || !m_buf || m_lockSize == 0 || m_cpuBuf.empty()) {
 		m_lockSize = 0;
 		return S_OK;
 	}
-	UINT start = m_lockOff;
-	UINT end = start + m_lockSize;
-	if (IsDynamic() && end == m_length && m_lockSize >= kMinTrackedVertexRange && m_uploadBaseline.empty()) {
-		m_uploadBaseline.resize(m_length);
-		m_baselineStart = m_length;
-	}
-	if (!m_uploadBaseline.empty() && m_lockSize >= kMinTrackedVertexRange) {
-		if (m_watchedCpuBuf && start >= m_baselineStart) {
-			if (m_usage & D3DUSAGE_WRITEONLY) {
-				if (m_pendingStart < m_pendingEnd) {
-					start = (std::min)(start, m_pendingStart);
-					end = (std::max)(end, m_pendingEnd);
-				}
-				m_pendingStart = start;
-				m_pendingEnd = end;
-				m_lockSize = 0;
-				return S_OK;
-			}
-			NarrowWatchedVertexRange(cpu, start, end);
+	const UINT start = m_lockOff;
+	const UINT end = start + m_lockSize;
+	if (IsDynamic()) {
+		// Always defer dynamic VB uploads until draw time: small draws (e.g. d3dx9_25 ID3DXSprite
+		// SA-MP chat/3D-texts/nametags) are promoted inline into the zero-map dynamic ring/2D-batcher
+		// with ZERO GetWriteWatch syscalls and ZERO UpdateSubresource calls!
+		if (m_pendingStart < m_pendingEnd) {
+			m_pendingStart = (std::min)(m_pendingStart, start);
+			m_pendingEnd   = (std::max)(m_pendingEnd, end);
+		} else {
+			m_pendingStart = start;
+			m_pendingEnd   = end;
 		}
-		TrimVertexUpload(cpu, m_uploadBaseline.data(), m_baselineStart, start, end);
+		m_uploadedOnce = true;
+		m_lockSize = 0;
+		return S_OK;
 	}
 	if (start < end) {
-		m_dev->RecordUploadBuffer(this, m_buf, start, cpu + start, end - start,
+		m_dev->RecordUploadBuffer(this, m_buf, start, m_cpuBuf.data() + start, end - start,
 		                          false, false, false);
-		if (!m_uploadBaseline.empty()) {
-			memcpy(m_uploadBaseline.data() + start, cpu + start, end - start);
-			if (end >= m_baselineStart) m_baselineStart = (std::min)(m_baselineStart, start);
-		}
 	}
 	m_uploadedOnce = true;
-	if (!m_keepCpuShadow && !IsDynamic() && m_pool != D3DPOOL_SYSTEMMEM && m_lockOff == 0 && m_lockSize == m_length) {
+	if (!m_keepCpuShadow && m_pool != D3DPOOL_SYSTEMMEM && m_lockOff == 0 && m_lockSize == m_length) {
 		std::vector<uint8_t>().swap(m_cpuBuf);
 	}
 	m_lockSize = 0;
@@ -1257,7 +1285,15 @@ HRESULT STDMETHODCALLTYPE D11VertexBuffer9::GetDesc(D3DVERTEXBUFFER_DESC *pDesc)
 D11IndexBuffer9::D11IndexBuffer9(D3D11Device9 *dev, UINT length, DWORD usage, D3DFORMAT fmt, D3DPOOL pool, ID3D11Buffer *buf)
 	: m_dev(dev), m_length(length), m_usage(usage), m_fmt(fmt), m_pool(pool), m_buf(buf), m_cpuBuf(length, 0) {}
 
-D11IndexBuffer9::~D11IndexBuffer9() { SafeRel(m_buf); }
+D11IndexBuffer9::~D11IndexBuffer9()
+{
+	if (m_buf && m_dev && m_dev == GetActiveD3D11Device() &&
+	    m_dev->RecyclePooledBuffer((m_length + 15u) & ~15u, D3D11_BIND_INDEX_BUFFER, m_buf)) {
+		m_buf = nullptr;
+		return;
+	}
+	SafeRel(m_buf);
+}
 
 HRESULT STDMETHODCALLTYPE D11IndexBuffer9::QueryInterface(REFIID riid, void **ppvObj)
 {
@@ -1296,9 +1332,37 @@ HRESULT STDMETHODCALLTYPE D11IndexBuffer9::Lock(UINT OffsetToLock, UINT SizeToLo
 	return S_OK;
 }
 
+void D11IndexBuffer9::SyncPendingUpload()
+{
+	if (m_pendingStart >= m_pendingEnd || !m_dev || !m_buf) {
+		m_pendingStart = m_pendingEnd = 0;
+		return;
+	}
+	const UINT start = m_pendingStart;
+	const UINT end = (std::min)(m_pendingEnd, m_length);
+	m_pendingStart = m_pendingEnd = 0;
+	if (start < end) {
+		m_dev->RecordUploadBuffer(this, m_buf, start, m_cpuBuf.data() + start, end - start,
+		                          false, false, false);
+	}
+}
+
 HRESULT STDMETHODCALLTYPE D11IndexBuffer9::Unlock()
 {
 	if ((m_lockFlags & D3DLOCK_READONLY) || !m_dev || !m_buf || m_lockSize == 0) {
+		m_lockSize = 0;
+		return S_OK;
+	}
+	if (IsDynamic()) {
+		const UINT start = m_lockOff;
+		const UINT end = start + m_lockSize;
+		if (m_pendingStart < m_pendingEnd) {
+			m_pendingStart = (std::min)(m_pendingStart, start);
+			m_pendingEnd   = (std::max)(m_pendingEnd, end);
+		} else {
+			m_pendingStart = start;
+			m_pendingEnd   = end;
+		}
 		m_lockSize = 0;
 		return S_OK;
 	}
@@ -1394,6 +1458,9 @@ D11VertexDecl9::D11VertexDecl9(D3D11Device9 *dev, const D3DVERTEXELEMENT9 *elems
 		// The widest input format consumes 16 bytes. Include any padding past the stride.
 		if (e.Stream < _countof(m_streamExtent))
 			m_streamExtent[e.Stream] = (std::max)(m_streamExtent[e.Stream], static_cast<UINT>(e.Offset) + 16u);
+		if (e.Stream != 0) m_singleStream0 = false;
+		if (e.Stream < 15 && static_cast<uint8_t>(e.Stream + 1u) > m_maxStream)
+			m_maxStream = static_cast<uint8_t>(e.Stream + 1u);
 		if (e.Usage == D3DDECLUSAGE_POSITIONT) m_isRhw = true;
 		if (e.Usage == D3DDECLUSAGE_NORMAL && e.UsageIndex == 0) m_ffpAttrMask |= (1u << 0);
 		if (e.Usage == D3DDECLUSAGE_COLOR && e.UsageIndex == 0)  m_ffpAttrMask |= (1u << 1);

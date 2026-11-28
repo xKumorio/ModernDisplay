@@ -162,10 +162,25 @@ public:
 	                        bool isDynamic, bool discard, bool noOverwrite);
 	void RecordUploadTex2D(D11Surface9 *owner, ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv,
 	                       uint32_t subres, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-	                       const void *data, uint32_t rowPitch, bool genMips, bool fullSubres = false);
+	                       const void *data, uint32_t rowPitch, bool genMips, bool fullSubres = false,
+	                       bool isBlockCompressed = false);
 	void RecordGenerateMips(D11Texture9 *owner, ID3D11ShaderResourceView *srv);
 	bool ReadbackSurfaceToCpu(D11Surface9 *surf);
 	bool ReadbackBufferToCpu(ID3D11Buffer *buf, uint8_t *dst, UINT bytes);
+
+	// Persistent reusable scratch buffer for one-shot static texture LockRect/UnlockRect
+	// (eliminates VirtualAlloc + kernel zero-page faults + VirtualFree TLB shootdowns during map streaming)
+	uint8_t *BorrowTexLockScratch(size_t bytes);
+	void     ReleaseTexLockScratch(uint8_t *ptr);
+
+	// Thread-safe LRU GPU resource pool (eliminates driver/kernel alloc spikes on streaming)
+	bool AcquirePooledTex2D(UINT w, UINT h, UINT mips, DXGI_FORMAT fmt, bool autogen,
+	                        ID3D11Texture2D *&outTex, ID3D11ShaderResourceView *&outSrv);
+	bool RecyclePooledTex2D(UINT w, UINT h, UINT mips, DXGI_FORMAT fmt, bool autogen,
+	                        ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv);
+	bool AcquirePooledBuffer(UINT byteWidth, UINT bindFlags, ID3D11Buffer *&outBuf);
+	bool RecyclePooledBuffer(UINT byteWidth, UINT bindFlags, ID3D11Buffer *buf);
+	void DrainResourcePool(bool shuttingDown);
 
 	// Bottom-of-chain entry points for d3d9.dll detour bridge (MoonLoader/mimgui/SAMPFUNCS overlays)
 	HRESULT FinishPresent();
@@ -234,6 +249,8 @@ private:
 	bool CreateGameTargets(UINT w, UINT h);
 	void ReleaseGameTargets();
 	void FlushUpBatch();
+	bool TryPromoteDynamicDraw(D3DPRIMITIVETYPE type, UINT startVertex, UINT primCount);
+	bool TryPromoteDynamicDrawIndexed(D3DPRIMITIVETYPE type, INT baseVertex, UINT startIndex, UINT primCount);
 	void SyncVertexStreams(int64_t first, UINT count);
 	void SyncIndexedVertexStreams(D3DPRIMITIVETYPE type, INT baseVertex, UINT startIndex, UINT primCount);
 	void CommitDirtyStateBeforeDraw(bool isUpDraw);
@@ -248,7 +265,7 @@ private:
 	void UnhookWindowProc();
 	D11VertexDecl9 *GetOrCreateFvfDecl(DWORD fvf);
 
-	static bool ExecuteFrameCallback(void *user, int slot, ID3D11DeviceContext *ctx);
+	static PrePresentResult ExecuteFrameCallback(void *user, int slot, ID3D11DeviceContext *ctx);
 	static LRESULT CALLBACK BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
 	IDirect3D9             *m_parentD3D = nullptr;
@@ -282,6 +299,7 @@ private:
 	ID3D11ShaderResourceView *m_world3dSrv[2] = {};
 	ID3D11Texture2D          *m_depthTex[2] = {};
 	ID3D11DepthStencilView   *m_depthDsv[2] = {};
+	ID3D11ShaderResourceView *m_depthDirectSrv[2] = {};
 	ID3D11Texture2D          *m_depthSnapTex[2] = {};
 	ID3D11ShaderResourceView *m_depthSnapSrv[2] = {};
 	ID3D11Texture2D          *m_actorTex[2] = {};
@@ -301,17 +319,23 @@ private:
 	DWORD                     m_tss[8][36] = {};
 	DWORD                     m_ss[16][16] = {};
 	IDirect3DBaseTexture9    *m_tex[16] = {};
+	D11Texture9              *m_texNative2D[16] = {};
+	D11CubeTexture9          *m_texNativeCube[16] = {};
 	D3DMATRIX                 m_transforms[7] = {}; // 0=View,1=Proj,2..5=Tex0..3,6=World
 	D3DMATERIAL9              m_mat = {};
 	D3DLIGHT9                 m_lights[8] = {};
 	bool                      m_lightOn[8] = {};
 	float                     m_clipPlanes[6][4] = {};
 	IDirect3DVertexShader9   *m_vs = nullptr;
+	D11VertexShader9         *m_vsNative = nullptr;
 	IDirect3DPixelShader9    *m_ps = nullptr;
+	D11PixelShader9          *m_psNative = nullptr;
 	IDirect3DVertexDeclaration9 *m_vdecl = nullptr;
+	D11VertexDecl9           *m_vdeclNative = nullptr;
 	DWORD                     m_fvf = 0;
 	bool                      m_useFvf = true;
 	IDirect3DIndexBuffer9    *m_ib = nullptr;
+	D11IndexBuffer9          *m_ibNative = nullptr;
 	struct StreamState {
 		IDirect3DVertexBuffer9 *vb = nullptr;
 		UINT offset = 0;
@@ -332,6 +356,9 @@ private:
 	uint64_t m_dirtyRs[4] = {};
 	uint64_t m_dirtyTss[8] = {};
 	uint32_t m_dirtySs[16] = {};
+	uint8_t  m_dirtyRsMask = 0;
+	uint8_t  m_dirtyTssMask = 0;
+	uint16_t m_dirtySsMask = 0;
 	uint16_t m_dirtyTex = 0;
 	uint8_t  m_dirtyTransform = 0;
 	bool     m_dirtyMat = true;
@@ -432,6 +459,31 @@ private:
 	bool             m_replayPlayerDraw = false;
 	bool             m_actorCaptured = false;
 	float            m_actorGround[4] = {};
+
+	// Thread-safe LRU GPU resource pool
+	struct PooledTex {
+		UINT                     w = 0, h = 0, mips = 0;
+		DXGI_FORMAT              fmt = DXGI_FORMAT_UNKNOWN;
+		bool                     autogen = false;
+		uint32_t                 estBytes = 0;
+		ID3D11Texture2D         *tex = nullptr;
+		ID3D11ShaderResourceView *srv = nullptr;
+	};
+	struct PooledBuf {
+		UINT          byteWidth = 0;
+		UINT          bindFlags = 0;
+		ID3D11Buffer *buf = nullptr;
+	};
+	SRWLOCK                m_poolLock = SRWLOCK_INIT;
+	bool                   m_poolShuttingDown = false;
+	std::vector<PooledTex> m_texPool;
+	size_t                 m_texPoolBytes = 0;
+	std::vector<PooledBuf> m_bufPool;
+	size_t                 m_bufPoolBytes = 0;
+	uint8_t                m_autogenFmtCache[128] = {}; // 0=unknown, 1=no, 2=yes
+	uint8_t               *m_texLockScratch = nullptr;
+	size_t                 m_texLockScratchCap = 0;
+	bool                   m_texLockScratchInUse = false;
 };
 
 D3D11Device9 *GetActiveD3D11Device();

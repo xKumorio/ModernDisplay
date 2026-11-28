@@ -201,7 +201,10 @@ bool NvReflex::InitNvidiaReflex(ReflexMode initialMode)
 		return false;
 	}
 
-	UINT maxLat = wantLowLat ? 1u : 2u;
+	// On NVIDIA with native Reflex, NvAPI_D3D_Sleep() is the queue-depth limiter (<1 frame PC latency).
+	// Keep DXGI MaxFrameLatency=2 so Present(0, ALLOW_TEARING) doesn't stall for a full VBlank (~8-9ms)
+	// whenever DWM momentarily interrupts Independent Flip.
+	UINT maxLat = 2u;
 	ApplyDxgiMaxLatency(maxLat);
 
 	m_backend = LowLatencyBackend::NvidiaReflex;
@@ -307,7 +310,7 @@ void NvReflex::ApplyMode(ReflexMode mode)
 		sm.minimumIntervalUs = 0;
 		sm.bUseMarkersToOptimize = useOptMarkers ? 1 : 0;
 		g_fnSetSM(m_dev, &sm);
-		UINT maxLat = wantLowLat ? 1u : 2u;
+		UINT maxLat = 2u;
 		ApplyDxgiMaxLatency(maxLat);
 		Log("NVAPI: NVIDIA Reflex switched to %s (optMarkers=%d, maxLat=%u)",
 		    ReflexModeName(mode), useOptMarkers ? 1 : 0, maxLat);
@@ -569,8 +572,10 @@ void NvReflex::PollTelemetry()
 	if (fid < 120) return;
 
 	DWORD now = GetTickCount();
-	if (m_verifiedLogged && m_lastPollTick && (now - m_lastPollTick) < 500)
-		return;
+	if (m_verifiedLogged) {
+		if (!g_cfg.overlay) return;
+		if (m_lastPollTick && (now - m_lastPollTick) < 1000) return;
+	}
 	m_lastPollTick = now;
 
 	NV_GET_SLEEP_STATUS_PARAMS_V1 ss = {};

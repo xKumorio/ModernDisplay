@@ -51,10 +51,16 @@ struct FrameCameraParams {
 	WorldPointLight pointLights[16] = {};
 };
 
+struct PrePresentResult {
+	bool hudCoverage    = false;
+	bool useDirectDepth = false;
+	bool hasHudDraws    = true;
+};
+
 class D3D11Presenter {
 public:
 	static constexpr int kNumSlots = 2;
-	using PrePresentFn   = bool (*)(void *user, int slot, ID3D11DeviceContext *ctx);
+	using PrePresentFn   = PrePresentResult (*)(void *user, int slot, ID3D11DeviceContext *ctx);
 	using RenderThreadFn = void (*)(void *user, ID3D11DeviceContext *ctx);
 
 	bool Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, bool hasLuid);
@@ -75,7 +81,8 @@ public:
 	                        ID3D11Texture2D *const actorTex[kNumSlots],
 	                        ID3D11ShaderResourceView *const actorSrv[kNumSlots],
 	                        ID3D11ShaderResourceView *const hudWeightSrv[kNumSlots],
-	                        UINT gameW, UINT gameH);
+	                        UINT gameW, UINT gameH,
+	                        ID3D11ShaderResourceView *const depthDirectSrv[kNumSlots] = nullptr);
 	void UnbindSharedTextures();
 	bool ResizeSwapChain(UINT swapW, UINT swapH);
 	void UpdateSwapFormatIfChanged();
@@ -118,13 +125,13 @@ private:
 
 	static DWORD WINAPI PresentThreadProc(LPVOID param);
 	void ThreadLoop();
-	void PresentSlotOnD3D11(const QueuedFrame &qf, bool hudCoverage);
+	void PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentResult &pre);
 
 	bool CreatePostPipeline();
 	bool CreateAoPipeline();
 	bool EnsureDepthPyramid(UINT w, UINT h);
 	void ReleaseDepthPyramid();
-	bool EnsureAoTargets(UINT w, UINT h);
+	bool EnsureAoTargets(UINT w, UINT h, float baseMip);
 	void ReleaseAoTargets();
 	bool BuildDepthPyramid(int slot, const FrameCameraParams &cam);
 	void RenderXeGtao(int slot, int quality, float strength, const float reProj[16], bool useHist, const FrameCameraParams &cam);
@@ -132,9 +139,10 @@ private:
 	bool EnsureSsrTargets(UINT w, UINT h);
 	bool EnsurePuddleTarget();
 	void ReleaseSsrTargets();
-	ID3D11ShaderResourceView *RenderSsr(int slot, int quality, bool use3dTex, bool rainFx, const FrameCameraParams &cam);
+	ID3D11ShaderResourceView *RenderSsr(int slot, int quality, bool use3dTex, bool rainFx, const FrameCameraParams &cam,
+	                                    const double *sharedInvVpD, const float *sharedCamPosW);
 	bool CreateSsgiPipeline();
-	bool EnsureSsgiTargets(UINT w, UINT h);
+	bool EnsureSsgiTargets(UINT w, UINT h, float depthMip);
 	void ReleaseSsgiTargets();
 	void RenderSsgi(int slot, bool use3dTex, const float reProj[16], bool useHist, const FrameCameraParams &cam);
 	bool CreateBloomPipeline();
@@ -152,8 +160,9 @@ private:
 	bool CreateWorldLightingPipeline();
 	bool EnsureWorldLightingTargets(UINT w, UINT h);
 	void ReleaseWorldLightingTargets();
-	bool RenderWorldLighting(int slot, bool use3dTex, float sunShadowStr, float pbrStr, float skyCloudStr,
-	                         float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam);
+	bool RenderWorldLighting(int slot, bool use3dTex, bool skipFullOut, float sunShadowStr, float pbrStr, float skyCloudStr,
+	                         float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam,
+	                         const double *sharedInvVpD, const float *sharedCamPosW);
 	void UpdateLutIfChanged();
 	bool CreateHudPipeline();
 	bool AcquireBackBuffer();
@@ -180,8 +189,11 @@ private:
 	ID3D11ShaderResourceView *m_actorSrv[kNumSlots] = {};
 	ID3D11Texture2D          *m_sharedDepthTex[kNumSlots] = {};
 	ID3D11ShaderResourceView *m_sharedDepthSrv[kNumSlots] = {};
+	ID3D11ShaderResourceView *m_directDepthSrv[kNumSlots] = {};
 	ID3D11ShaderResourceView *m_activeFullSrv = nullptr;
 	ID3D11ShaderResourceView *m_active3dSrv = nullptr;
+	ID3D11ShaderResourceView *m_activeRaw3dSrv = nullptr;
+	ID3D11ShaderResourceView *m_activeDepthSrv = nullptr;
 
 	// World Lighting & Atmosphere pass (Screen-Space Sun Shadows + Procedural PBR + Physical Sky/Clouds + Deferred Point Lights)
 	ID3D11PixelShader        *m_worldLightPS = nullptr;
@@ -220,6 +232,11 @@ private:
 	static constexpr UINT     kAoDepthMips = 5;
 	ID3D11PixelShader        *m_aoDepthLinPS = nullptr;
 	ID3D11PixelShader        *m_aoDepthMipPS = nullptr;
+	ID3D11ComputeShader      *m_depthPyrCS = nullptr;
+	ID3D11Buffer             *m_depthPyrCsCB = nullptr;
+	uint32_t                  m_lastDepthCsWords[4] = {};
+	bool                      m_hasLastDepthCs = false;
+	ID3D11UnorderedAccessView *m_aoDepthMipUav[kAoDepthMips] = {};
 	ID3D11PixelShader        *m_aoPS = nullptr;
 	ID3D11PixelShader        *m_aoReusePS = nullptr;
 	ID3D11DepthStencilState  *m_markReused = nullptr;
@@ -234,8 +251,15 @@ private:
 	ID3D11PixelShader        *m_aoBlurPS = nullptr;
 	ID3D11PixelShader        *m_aoTemporalPS = nullptr;
 	ID3D11Buffer             *m_aoDepthCB = nullptr;
+	ID3D11Buffer             *m_aoDepthMipCB[kAoDepthMips - 1] = {};
+	float                     m_lastDepthLinParams[4] = {};
+	bool                      m_hasLastDepthLin = false;
 	ID3D11Buffer             *m_aoCB = nullptr;
 	ID3D11Buffer             *m_aoBlurCB = nullptr;
+	ID3D11Buffer             *m_aoBlur2dCB = nullptr;
+	ID3D11Buffer             *m_aoBlurHCB = nullptr;
+	ID3D11Buffer             *m_aoBlurVCB = nullptr;
+	float                     m_aoBlurBaseMip = -1.0f;
 	ID3D11Buffer             *m_aoTemporalCB = nullptr;
 	ID3D11Texture2D          *m_aoDepthTex = nullptr;
 	ID3D11ShaderResourceView *m_aoDepthSrv = nullptr;
@@ -271,6 +295,8 @@ private:
 	ID3D11PixelShader        *m_smaaEdgePS = nullptr;
 	ID3D11PixelShader        *m_smaaWeightPS = nullptr;
 	ID3D11Buffer             *m_smaaCB = nullptr;
+	uint32_t                  m_lastSmaaWords[8] = {};
+	bool                      m_hasLastSmaa = false;
 	ID3D11Texture2D          *m_smaaEdgeTex = nullptr;
 	ID3D11RenderTargetView   *m_smaaEdgeRtv = nullptr;
 	ID3D11ShaderResourceView *m_smaaEdgeSrv = nullptr;
@@ -289,6 +315,8 @@ private:
 	unsigned                 m_uploadedRoadGridRev = 0;
 	ID3D11PixelShader        *m_ssrBlurPS = nullptr;
 	ID3D11Buffer             *m_ssrCB = nullptr;
+	ID3D11Buffer             *m_ssrBlurHCB = nullptr;
+	ID3D11Buffer             *m_ssrBlurVCB = nullptr;
 	ID3D11Texture2D          *m_ssrTex = nullptr;
 	ID3D11RenderTargetView   *m_ssrRtv = nullptr;
 	ID3D11ShaderResourceView *m_ssrSrv = nullptr;
@@ -305,6 +333,9 @@ private:
 	ID3D11PixelShader        *m_ssgiPS = nullptr;
 	ID3D11PixelShader        *m_ssgiBlurPS = nullptr;
 	ID3D11PixelShader        *m_ssgiTemporalPS = nullptr;
+	ID3D11Buffer             *m_ssgiBlurHCB = nullptr;
+	ID3D11Buffer             *m_ssgiBlurVCB = nullptr;
+	float                     m_ssgiBlurDepthMip = -1.0f;
 	ID3D11Texture2D          *m_ssgiRawTex = nullptr;
 	ID3D11RenderTargetView   *m_ssgiRawRtv = nullptr;
 	ID3D11ShaderResourceView *m_ssgiRawSrv = nullptr;
@@ -327,6 +358,9 @@ private:
 	ID3D11PixelShader        *m_bloomDownPS = nullptr;
 	ID3D11PixelShader        *m_bloomUpPS = nullptr;
 	ID3D11Buffer             *m_bloomCB = nullptr;
+	ID3D11Buffer             *m_bloomPreCB[2] = {};
+	ID3D11Buffer             *m_bloomDownCB[kBloomMips - 1] = {};
+	ID3D11Buffer             *m_bloomUpCB[2][kBloomMips - 1] = {};
 	ID3D11Texture2D          *m_bloomDownTex[kBloomMips] = {};
 	ID3D11RenderTargetView   *m_bloomDownRtv[kBloomMips] = {};
 	ID3D11ShaderResourceView *m_bloomDownSrv[kBloomMips] = {};

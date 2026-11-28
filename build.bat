@@ -39,22 +39,29 @@ if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x
 "%MD_FXC%" /nologo /WX /O3 /T ps_2_0 /E main /Vn kPlayerMaterialPS /Fh build\obj\player_material_bc.h src\gfx\shaders\player_material.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E main /Vn kRoadPuddlesPS /Fh build\obj\road_puddles_bc.h src\gfx\shaders\road_puddles.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E main /Vn kAoReusePS /Fh build\obj\ao_reuse_bc.h src\gfx\shaders\ao_reuse.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E main /Vn kDepthPyramidCS /Fh build\obj\depth_pyramid_cs_bc.h src\gfx\shaders\depth_pyramid_cs.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E main /Vn kWorldLightingPS /Fh build\obj\world_lighting_bc.h src\gfx\shaders\world_lighting.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_ffp_3d /Vn kFfp3dVS /Fh build\obj\ffp_3d_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_ffp_3d_inst /Vn kFfp3dInstVS /Fh build\obj\ffp_3d_inst_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_ffp_2d /Vn kFfp2dVS /Fh build\obj\ffp_2d_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_ffp_2d_batch /Vn kFfp2dBatchVS /Fh build\obj\ffp_2d_batch_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_ffp /Vn kFfpPS /Fh build\obj\ffp_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_ffp_1tex_fast /Vn kFfp1TexFastPS /Fh build\obj\ffp_1tex_fast_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_ffp_1tex_fog_at /Vn kFfp1TexFogAtPS /Fh build\obj\ffp_1tex_fog_at_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_ffp_notex /Vn kFfpNoTexPS /Fh build\obj\ffp_notex_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_ffp_2d_batch /Vn kFfp2dBatchPS /Fh build\obj\ffp_2d_batch_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_blit /Vn kUtilBlitVS /Fh build\obj\util_blit_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_blit /Vn kUtilBlitPS /Fh build\obj\util_blit_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_simple_blit /Vn kSimpleBlitPS /Fh build\obj\simple_blit_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_clear /Vn kUtilClearVS /Fh build\obj\util_clear_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_clear /Vn kUtilClearPS /Fh build\obj\util_clear_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 
-cl /nologo /MP /c /O2 /Z7 /MT /EHsc /W4 /WX- /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX /Isrc /Ibuild\obj /Fobuild\obj\ ^
+cl /nologo /MP /c /O2 /GL /Gw /arch:SSE2 /fp:fast /Z7 /MT /EHsc /W4 /WX- /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX /Isrc /Ibuild\obj /Fobuild\obj\ ^
 	src\main.cpp src\core\*.cpp src\gfx\*.cpp src\gfx\d3d11_backend\*.cpp || exit /b 1
 
 rc /nologo /fo build\obj\sky_layers.res src\gfx\sky_layers.rc || exit /b 1
 
-link /nologo /DLL /DEBUG:FULL /INCREMENTAL:NO /OPT:REF /OPT:ICF "/PDB:build\ModernDisplay.pdb" "/OUT:build\ModernDisplay.asi" build\obj\*.obj build\obj\sky_layers.res ^
+link /nologo /DLL /LTCG /DEBUG:FULL /INCREMENTAL:NO /OPT:REF /OPT:ICF "/PDB:build\ModernDisplay.pdb" "/OUT:build\ModernDisplay.asi" build\obj\*.obj build\obj\sky_layers.res ^
 	user32.lib kernel32.lib ole32.lib windowscodecs.lib d3d11.lib dxgi.lib dxguid.lib || exit /b 1
 
 echo OK: "build\ModernDisplay.asi"

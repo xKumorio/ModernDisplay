@@ -677,6 +677,7 @@ bool GenerateHlslFromD3D9(const std::vector<ParsedInst> &insts, TranspileState &
                           std::string &hlslOut, TranspiledShader &metaOut)
 {
 	// Pass 1: collect DCLs, DEFs, samplers, outputs, relative addressing
+	uint32_t maxConstF = 0;
 	for (const auto &pi : insts) {
 		if (pi.op == D3DSIO_DEF && !pi.params.empty()) {
 			uint32_t rn = GetRegNum(pi.params[0].tok);
@@ -724,10 +725,24 @@ bool GenerateHlslFromD3D9(const std::vector<ParsedInst> &insts, TranspileState &
 			}
 		}
 
+		uint32_t constSpan = 1u;
+		if (pi.op == D3DSIO_M4x4) constSpan = 4u;
+		else if (pi.op == D3DSIO_M4x3 || pi.op == D3DSIO_M3x3) constSpan = 3u;
+		else if (pi.op == D3DSIO_M3x4) constSpan = 4u;
+		else if (pi.op == D3DSIO_M3x2) constSpan = 2u;
+
 		for (const auto &p : pi.params) {
 			if (p.hasRel) st.usesRelConst = true;
 			uint32_t rt = GetRegType(p.tok);
 			uint32_t rn = GetRegNum(p.tok);
+			if (pi.op != D3DSIO_DEF && (rt == D3DSPR_CONST || rt == D3DSPR_CONST2 || rt == D3DSPR_CONST3 || rt == D3DSPR_CONST4)) {
+				uint32_t regIdx = rn;
+				if (rt == D3DSPR_CONST2) regIdx += 2048u;
+				else if (rt == D3DSPR_CONST3) regIdx += 4096u;
+				else if (rt == D3DSPR_CONST4) regIdx += 6144u;
+				uint32_t endReg = regIdx + constSpan;
+				if (endReg > maxConstF) maxConstF = endReg;
+			}
 			if (!st.isPS && rt == D3DSPR_INPUT && rn < 16 && !st.vInputSeen[rn]) {
 				st.vInputSeen[rn] = true;
 				// Default SM 1.1 fallback semantics if no dcl emitted
@@ -749,6 +764,13 @@ bool GenerateHlslFromD3D9(const std::vector<ParsedInst> &insts, TranspileState &
 
 	metaOut.samplerMask = st.samplerMask;
 	metaOut.usesRelativeConst = st.usesRelConst;
+	if (st.usesRelConst || maxConstF >= 256u) {
+		metaOut.maxConstF = 256u;
+	} else {
+		uint32_t aligned = (maxConstF == 0u) ? 16u : ((maxConstF + 15u) & ~15u);
+		if (aligned > 256u) aligned = 256u;
+		metaOut.maxConstF = aligned;
+	}
 
 	std::string h;
 	h.reserve(8192);

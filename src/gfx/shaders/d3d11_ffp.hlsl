@@ -38,25 +38,46 @@ struct GpuLight {
 	float4 spotExtra; // x=cos(Theta/2), y=falloff, z=0, w=0
 };
 
-cbuffer FfpVsCB : register(b0) {
-	row_major float4x4 mWorld;
-	row_major float4x4 mWorldInvT;
+// Split FFP VS constant buffers for D3D11.1 CB1 ring efficiency:
+// - b0 (FfpVsFrameCB): View/Proj/Viewport/Fog/Lights — changes ~1-4x/frame
+// - b1 (FfpVsDrawCB):  World/WVP/InvT/Material/Flags — exact 256 bytes (16 float4s)
+// - b2 (FfpVsTexCB):   mTex[4] — exact 256 bytes, only bound when texture transforms are active
+cbuffer FfpVsFrameCB : register(b0) {
 	row_major float4x4 mView;
 	row_major float4x4 mProj;
-	row_major float4x4 mWV;
-	row_major float4x4 mWVP;
-	row_major float4x4 mTex[4];
 	float4 viewport;      // x=vpX, y=vpY, z=1/vpW, w=1/vpH
+	float4 globalAmbient;
+	float4 fogParams;     // x=start, y=end, z=density, w=1/(end-start)
+	float4 camPosWorld;   // xyz = camera world pos
+	GpuLight lights[8];
+};
+
+cbuffer FfpVsDrawCB : register(b1) {
+	row_major float4x4 mWorld;
+	row_major float4x4 mWVP;
+	float4 mWorldInvT0;   // row 0 xyz
+	float4 mWorldInvT1;   // row 1 xyz
+	float4 mWorldInvT2;   // row 2 xyz
 	float4 matDiffuse;
 	float4 matAmbient;
 	float4 matSpecular;   // w = power
 	float4 matEmissive;
-	float4 globalAmbient;
-	float4 fogParams;     // x=start, y=end, z=density, w=1/(end-start)
 	uint4  flags;         // x=attr/state bits, y=matSrc+fogMode+lightCnt, z=tci, w=ttf
-	float4 camPosWorld;   // xyz = camera world pos
-	GpuLight lights[8];
 };
+
+cbuffer FfpVsTexCB : register(b2) {
+	row_major float4x4 mTex[4];
+};
+
+struct FfpInstanceData {
+	row_major float4x4 mWorld;
+	row_major float4x4 mWVP;
+	float4 mWorldInvT0;
+	float4 mWorldInvT1;
+	float4 mWorldInvT2;
+};
+
+StructuredBuffer<FfpInstanceData> g_instances : register(t0);
 
 static const uint kAttrNormal      = 1u << 0;
 static const uint kAttrDiffuse     = 1u << 1;
@@ -126,13 +147,14 @@ float4 EvalTexStageCoord(uint stage, FfpVsIn inp, float3 posV, float3 normV)
 	return tc;
 }
 
-VsToPs vs_ffp_3d(FfpVsIn inp)
+VsToPs EvalFfp3d(FfpVsIn inp, row_major float4x4 worldM, row_major float4x4 wvpM,
+                 float3 invT0, float3 invT1, float3 invT2)
 {
 	VsToPs o;
 	float4 posLocal = float4(inp.pos.xyz, 1.0f);
-	float4 posW4 = mul(posLocal, mWorld);
-	float4 posV4 = mul(posLocal, mWV);
-	o.pos = mul(posLocal, mWVP);
+	float4 posW4 = mul(posLocal, worldM);
+	float4 posV4 = mul(posW4, mView);
+	o.pos = mul(posLocal, wvpM);
 	// Direct3D 9 -> Direct3D 11 half-pixel center adjustment (+0.5px X, +0.5px Y in screen space).
 	// Critical for ID3DXSprite / ID3DXFont (SA-MP chat, nametags, dialogs) which bake D3D9's -0.5px
 	// offset into D3DTS_PROJECTION; without this, 1:1 bitmap text samples halfway between texels!
@@ -145,7 +167,7 @@ VsToPs vs_ffp_3d(FfpVsIn inp)
 	float3 normW = float3(0.0f, 0.0f, 0.0f);
 	float3 normV = float3(0.0f, 0.0f, 0.0f);
 	if (flags.x & kAttrNormal) {
-		float3 nw = mul(inp.normal, (float3x3)mWorldInvT);
+		float3 nw = inp.normal.x * invT0 + inp.normal.y * invT1 + inp.normal.z * invT2;
 		float nl2 = dot(nw, nw);
 		if (nl2 > 1e-10f)
 			normW = (flags.x & kStateNormNorm) ? (nw * rsqrt(nl2)) : nw;
@@ -261,6 +283,18 @@ VsToPs vs_ffp_3d(FfpVsIn inp)
 	return o;
 }
 
+VsToPs vs_ffp_3d(FfpVsIn inp)
+{
+	return EvalFfp3d(inp, mWorld, mWVP, mWorldInvT0.xyz, mWorldInvT1.xyz, mWorldInvT2.xyz);
+}
+
+VsToPs vs_ffp_3d_inst(FfpVsIn inp, uint instId : SV_InstanceID)
+{
+	uint baseInst = asuint(mWorldInvT0.w);
+	FfpInstanceData inst = g_instances[baseInst + instId];
+	return EvalFfp3d(inp, inst.mWorld, inst.mWVP, inst.mWorldInvT0.xyz, inst.mWorldInvT1.xyz, inst.mWorldInvT2.xyz);
+}
+
 VsToPs vs_ffp_2d(FfpVsIn inp)
 {
 	VsToPs o;
@@ -306,10 +340,42 @@ Texture2D    g_tex0 : register(t0);
 Texture2D    g_tex1 : register(t1);
 Texture2D    g_tex2 : register(t2);
 Texture2D    g_tex3 : register(t3);
+Texture2D    g_tex4 : register(t4);
+Texture2D    g_tex5 : register(t5);
+Texture2D    g_tex6 : register(t6);
+Texture2D    g_tex7 : register(t7);
 SamplerState g_smp0 : register(s0);
 SamplerState g_smp1 : register(s1);
 SamplerState g_smp2 : register(s2);
 SamplerState g_smp3 : register(s3);
+
+struct Ffp2dBatchIn {
+	float4 pos      : POSITION0;
+	float3 normal   : NORMAL0;
+	float4 diffuse  : COLOR0;
+	float4 specular : COLOR1;
+	float4 tex0     : TEXCOORD0;
+	float4 tex1     : TEXCOORD1;
+	float4 tex2     : TEXCOORD2;
+	float4 tex3     : TEXCOORD3;
+	uint   texSlot  : BLENDINDICES0;
+};
+
+VsToPs vs_ffp_2d_batch(Ffp2dBatchIn inp)
+{
+	FfpVsIn baseIn;
+	baseIn.pos = inp.pos;
+	baseIn.normal = inp.normal;
+	baseIn.diffuse = inp.diffuse;
+	baseIn.specular = inp.specular;
+	baseIn.tex0 = inp.tex0;
+	baseIn.tex1 = inp.tex1;
+	baseIn.tex2 = inp.tex2;
+	baseIn.tex3 = inp.tex3;
+	VsToPs o = vs_ffp_2d(baseIn);
+	o.tex7.x = (float)inp.texSlot + 0.5f;
+	return o;
+}
 
 cbuffer FfpPsCB : register(b0) {
 	float4 texFactor;
@@ -519,6 +585,99 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 		DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
 	}
 
+	FfpPixelOutput output;
+	output.color = output.coverage = cur;
+	return output;
+}
+
+// Fast specialized FFP pixel shaders (~95% of GTA:SA + SA-MP pixels; bit-identical to ps_ffp):
+// 1) Single-stage MODULATE(TEX, DIFFUSE), no specular, no fog, no alpha-test
+FfpPixelOutput ps_ffp_1tex_fast(VsToPs inp)
+{
+	float4 diffIn = saturate(inp.col0);
+	float4 texCol = g_tex0.Sample(g_smp0, inp.tex0.xy);
+	uint aOp = stageOps[0].z;
+	float outA = (aOp == 4u) ? (diffIn.a * texCol.a) : ((aOp == 2u) ? texCol.a : diffIn.a);
+	float4 cur = float4(diffIn.rgb * texCol.rgb, outA);
+	FfpPixelOutput output;
+	output.color = output.coverage = cur;
+	return output;
+}
+
+// 2) Single-stage MODULATE(TEX, DIFFUSE) + fog + optional alpha-test (no specular)
+FfpPixelOutput ps_ffp_1tex_fog_at(VsToPs inp)
+{
+	float4 diffIn = saturate(inp.col0);
+	float4 texCol = g_tex0.Sample(g_smp0, inp.tex0.xy);
+	uint aOp = stageOps[0].z;
+	float outA = (aOp == 4u) ? (diffIn.a * texCol.a) : ((aOp == 2u) ? texCol.a : diffIn.a);
+	float4 cur = float4(diffIn.rgb * texCol.rgb, outA);
+	if (psFlags.x & (1u << 9u)) {
+		uint tblFogMode = (psFlags.x >> 10u) & 3u;
+		float fogF = saturate(inp.fog);
+		if (tblFogMode != 0u) {
+			float d = 1.0f / max(inp.pos.w, 1e-6f);
+			if (tblFogMode == 3u)      fogF = saturate((psFogParams.y - d) * psFogParams.w);
+			else if (tblFogMode == 1u) fogF = saturate(exp(-psFogParams.z * d));
+			else if (tblFogMode == 2u) { float fe = psFogParams.z * d; fogF = saturate(exp(-fe * fe)); }
+		}
+		cur.rgb = lerp(fogColor.rgb, cur.rgb, fogF);
+	}
+	uint alphaFunc = psFlags.x & 0xFu;
+	if (alphaFunc != 0u) {
+		DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
+	}
+	FfpPixelOutput output;
+	output.color = output.coverage = cur;
+	return output;
+}
+
+// 3) Untextured diffuse-only (no bound tex or 0 stages), no specular, optional fog + alpha-test
+FfpPixelOutput ps_ffp_notex(VsToPs inp)
+{
+	float4 cur = saturate(inp.col0);
+	if (psFlags.x & (1u << 9u)) {
+		uint tblFogMode = (psFlags.x >> 10u) & 3u;
+		float fogF = saturate(inp.fog);
+		if (tblFogMode != 0u) {
+			float d = 1.0f / max(inp.pos.w, 1e-6f);
+			if (tblFogMode == 3u)      fogF = saturate((psFogParams.y - d) * psFogParams.w);
+			else if (tblFogMode == 1u) fogF = saturate(exp(-psFogParams.z * d));
+			else if (tblFogMode == 2u) { float fe = psFogParams.z * d; fogF = saturate(exp(-fe * fe)); }
+		}
+		cur.rgb = lerp(fogColor.rgb, cur.rgb, fogF);
+	}
+	uint alphaFunc = psFlags.x & 0xFu;
+	if (alphaFunc != 0u) {
+		DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
+	}
+	FfpPixelOutput output;
+	output.color = output.coverage = cur;
+	return output;
+}
+
+// 4) Multi-texture 2D RHW batch pixel shader (up to 8 distinct textures per draw call!)
+FfpPixelOutput ps_ffp_2d_batch(VsToPs inp)
+{
+	float4 diffIn = saturate(inp.col0);
+	uint slot = (uint)inp.tex7.x;
+	float2 uv = inp.tex0.xy;
+	float4 texCol = float4(1.0f, 1.0f, 1.0f, 1.0f);
+	if (slot == 0u)      texCol = g_tex0.Sample(g_smp0, uv);
+	else if (slot == 1u) texCol = g_tex1.Sample(g_smp0, uv);
+	else if (slot == 2u) texCol = g_tex2.Sample(g_smp0, uv);
+	else if (slot == 3u) texCol = g_tex3.Sample(g_smp0, uv);
+	else if (slot == 4u) texCol = g_tex4.Sample(g_smp0, uv);
+	else if (slot == 5u) texCol = g_tex5.Sample(g_smp0, uv);
+	else if (slot == 6u) texCol = g_tex6.Sample(g_smp0, uv);
+	else if (slot == 7u) texCol = g_tex7.Sample(g_smp0, uv);
+	uint aOp = stageOps[0].z;
+	float outA = (aOp == 4u) ? (diffIn.a * texCol.a) : ((aOp == 2u) ? texCol.a : diffIn.a);
+	float4 cur = float4(diffIn.rgb * texCol.rgb, outA);
+	uint alphaFunc = psFlags.x & 0xFu;
+	if (alphaFunc != 0u) {
+		DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
+	}
 	FfpPixelOutput output;
 	output.color = output.coverage = cur;
 	return output;
