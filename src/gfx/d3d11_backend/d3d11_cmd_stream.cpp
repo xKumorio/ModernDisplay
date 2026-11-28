@@ -701,6 +701,10 @@ void D3D11Executor::Shutdown()
 	m_samplerCache.clear();
 	m_layoutCache.clear();
 
+	SafeRel(m_stretchTmpRtv);
+	SafeRel(m_stretchTmpTex);
+	m_stretchTmpW = m_stretchTmpH = 0;
+	m_stretchTmpFmt = DXGI_FORMAT_UNKNOWN;
 	SafeRel(m_utilDsOff);
 	SafeRel(m_utilBlendNone);
 	SafeRel(m_utilBlendAll);
@@ -2740,7 +2744,37 @@ void D3D11Executor::ExecuteStretchRect(ID3D11DeviceContext *ctx, const PayStretc
 		return;
 	}
 
-	if (!p.srcSrv || !p.dstRtv) return;
+	if (!p.srcSrv) return;
+	ID3D11RenderTargetView *useDstRtv = p.dstRtv;
+	bool useTmpDst = false;
+	if (!useDstRtv) {
+		if (!m_dev) return;
+		D3D11_TEXTURE2D_DESC dd = {};
+		p.dstTex->GetDesc(&dd);
+		if (dd.Format == DXGI_FORMAT_BC1_UNORM || dd.Format == DXGI_FORMAT_BC2_UNORM || dd.Format == DXGI_FORMAT_BC3_UNORM)
+			return;
+		if (!m_stretchTmpTex || !m_stretchTmpRtv || m_stretchTmpW != dw || m_stretchTmpH != dh || m_stretchTmpFmt != dd.Format) {
+			SafeRel(m_stretchTmpRtv);
+			SafeRel(m_stretchTmpTex);
+			m_stretchTmpW = m_stretchTmpH = 0;
+			m_stretchTmpFmt = DXGI_FORMAT_UNKNOWN;
+			D3D11_TEXTURE2D_DESC tmpd = {};
+			tmpd.Width = dw; tmpd.Height = dh; tmpd.MipLevels = 1; tmpd.ArraySize = 1;
+			tmpd.Format = dd.Format; tmpd.SampleDesc.Count = 1;
+			tmpd.Usage = D3D11_USAGE_DEFAULT;
+			tmpd.BindFlags = D3D11_BIND_RENDER_TARGET;
+			if (SUCCEEDED(m_dev->CreateTexture2D(&tmpd, nullptr, &m_stretchTmpTex)) && m_stretchTmpTex &&
+			    SUCCEEDED(m_dev->CreateRenderTargetView(m_stretchTmpTex, nullptr, &m_stretchTmpRtv)) && m_stretchTmpRtv) {
+				m_stretchTmpW = dw; m_stretchTmpH = dh; m_stretchTmpFmt = dd.Format;
+			} else {
+				SafeRel(m_stretchTmpRtv);
+				SafeRel(m_stretchTmpTex);
+				return;
+			}
+		}
+		useDstRtv = m_stretchTmpRtv;
+		useTmpDst = true;
+	}
 	ID3D11ShaderResourceView *nullSrvs[16] = {};
 	ctx->PSSetShaderResources(0, 16, nullSrvs);
 	for (int i = 0; i < 16; ++i) { m_boundSrv[i] = nullptr; m_boundSrvTex[i] = nullptr; }
@@ -2748,7 +2782,7 @@ void D3D11Executor::ExecuteStretchRect(ID3D11DeviceContext *ctx, const PayStretc
 	ID3D11Texture2D *tmpCopyTex = nullptr;
 	ID3D11ShaderResourceView *useSrcSrv = p.srcSrv;
 	float sampleMip = (float)p.srcSub;
-	if (p.srcTex == p.dstTex && m_dev) {
+	if (!useTmpDst && p.srcTex == p.dstTex && m_dev) {
 		D3D11_TEXTURE2D_DESC td = {};
 		p.srcTex->GetDesc(&td);
 		D3D11_TEXTURE2D_DESC tmpd = {};
@@ -2768,8 +2802,10 @@ void D3D11Executor::ExecuteStretchRect(ID3D11DeviceContext *ctx, const PayStretc
 		}
 	}
 
-	D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)p.dstW, (float)p.dstH, 0.0f, 1.0f };
-	ctx->OMSetRenderTargets(1, &p.dstRtv, nullptr);
+	const UINT rtW = useTmpDst ? dw : p.dstW;
+	const UINT rtH = useTmpDst ? dh : p.dstH;
+	D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)rtW, (float)rtH, 0.0f, 1.0f };
+	ctx->OMSetRenderTargets(1, &useDstRtv, nullptr);
 	ctx->RSSetViewports(1, &vp);
 	ctx->RSSetState(m_utilRast);
 	ctx->OMSetBlendState(m_utilBlendAll, nullptr, 0xFFFFFFFFu);
@@ -2784,17 +2820,21 @@ void D3D11Executor::ExecuteStretchRect(ID3D11DeviceContext *ctx, const PayStretc
 		auto *cb = (UtilCBData *)ms.pData;
 		float invSW = 1.0f / (float)(p.srcW ? p.srcW : 1u);
 		float invSH = 1.0f / (float)(p.srcH ? p.srcH : 1u);
-		float invDW = 1.0f / (float)(p.dstW ? p.dstW : 1u);
-		float invDH = 1.0f / (float)(p.dstH ? p.dstH : 1u);
 		cb->p0[0] = (float)p.srcRc.left * invSW;
 		cb->p0[1] = (float)p.srcRc.top  * invSH;
 		cb->p0[2] = (float)sw * invSW;
 		cb->p0[3] = (float)sh * invSH;
-		float nx0 = (float)p.dstRc.left * invDW * 2.0f - 1.0f;
-		float nx1 = (float)p.dstRc.right * invDW * 2.0f - 1.0f;
-		float ny0 = 1.0f - (float)p.dstRc.top * invDH * 2.0f;
-		float ny1 = 1.0f - (float)p.dstRc.bottom * invDH * 2.0f;
-		cb->p1[0] = nx0; cb->p1[1] = ny0; cb->p1[2] = nx1 - nx0; cb->p1[3] = ny1 - ny0;
+		if (useTmpDst) {
+			cb->p1[0] = -1.0f; cb->p1[1] = 1.0f; cb->p1[2] = 2.0f; cb->p1[3] = -2.0f;
+		} else {
+			float invDW = 1.0f / (float)(p.dstW ? p.dstW : 1u);
+			float invDH = 1.0f / (float)(p.dstH ? p.dstH : 1u);
+			float nx0 = (float)p.dstRc.left * invDW * 2.0f - 1.0f;
+			float nx1 = (float)p.dstRc.right * invDW * 2.0f - 1.0f;
+			float ny0 = 1.0f - (float)p.dstRc.top * invDH * 2.0f;
+			float ny1 = 1.0f - (float)p.dstRc.bottom * invDH * 2.0f;
+			cb->p1[0] = nx0; cb->p1[1] = ny0; cb->p1[2] = nx1 - nx0; cb->p1[3] = ny1 - ny0;
+		}
 		cb->p2[0] = 0.0f; cb->p2[1] = sampleMip; cb->p2[2] = 0.0f; cb->p2[3] = 0.0f;
 		ctx->Unmap(m_utilCB, 0);
 	}
@@ -2807,6 +2847,10 @@ void D3D11Executor::ExecuteStretchRect(ID3D11DeviceContext *ctx, const PayStretc
 	ctx->PSSetShaderResources(0, 1, nullSrvs);
 	if (useSrcSrv != p.srcSrv && useSrcSrv) useSrcSrv->Release();
 	SafeRel(tmpCopyTex);
+
+	if (useTmpDst && m_stretchTmpTex) {
+		ctx->CopySubresourceRegion(p.dstTex, p.dstSub, (UINT)p.dstRc.left, (UINT)p.dstRc.top, 0, m_stretchTmpTex, 0, nullptr);
+	}
 
 	BindReplayTargets(ctx);
 	ctx->RSSetViewports(1, &m_repVp);

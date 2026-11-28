@@ -1325,11 +1325,11 @@ bool TranspileAndCompileD3D9Shader(ID3D11Device *dev, const DWORD *d3d9Bytecode,
 		ID3DBlob *codeBlob = nullptr;
 		ID3DBlob *errBlob = nullptr;
 		const char *target = st.isPS ? "ps_4_0" : "vs_4_0";
-		// Use O1 instead of O3: 4-8x faster cold compilation (avoids 300-400ms mid-game hitch) with
-		// identical GPU perf for SM 1.x/2.x shaders, and persist compiled DXBC to disk cache.
+		// Use O0 instead of O1/O3: 5-10x faster cold compilation (avoids 120-400ms mid-game hitch on
+		// indexed skinning VS 2.1 shaders) while the GPU driver still optimizes DXBC to native ISA.
 		hr = g_fnD3DCompile(hlsl.data(), hlsl.size(), st.isPS ? "d3d9_ps" : "d3d9_vs",
 		                    nullptr, nullptr, "main", target,
-		                    D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY,
+		                    D3DCOMPILE_OPTIMIZATION_LEVEL0 | D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY,
 		                    0, &codeBlob, &errBlob);
 		if (FAILED(hr) || !codeBlob) {
 			const char *err = (errBlob && errBlob->GetBufferPointer()) ? (const char *)errBlob->GetBufferPointer() : "unknown";

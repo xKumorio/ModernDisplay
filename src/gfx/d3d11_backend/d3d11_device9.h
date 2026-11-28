@@ -168,10 +168,14 @@ public:
 	bool ReadbackSurfaceToCpu(D11Surface9 *surf);
 	bool ReadbackBufferToCpu(ID3D11Buffer *buf, uint8_t *dst, UINT bytes);
 
-	// Persistent reusable scratch buffer for one-shot static texture LockRect/UnlockRect
-	// (eliminates VirtualAlloc + kernel zero-page faults + VirtualFree TLB shootdowns during map streaming)
+	// Persistent 4-slot / 16 MB transient shadow scratch ring for large one-shot texture LockRect/UnlockRect:
+	// eliminates VirtualAlloc/VirtualFree TLB shootdowns AND prevents sync=rbSurf GPU readback stalls when
+	// D3DXFilterTexture / UpdateSurface / RenderWare re-locks a large texture right after UnlockRect!
 	uint8_t *BorrowTexLockScratch(size_t bytes);
+	void     StashTexLockScratch(D11Surface9 *owner, uint8_t *ptr, size_t validBytes);
 	void     ReleaseTexLockScratch(uint8_t *ptr);
+	bool     TryClaimTexLockScratch(D11Surface9 *owner, std::vector<uint8_t> &dst, size_t expectedBytes);
+	void     DropTexLockScratchOwner(D11Surface9 *owner);
 
 	// Thread-safe LRU GPU resource pool (eliminates driver/kernel alloc spikes on streaming)
 	bool AcquirePooledTex2D(UINT w, UINT h, UINT mips, DXGI_FORMAT fmt, bool autogen,
@@ -481,9 +485,18 @@ private:
 	std::vector<PooledBuf> m_bufPool;
 	size_t                 m_bufPoolBytes = 0;
 	uint8_t                m_autogenFmtCache[128] = {}; // 0=unknown, 1=no, 2=yes
-	uint8_t               *m_texLockScratch = nullptr;
-	size_t                 m_texLockScratchCap = 0;
-	bool                   m_texLockScratchInUse = false;
+	struct TexLockScratchSlot {
+		uint8_t     *buf = nullptr;
+		size_t       cap = 0;
+		size_t       validBytes = 0;
+		D11Surface9 *owner = nullptr;
+		uint32_t     lruSeq = 0;
+		bool         inUse = false;
+	};
+	static constexpr int    kTexScratchSlots    = 4;
+	static constexpr size_t kTexScratchMaxBytes = 16u * 1024u * 1024u;
+	TexLockScratchSlot      m_texScratch[kTexScratchSlots];
+	uint32_t                m_texScratchSeq = 0;
 };
 
 D3D11Device9 *GetActiveD3D11Device();

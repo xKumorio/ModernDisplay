@@ -873,6 +873,11 @@ private:
 	bool                      m_dummyBound = false;
 	std::vector<uint16_t>     m_fanScratch16;
 	std::vector<uint32_t>     m_fanScratch32;
+	ID3D11Texture2D          *m_stretchTmpTex = nullptr;
+	ID3D11RenderTargetView   *m_stretchTmpRtv = nullptr;
+	UINT                      m_stretchTmpW = 0;
+	UINT                      m_stretchTmpH = 0;
+	DXGI_FORMAT               m_stretchTmpFmt = DXGI_FORMAT_UNKNOWN;
 };
 
 } // namespace d11

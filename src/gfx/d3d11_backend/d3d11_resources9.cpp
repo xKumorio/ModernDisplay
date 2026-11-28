@@ -467,7 +467,7 @@ D11Surface9::D11Surface9(D3D11Device9 *dev, IUnknown *ownerContainer, ID3D11Text
                          bool isMainBB, bool isMainDS)
 	: m_dev(dev), m_owner(ownerContainer), m_tex(d3dTex), m_rtv(rtv), m_dsv(dsv), m_srv(srv),
 	  m_subresource(subresource), m_desc(desc), m_needsCpuConv(needsCpuConv),
-	  m_isMainBB(isMainBB), m_isMainDS(isMainDS)
+	  m_isMainBB(isMainBB), m_isMainDS(isMainDS), m_gpuWritten(isMainBB)
 {
 	if (m_tex && !isMainBB && !isMainDS) m_tex->AddRef();
 	if (m_rtv && !isMainBB && !isMainDS) m_rtv->AddRef();
@@ -477,10 +477,12 @@ D11Surface9::D11Surface9(D3D11Device9 *dev, IUnknown *ownerContainer, ID3D11Text
 
 D11Surface9::~D11Surface9()
 {
-	if (m_borrowedBuf && m_dev && m_dev == GetActiveD3D11Device()) {
-		m_dev->ReleaseTexLockScratch(m_borrowedBuf);
+	if (m_dev && m_dev == GetActiveD3D11Device()) {
+		if (m_borrowedBuf) m_dev->ReleaseTexLockScratch(m_borrowedBuf);
+		m_dev->DropTexLockScratchOwner(this);
 	}
 	m_borrowedBuf = nullptr;
+	m_borrowedBytes = 0;
 	if (m_dc) {
 		DeleteDC(m_dc);
 		if (m_dcBmp) DeleteObject(m_dcBmp);
@@ -492,6 +494,13 @@ D11Surface9::~D11Surface9()
 		SafeRel(m_rtv);
 		SafeRel(m_tex);
 	}
+}
+
+void D11Surface9::MarkGpuWritten()
+{
+	m_gpuWritten = true;
+	if (m_dev && m_dev == GetActiveD3D11Device())
+		m_dev->DropTexLockScratchOwner(this);
 }
 
 void D11Surface9::UpdateMainTargets(ID3D11Texture2D *tex, ID3D11RenderTargetView *rtv,
@@ -513,6 +522,7 @@ void D11Surface9::UpdateMainTargets(ID3D11Texture2D *tex, ID3D11RenderTargetView
 	m_srv = srv;
 	m_desc.Width = w;
 	m_desc.Height = h;
+	m_gpuWritten = m_isMainBB;
 }
 
 HRESULT STDMETHODCALLTYPE D11Surface9::QueryInterface(REFIID riid, void **ppvObj)
@@ -607,11 +617,16 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 
 	const bool isRT = m_isMainBB || ((m_desc.Usage & D3DUSAGE_RENDERTARGET) != 0);
 	const FormatInfo fi = GetFormatInfo(m_desc.Format, false, m_desc.Width, m_desc.Height);
+	const UINT pitch = CalcMipRowPitch(m_desc.Format, m_desc.Width);
+	const UINT bytes = CalcMipSliceSize(m_desc.Format, m_desc.Width, m_desc.Height);
+	const size_t keepLimit = fi.isBlockCompressed ? 262144u : (2u * 1024u * 1024u);
 
-	// Fast path for one-shot static texture streaming loads: borrow a persistent uninitialized
-	// scratch buffer on D3D11Device9 instead of VirtualAlloc + zero-fill + VirtualFree TLB shootdowns!
+	// Fast path ONLY for large one-shot static textures whose CPU shadow would be discarded on UnlockRect
+	// (bytes > keepLimit). Surfaces <= keepLimit (ID3DXFont atlases, SA-MP material texts, car plates, UI,
+	// small DXT mips) stay resident in m_cpuBuf so subsequent locks NEVER trigger sync=rbSurf GPU readbacks!
 	const bool canBorrowScratch =
-		!hadCpuBuf && !m_uploadedOnce && !pRect && !m_keepCpuShadow && !isRT &&
+		!hadCpuBuf && !m_uploadedOnce && !m_gpuWritten && !pRect && !m_keepCpuShadow && !isRT &&
+		bytes > keepLimit &&
 		!(Flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE)) &&
 		!(m_desc.Usage & D3DUSAGE_DYNAMIC) &&
 		m_desc.Pool != D3DPOOL_SYSTEMMEM && m_desc.Pool != D3DPOOL_SCRATCH &&
@@ -621,28 +636,43 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 	if (m_borrowedBuf && m_dev) {
 		m_dev->ReleaseTexLockScratch(m_borrowedBuf);
 		m_borrowedBuf = nullptr;
+		m_borrowedBytes = 0;
 	}
 
 	uint8_t *basePtr = nullptr;
 	if (canBorrowScratch) {
-		const UINT pitch = CalcMipRowPitch(m_desc.Format, m_desc.Width);
-		const UINT bytes = CalcMipSliceSize(m_desc.Format, m_desc.Width, m_desc.Height);
 		m_borrowedBuf = m_dev->BorrowTexLockScratch(bytes);
 		if (m_borrowedBuf) {
+			m_borrowedBytes = bytes;
 			m_cpuPitch = (int)pitch;
 			basePtr = m_borrowedBuf;
 		}
 	}
 	if (!basePtr) {
-		EnsureCpuBuf();
-		if (m_cpuBuf.empty()) return D3DERR_INVALIDCALL;
-		basePtr = m_cpuBuf.data();
-		// Read back from GPU for render targets / backbuffer, or whenever a previously uploaded surface
-		// whose CPU shadow was freed is re-locked without D3DLOCK_DISCARD (D3D9 preserves prior pixels!).
-		const bool needGpuRestore = !hadCpuBuf && m_uploadedOnce && !(Flags & D3DLOCK_DISCARD);
-		if (m_dev && m_tex && (isRT || needGpuRestore)) {
-			m_dev->ReadbackSurfaceToCpu(this);
+		const bool fullDiscard = !pRect && ((Flags & D3DLOCK_DISCARD) != 0);
+		bool recoveredFromScratch = false;
+		if (!hadCpuBuf && m_uploadedOnce && !m_gpuWritten && !(Flags & D3DLOCK_DISCARD) &&
+		    m_dev && m_dev->TryClaimTexLockScratch(this, m_cpuBuf, bytes)) {
+			m_cpuPitch = (int)pitch;
+			recoveredFromScratch = true;
 		}
+		if (!recoveredFromScratch) {
+			if ((Flags & D3DLOCK_DISCARD) && m_dev)
+				m_dev->DropTexLockScratchOwner(this);
+			EnsureCpuBuf();
+			if (m_cpuBuf.empty()) return D3DERR_INVALIDCALL;
+			// Read back from GPU ONLY when the surface was actually written on GPU (RT render/Clear/StretchRect)
+			// or when a previously uploaded surface whose CPU shadow was dropped is re-locked without DISCARD.
+			const bool needGpuRestore = !hadCpuBuf && m_uploadedOnce && !(Flags & D3DLOCK_DISCARD);
+			const bool needGpuReadback = (m_gpuWritten && !fullDiscard) || needGpuRestore;
+			if (m_dev && m_tex && needGpuReadback) {
+				m_dev->ReadbackSurfaceToCpu(this);
+				m_gpuWritten = false;
+			} else if (fullDiscard) {
+				m_gpuWritten = false;
+			}
+		}
+		basePtr = m_cpuBuf.data();
 	}
 
 	m_isLocked = true;
@@ -692,7 +722,9 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 	if (!m_isLocked) return S_OK;
 	m_isLocked = false;
 	uint8_t *borrowed = m_borrowedBuf;
+	const size_t borrowedBytes = m_borrowedBytes;
 	m_borrowedBuf = nullptr;
+	m_borrowedBytes = 0;
 	auto releaseBorrowed = [&]() {
 		if (borrowed && m_dev) m_dev->ReleaseTexLockScratch(borrowed);
 		borrowed = nullptr;
@@ -784,8 +816,16 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 			}
 		}
 	}
-	releaseBorrowed();
+	if (borrowed && m_dev) {
+		// Stash large surface pixels in our bounded 16 MB transient shadow cache so immediate
+		// D3DXFilterTexture / UpdateSurface / RenderWare re-locks hit in 0 ms with ZERO rbSurf stalls!
+		m_dev->StashTexLockScratch(this, borrowed, borrowedBytes);
+		borrowed = nullptr;
+	} else {
+		releaseBorrowed();
+	}
 	m_uploadedOnce = true;
+	m_gpuWritten = false;
 	// Release CPU shadow copy for large one-shot static GPU textures right after queuing upload
 	// (saves ~1-2 GB of 32-bit virtual address space in modded GTA:SA / modloader packs).
 	// Keep uncompressed surfaces <=2 MB resident (ID3DXFont glyph atlases, SA-MP material texts, UI)
@@ -803,10 +843,18 @@ HRESULT STDMETHODCALLTYPE D11Surface9::GetDC(HDC *phdc)
 {
 	if (!phdc) return D3DERR_INVALIDCALL;
 	const bool hadCpuBuf = !m_cpuBuf.empty();
+	const UINT bytes = CalcMipSliceSize(m_desc.Format, m_desc.Width, m_desc.Height);
 	m_keepCpuShadow = true;
+	bool recovered = false;
+	if (!hadCpuBuf && m_uploadedOnce && !m_gpuWritten &&
+	    m_dev && m_dev->TryClaimTexLockScratch(this, m_cpuBuf, bytes)) {
+		m_cpuPitch = (int)CalcMipRowPitch(m_desc.Format, m_desc.Width);
+		recovered = true;
+	}
 	EnsureCpuBuf();
-	if (m_dev && m_tex && (m_isMainBB || (m_desc.Usage & D3DUSAGE_RENDERTARGET) || (!hadCpuBuf && m_uploadedOnce))) {
+	if (!recovered && m_dev && m_tex && (m_gpuWritten || (!hadCpuBuf && m_uploadedOnce))) {
 		m_dev->ReadbackSurfaceToCpu(this);
+		m_gpuWritten = false;
 	}
 	if (!m_dc) {
 		BITMAPINFO bmi = {};

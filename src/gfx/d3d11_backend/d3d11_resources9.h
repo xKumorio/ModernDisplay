@@ -140,6 +140,10 @@ public:
 	bool                      IsMainDepth() const { return m_isMainDS; }
 	bool                      NeedsCpuConv() const { return m_needsCpuConv; }
 	bool                      HasUploadedOnce() const { return m_uploadedOnce; }
+	bool                      IsGpuWritten() const { return m_gpuWritten; }
+	bool                      AutogenMips() const { return m_autogenMips; }
+	D11Texture9              *OwnerTex() const { return m_ownerTex; }
+	void                      MarkGpuWritten();
 	std::vector<uint8_t>     &CpuBuf() { return m_cpuBuf; }
 	int                       CpuPitch() const { return m_cpuPitch; }
 	void                      EnsureCpuBuf();
@@ -163,8 +167,10 @@ private:
 	bool                      m_autogenMips = false;
 	bool                      m_uploadedOnce = false;
 	bool                      m_keepCpuShadow = false;
+	bool                      m_gpuWritten = false;
 	std::vector<uint8_t>      m_cpuBuf;
 	uint8_t                  *m_borrowedBuf = nullptr;
+	size_t                    m_borrowedBytes = 0;
 	int                       m_cpuPitch = 0;
 	RECT                      m_lockRect = {};
 	bool                      m_hasLockRect = false;
