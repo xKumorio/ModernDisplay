@@ -156,6 +156,11 @@ void ConfigSave()
 			"english=%d\n\n"
 
 			"[Performance]\n"
+			"; Rendering backend (takes effect on next launch):\n"
+			";   d3d11 - native Direct3D 11 renderer (default, maximum FPS, zero d3d9.dll overhead)\n"
+			";   d3d9  - D3D9Ex -> D3D11 bridge (use if you need NVIDIA Profile Inspector D3D9 AO or legacy D3D9 mods)\n"
+			"backend=%s\n\n"
+
 			"; Hardware input-latency reduction (Universal Low-Latency Suite - works on all GPUs).\n"
 			"; On NVIDIA automatically uses native NVIDIA Reflex (nvapi.dll).\n"
 			"; On AMD Radeon and Intel Arc/UHD/Xe automatically enables Universal DX11 Low-Latency (ULL-DX11):\n"
@@ -403,6 +408,7 @@ void ConfigSave()
 			";   0 - disabled (raw Win32 coordinates)\n"
 			"window_ui_fix=%d\n",
 			1,
+			RenderBackendName(g_cfg.backend),
 			ReflexModeName(g_cfg.reflex),
 			g_cfg.asyncPresent ? 1 : 0,
 			g_cfg.vsync ? 1 : 0,
@@ -468,6 +474,11 @@ void ConfigSave()
 		"english=%d\n\n"
 
 		"[Performance]\n"
+		"; Графический бэкенд (вступает в силу при следующем запуске игры):\n"
+		";   d3d11 — нативный рендер Direct3D 11 (по умолчанию, максимум FPS, 0 вызовов в d3d9.dll)\n"
+		";   d3d9  — мост D3D9Ex -> D3D11 (включи, если нужен Ambient Occlusion из NVIDIA Profile Inspector или старые D3D9-моды)\n"
+		"backend=%s\n\n"
+
 		"; Аппаратное снижение задержки ввода (Universal Low-Latency Suite — работает на всех GPU).\n"
 		"; На NVIDIA автоматически использует родной NVIDIA Reflex (nvapi.dll).\n"
 		"; На AMD Radeon и Intel Arc/UHD/Xe автоматически включает Universal DX11 Low-Latency (ULL-DX11):\n"
@@ -715,6 +726,7 @@ void ConfigSave()
 		";   0 — выключена (нативные Win32-координаты без коррекции)\n"
 		"window_ui_fix=%d\n",
 		0,
+		RenderBackendName(g_cfg.backend),
 		ReflexModeName(g_cfg.reflex),
 		g_cfg.asyncPresent ? 1 : 0,
 		g_cfg.vsync ? 1 : 0,
@@ -787,7 +799,7 @@ void ConfigLoad()
 
 	char line[256];
 	bool firstLine = true;
-	bool hasLang = false, sawRuComments = false, sawEnComments = false;
+	bool hasLang = false, hasBackend = false, sawRuComments = false, sawEnComments = false;
 	bool hasStateCache = false, hasSmartManaged = false, hasAsyncShot = false, hasWinUiFix = false, hasLegacyKey = false;
 	bool hasAo = false, hasAa = false, hasAf = false, hasDeband = false, hasScale = false;
 	bool hasSsr = false, hasGi = false, hasRainFx = false, hasRainLighting = false, hasBloom = false, hasFog = false, hasTonemap = false, hasClarity = false;
@@ -826,8 +838,11 @@ void ConfigLoad()
 			g_cfg.english = (atoi(v) != 0);
 			hasLang = true;
 		} else if (_stricmp(k, "backend") == 0 || _stricmp(k, "renderer") == 0) {
-			g_cfg.backend = RenderBackend::D3D11;
-			hasLegacyKey = true;
+			if (_stricmp(v, "d3d9") == 0 || _stricmp(v, "dx9") == 0 || strcmp(v, "0") == 0)
+				g_cfg.backend = RenderBackend::D3D9;
+			else
+				g_cfg.backend = RenderBackend::D3D11;
+			hasBackend = true;
 		} else if (_stricmp(k, "reflex") == 0 || _stricmp(k, "low_latency") == 0) {
 			if (_stricmp(v, "off") == 0 || strcmp(v, "0") == 0)       g_cfg.reflex = ReflexMode::Off;
 			else if (_stricmp(v, "on") == 0 || strcmp(v, "1") == 0)  g_cfg.reflex = ReflexMode::On;
@@ -996,8 +1011,7 @@ void ConfigLoad()
 	// Auto-upgrade older INIs or rewrite comments when language changed
 	bool langMismatch = (g_cfg.english && !sawEnComments) || (!g_cfg.english && !sawRuComments);
 	if (!hasRainLighting) g_cfg.rainLighting = g_cfg.rainFx;
-	g_cfg.backend = RenderBackend::D3D11;
-	if (!hasLang || langMismatch || !hasStateCache || !hasSmartManaged || !hasAsyncShot || !hasWinUiFix || hasLegacyKey ||
+	if (!hasLang || !hasBackend || langMismatch || !hasStateCache || !hasSmartManaged || !hasAsyncShot || !hasWinUiFix || hasLegacyKey ||
 	    !hasAo || !hasAa || !hasAf || !hasDeband || !hasScale ||
 	    !hasSsr || !hasGi || !hasRainFx || !hasRainLighting || !hasBloom || !hasFog || !hasTonemap || !hasClarity ||
 	    !hasSunShadows || !hasPbrRelief || !hasSkyClouds || !hasDynLights)

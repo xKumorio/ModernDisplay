@@ -747,9 +747,24 @@ void __cdecl CmdModernDisplay(const char *params)
 			? "{FF6EC7}<" MD_NAME "> {FFFFFF}Language: {A8FFB0}English {CCCCCC}(ModernDisplay.ini rewritten)"
 			: "{FF6EC7}<" MD_NAME "> {FFFFFF}Язык: {A8FFB0}Русский {CCCCCC}(ModernDisplay.ini перезаписан)");
 	} else if (_stricmp(cmd, "backend") == 0 || _stricmp(cmd, "renderer") == 0) {
-		g_cfg.backend = RenderBackend::D3D11;
-		ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Рендер-бэкенд: {A8FFB0}Native DirectX 11 {CCCCCC}(всегда активен)",
-		             "{FF6EC7}<" MD_NAME "> {FFFFFF}Render Backend: {A8FFB0}Native DirectX 11 {CCCCCC}(always enabled)"));
+		if (_stricmp(arg, "d3d9") == 0 || _stricmp(arg, "dx9") == 0 || strcmp(arg, "0") == 0) {
+			g_cfg.backend = RenderBackend::D3D9;
+			ConfigSave();
+			ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Рендер-бэкенд: {A8FFB0}D3D9Ex -> D3D11 {CCCCCC}(перезапусти игру; нужен для NVIDIA Inspector AO)",
+			             "{FF6EC7}<" MD_NAME "> {FFFFFF}Render Backend: {A8FFB0}D3D9Ex -> D3D11 {CCCCCC}(restart game; enables NVIDIA Inspector AO)"));
+		} else if (_stricmp(arg, "d3d11") == 0 || _stricmp(arg, "dx11") == 0 || strcmp(arg, "1") == 0) {
+			g_cfg.backend = RenderBackend::D3D11;
+			ConfigSave();
+			ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Рендер-бэкенд: {A8FFB0}Native DirectX 11 {CCCCCC}(перезапусти игру; по умолчанию, макс. FPS)",
+			             "{FF6EC7}<" MD_NAME "> {FFFFFF}Render Backend: {A8FFB0}Native DirectX 11 {CCCCCC}(restart game; default, max FPS)"));
+		} else {
+			char msg[256];
+			snprintf(msg, sizeof(msg),
+			         MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Текущий бэкенд: {A8FFB0}%s {CCCCCC}(/md backend d3d11 | d3d9)",
+			              "{FF6EC7}<" MD_NAME "> {FFFFFF}Current backend: {A8FFB0}%s {CCCCCC}(/md backend d3d11 | d3d9)"),
+			         RenderBackendName(g_cfg.backend));
+			ChatMsg(msg);
+		}
 	} else if (_stricmp(cmd, "esport") == 0 || _stricmp(cmd, "comp") == 0 || _stricmp(cmd, "fast") == 0 || _stricmp(cmd, "smooth") == 0) {
 		const bool maxMinLat = (_stricmp(arg, "max") == 0 || _stricmp(arg, "min") == 0 || _stricmp(arg, "off") == 0);
 		g_cfg.reflex       = ReflexMode::Boost;

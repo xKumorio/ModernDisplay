@@ -22,7 +22,7 @@ enum class RenderBackend : int {
 
 struct DisplayConfig {
 	bool          english         = false; // [Language] 0 = Russian, 1 = English (rewrites INI comments on launch)
-	RenderBackend backend         = RenderBackend::D3D11; // Always Native D3D11 renderer
+	RenderBackend backend         = RenderBackend::D3D11; // d3d11 (default, fastest) or d3d9 (NVIDIA Inspector AO / D3D9 mods)
 	ReflexMode    reflex          = ReflexMode::Boost;
 	bool        asyncPresent    = true;
 	bool        vsync           = false;
@@ -59,7 +59,7 @@ struct DisplayConfig {
 	float       vibrance        = 0.0f;
 	int         anisotropy      = 0;    // 0, 2, 4, 8, 16 (forced D3D9 AF)
 	bool        deband          = false;// Sky/fog debanding + triangular dithering
-	bool        output10Bit     = true; // 10-bit R10G10B10A2_UNORM swapchain when supported
+	bool        output10Bit     = false; // 10-bit R10G10B10A2_UNORM swapchain when supported
 	char        lutName[128]    = {};   // Optional .cube 3D LUT file in ModernDisplay/luts
 	float       renderScale     = 1.0f; // 1.00..2.00 SSAA internal supersampling + Catmull-Rom downscale
 	ScalingMode scaling         = ScalingMode::Stretch;
