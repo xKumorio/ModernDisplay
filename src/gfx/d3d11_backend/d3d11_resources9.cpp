@@ -637,6 +637,23 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 	return S_OK;
 }
 
+// Reusable uninitialized scratch buffer for UnlockRect packing/conversion on the game thread
+// (avoids per-UnlockRect heap malloc + zero-fill + free spikes during SA-MP font/texture bursts).
+static uint8_t *GetUnlockScratch(size_t needBytes)
+{
+	static uint8_t *s_buf = nullptr;
+	static size_t   s_cap = 0;
+	if (needBytes > s_cap) {
+		size_t newCap = s_cap ? s_cap : (256u * 1024u);
+		while (newCap < needBytes) newCap *= 2u;
+		uint8_t *p = (uint8_t *)realloc(s_buf, newCap);
+		if (!p) return nullptr;
+		s_buf = p;
+		s_cap = newCap;
+	}
+	return s_buf;
+}
+
 HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 {
 	if (!m_isLocked) return S_OK;
@@ -658,11 +675,13 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 		const UINT rw = (UINT)(rc.right - rc.left);
 		const UINT rh = (UINT)(rc.bottom - rc.top);
 		const bool fullSub = (rc.left == 0 && rc.top == 0 && rw == m_desc.Width && rh == m_desc.Height);
-		std::vector<uint8_t> conv((size_t)rw * rh * 4u);
-		const uint8_t *srcBase = m_cpuBuf.data() + (size_t)rc.top * (size_t)m_cpuPitch + (size_t)rc.left * fi.bytesPerPixel;
-		ConvertSurfaceRectToBgra8(m_desc.Format, srcBase, m_cpuPitch, conv.data(), (int)(rw * 4u), rw, rh);
-		m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, (UINT)rc.left, (UINT)rc.top, rw, rh,
-		                         conv.data(), rw * 4u, m_autogenMips && m_subresource == 0, fullSub);
+		uint8_t *conv = GetUnlockScratch((size_t)rw * rh * 4u);
+		if (conv) {
+			const uint8_t *srcBase = m_cpuBuf.data() + (size_t)rc.top * (size_t)m_cpuPitch + (size_t)rc.left * fi.bytesPerPixel;
+			ConvertSurfaceRectToBgra8(m_desc.Format, srcBase, m_cpuPitch, conv, (int)(rw * 4u), rw, rh);
+			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, (UINT)rc.left, (UINT)rc.top, rw, rh,
+			                         conv, rw * 4u, m_autogenMips && m_subresource == 0, fullSub);
+		}
 	} else if (fi.isBlockCompressed) {
 		// Align to 4x4 block boundaries for D3D11 BC UpdateSubresource
 		UINT x0 = ((UINT)rc.left) & ~3u;
@@ -679,13 +698,15 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 		const UINT rowBlocks = bw / 4u;
 		const UINT colBlocks = bh / 4u;
 		const UINT subPitch = rowBlocks * fi.bytesPerPixel;
-		std::vector<uint8_t> packed((size_t)subPitch * colBlocks);
-		for (UINT by = 0; by < colBlocks; ++by) {
-			const uint8_t *srcRow = m_cpuBuf.data() + (size_t)((y0 / 4u) + by) * (size_t)m_cpuPitch + (size_t)(x0 / 4u) * fi.bytesPerPixel;
-			memcpy(packed.data() + (size_t)by * subPitch, srcRow, subPitch);
+		uint8_t *packed = GetUnlockScratch((size_t)subPitch * colBlocks);
+		if (packed) {
+			for (UINT by = 0; by < colBlocks; ++by) {
+				const uint8_t *srcRow = m_cpuBuf.data() + (size_t)((y0 / 4u) + by) * (size_t)m_cpuPitch + (size_t)(x0 / 4u) * fi.bytesPerPixel;
+				memcpy(packed + (size_t)by * subPitch, srcRow, subPitch);
+			}
+			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, x0, y0, bw, bh,
+			                         packed, subPitch, false, fullSub);
 		}
-		m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, x0, y0, bw, bh,
-		                         packed.data(), subPitch, false, fullSub);
 	} else {
 		const UINT rw = (UINT)(rc.right - rc.left);
 		const UINT rh = (UINT)(rc.bottom - rc.top);
@@ -696,21 +717,24 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, 0, (UINT)rc.top, rw, rh,
 			                         srcBase, subPitch, m_autogenMips && m_subresource == 0, fullSub);
 		} else {
-			std::vector<uint8_t> packed((size_t)subPitch * rh);
-			for (UINT y = 0; y < rh; ++y) {
-				const uint8_t *srcRow = m_cpuBuf.data() + (size_t)(rc.top + (LONG)y) * (size_t)m_cpuPitch + (size_t)rc.left * fi.bytesPerPixel;
-				memcpy(packed.data() + (size_t)y * subPitch, srcRow, subPitch);
+			uint8_t *packed = GetUnlockScratch((size_t)subPitch * rh);
+			if (packed) {
+				for (UINT y = 0; y < rh; ++y) {
+					const uint8_t *srcRow = m_cpuBuf.data() + (size_t)(rc.top + (LONG)y) * (size_t)m_cpuPitch + (size_t)rc.left * fi.bytesPerPixel;
+					memcpy(packed + (size_t)y * subPitch, srcRow, subPitch);
+				}
+				m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, (UINT)rc.left, (UINT)rc.top, rw, rh,
+				                         packed, subPitch, m_autogenMips && m_subresource == 0, fullSub);
 			}
-			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, (UINT)rc.left, (UINT)rc.top, rw, rh,
-			                         packed.data(), subPitch, m_autogenMips && m_subresource == 0, fullSub);
 		}
 	}
 	m_uploadedOnce = true;
-	// Release CPU shadow copy for large one-shot static GPU textures (>256 KB) right after queuing upload
+	// Release CPU shadow copy for large one-shot static GPU textures right after queuing upload
 	// (saves ~1-2 GB of 32-bit virtual address space in modded GTA:SA / modloader packs).
-	// Small textures (<=256 KB: fonts, vehicle plates, icons, textdraws) and incrementally updated surfaces
-	// keep m_cpuBuf resident to guarantee zero GPU readback stalls if re-locked later.
-	if (!m_keepCpuShadow && !m_hasLockRect && !m_dc && m_cpuBuf.size() > 262144u &&
+	// Keep uncompressed surfaces <=2 MB resident (ID3DXFont glyph atlases, SA-MP material texts, UI)
+	// to eliminate synchronous GPU readback stalls (sync=rbSurf) when re-locked later.
+	const size_t keepLimit = fi.isBlockCompressed ? 262144u : (2u * 1024u * 1024u);
+	if (!m_keepCpuShadow && !m_hasLockRect && !m_dc && m_cpuBuf.size() > keepLimit &&
 	    !(m_desc.Usage & D3DUSAGE_DYNAMIC) && !(m_desc.Usage & D3DUSAGE_RENDERTARGET) &&
 	    !(m_needsCpuConv && fi.isBlockCompressed)) {
 		std::vector<uint8_t>().swap(m_cpuBuf);

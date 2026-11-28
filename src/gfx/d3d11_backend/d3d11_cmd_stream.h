@@ -61,18 +61,33 @@ public:
 	FrameCmdBuffer()
 	{
 		m_cmds.reserve(512 * 1024);
-		m_arena.reserve(4 * 1024 * 1024);
+		m_arenaCap = 4u * 1024u * 1024u;
+		m_arena = (uint8_t *)malloc(m_arenaCap);
+		if (!m_arena) m_arenaCap = 0;
 		m_retained.reserve(1024);
 	}
+
+	~FrameCmdBuffer()
+	{
+		ReleaseRetained();
+		if (m_arena) { free(m_arena); m_arena = nullptr; }
+		m_arenaBytes = 0;
+		m_arenaCap = 0;
+	}
+
+	FrameCmdBuffer(const FrameCmdBuffer &) = delete;
+	FrameCmdBuffer &operator=(const FrameCmdBuffer &) = delete;
 
 	void Reset(uint32_t newSeq)
 	{
 		ReleaseRetained();
 		m_cmdBytes = 0;
-		m_arena.clear();
-		if (m_arena.capacity() > 32u * 1024u * 1024u) {
-			std::vector<uint8_t>().swap(m_arena);
-			m_arena.reserve(4u * 1024u * 1024u);
+		m_arenaBytes = 0;
+		if (m_arenaCap > 32u * 1024u * 1024u) {
+			free(m_arena);
+			m_arenaCap = 4u * 1024u * 1024u;
+			m_arena = (uint8_t *)malloc(m_arenaCap);
+			if (!m_arena) m_arenaCap = 0;
 		}
 		if (m_cmds.capacity() > 8u * 1024u * 1024u) {
 			std::vector<uint8_t>().swap(m_cmds);
@@ -119,20 +134,41 @@ public:
 		m_retained.push_back({ obj, [](void *p) { static_cast<IUnknown *>(p)->Release(); } });
 	}
 
+	void GrowArena(size_t needBytes)
+	{
+		if (needBytes <= m_arenaCap) return;
+		size_t newCap = m_arenaCap ? m_arenaCap : (4u * 1024u * 1024u);
+		while (newCap < needBytes) newCap *= 2u;
+		uint8_t *p = (uint8_t *)realloc(m_arena, newCap);
+		if (p) {
+			m_arena = p;
+			m_arenaCap = newCap;
+		}
+	}
+
 	uint32_t AllocArena(const void *src, uint32_t bytes)
 	{
-		const uint32_t alignedOff = (uint32_t)((m_arena.size() + 15u) & ~15u);
-		m_arena.resize((size_t)alignedOff + bytes);
-		if (src && bytes > 0)
-			memcpy(m_arena.data() + alignedOff, src, bytes);
+		const uint32_t alignedOff = (uint32_t)((m_arenaBytes + 15u) & ~15u);
+		const size_t end = (size_t)alignedOff + bytes;
+		if (end > m_arenaCap) GrowArena(end);
+		if (end <= m_arenaCap) {
+			m_arenaBytes = end;
+			if (src && bytes > 0)
+				memcpy(m_arena + alignedOff, src, bytes);
+		}
 		return alignedOff;
 	}
 
 	uint8_t *ReserveArena(uint32_t bytes, uint32_t &outOff)
 	{
-		outOff = (uint32_t)((m_arena.size() + 15u) & ~15u);
-		m_arena.resize((size_t)outOff + bytes);
-		return m_arena.data() + outOff;
+		outOff = (uint32_t)((m_arenaBytes + 15u) & ~15u);
+		const size_t end = (size_t)outOff + bytes;
+		if (end > m_arenaCap) GrowArena(end);
+		if (end <= m_arenaCap) {
+			m_arenaBytes = end;
+			return m_arena + outOff;
+		}
+		return nullptr;
 	}
 
 	template <typename T>
@@ -152,14 +188,16 @@ public:
 
 	const uint8_t *CmdData() const { return m_cmds.data(); }
 	size_t         CmdSize() const { return m_cmdBytes; }
-	const uint8_t *ArenaData() const { return m_arena.data(); }
-	size_t         ArenaSize() const { return m_arena.size(); }
+	const uint8_t *ArenaData() const { return m_arena; }
+	size_t         ArenaSize() const { return m_arenaBytes; }
 	bool           Empty() const { return m_cmdBytes == 0; }
 
 private:
 	std::vector<uint8_t>     m_cmds;
 	size_t                   m_cmdBytes = 0;
-	std::vector<uint8_t>     m_arena;
+	uint8_t                 *m_arena = nullptr;
+	size_t                   m_arenaBytes = 0;
+	size_t                   m_arenaCap = 0;
 	std::vector<RetainedRef> m_retained;
 	uint32_t                 m_frameSeq = 1;
 };
