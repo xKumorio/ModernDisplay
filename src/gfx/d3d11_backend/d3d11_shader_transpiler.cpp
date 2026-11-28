@@ -1194,8 +1194,11 @@ bool TranspileAndCompileD3D9Shader(ID3D11Device *dev, const DWORD *d3d9Bytecode,
 
 	std::vector<ParsedInst> insts;
 	TranspileState st = {};
-	if (!ParseD3D9Instructions(d3d9Bytecode, dwordCount, st.isPS, st.majorVer, st.minorVer, insts))
+	if (!ParseD3D9Instructions(d3d9Bytecode, dwordCount, st.isPS, st.majorVer, st.minorVer, insts)) {
+		Log("D3D11Shader: parse failed (ver=0x%08lX, dwords=%u, hash=%016llX)",
+		    (unsigned long)d3d9Bytecode[0], (unsigned)dwordCount, (unsigned long long)hash);
 		return false;
+	}
 
 	TranspiledShader res = {};
 	res.isPixelShader = st.isPS;
@@ -1204,8 +1207,11 @@ bool TranspileAndCompileD3D9Shader(ID3D11Device *dev, const DWORD *d3d9Bytecode,
 	res.hash = hash;
 
 	std::string hlsl;
-	if (!GenerateHlslFromD3D9(insts, st, hlsl, res))
+	if (!GenerateHlslFromD3D9(insts, st, hlsl, res)) {
+		Log("D3D11Shader: HLSL gen failed (%s %u.%u, dwords=%u, hash=%016llX)",
+		    st.isPS ? "PS" : "VS", st.majorVer, st.minorVer, (unsigned)dwordCount, (unsigned long long)hash);
 		return false;
+	}
 
 	ID3DBlob *codeBlob = nullptr;
 	ID3DBlob *errBlob = nullptr;
@@ -1236,6 +1242,12 @@ bool TranspileAndCompileD3D9Shader(ID3D11Device *dev, const DWORD *d3d9Bytecode,
 	if (FAILED(hr)) {
 		Log("D3D11Shader: Create%sShader failed (hr=0x%08lX)", st.isPS ? "Pixel" : "Vertex", hr);
 		return false;
+	}
+
+	static volatile LONG s_loggedShaders = 0;
+	if (InterlockedIncrement(&s_loggedShaders) <= 12) {
+		Log("D3D11Shader: compiled %s %u.%u (dwords=%u, hash=%016llX)",
+		    st.isPS ? "PS" : "VS", st.majorVer, st.minorVer, (unsigned)dwordCount, (unsigned long long)hash);
 	}
 
 	AcquireSRWLockExclusive(&g_cacheLock);

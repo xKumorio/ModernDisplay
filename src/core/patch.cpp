@@ -72,24 +72,25 @@ bool HookHotpatchFn(void *target, void *detour, void **trampolineOut)
 		return true;
 	}
 
-	if (p[0] == 0x8B && p[1] == 0xFF && p[2] == 0x55 && p[3] == 0x8B && p[4] == 0xEC) {
-		BYTE *tramp = (BYTE *)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-		if (!tramp) return false;
-		memcpy(tramp, p, 5);
-		tramp[5] = 0xE9;
-		int32_t back = (int32_t)((uintptr_t)(p + 5) - (uintptr_t)(tramp + 10));
-		memcpy(tramp + 6, &back, 4);
-		FlushInstructionCache(GetCurrentProcess(), tramp, 10);
+	// Already hotpatched (EB F9 + E9 rel32 at p-5): chain cleanly onto existing detour.
+	if (p[0] == 0xEB && p[1] == 0xF9 && p[-5] == 0xE9) {
+		int32_t oldRel = 0;
+		memcpy(&oldRel, p - 4, 4);
+		void *oldTarget = (void *)((uintptr_t)p + oldRel);
+		int32_t newRel = (int32_t)((uintptr_t)detour - (uintptr_t)p);
+		if (!PatchBytes(p - 4, &newRel, 4)) return false;
+		*trampolineOut = oldTarget;
+		return true;
+	}
 
-		BYTE jmp[5];
-		jmp[0] = 0xE9;
-		int32_t rel = (int32_t)((uintptr_t)detour - (uintptr_t)(p + 5));
-		memcpy(jmp + 1, &rel, 4);
-		if (!PatchBytes(p, jmp, 5)) {
-			VirtualFree(tramp, 0, MEM_RELEASE);
-			return false;
-		}
-		*trampolineOut = tramp;
+	// Already detoured (E9 rel32 at p): chain cleanly onto existing detour.
+	if (p[0] == 0xE9) {
+		int32_t oldRel = 0;
+		memcpy(&oldRel, p + 1, 4);
+		void *oldTarget = (void *)((uintptr_t)(p + 5) + oldRel);
+		int32_t newRel = (int32_t)((uintptr_t)detour - (uintptr_t)(p + 5));
+		if (!PatchBytes(p + 1, &newRel, 4)) return false;
+		*trampolineOut = oldTarget;
 		return true;
 	}
 
@@ -105,6 +106,49 @@ bool HookHotpatchFn(void *target, void *detour, void **trampolineOut)
 		memcpy(jmp + 1, &rel, 4);
 		jmp[5] = 0x90;
 		return PatchBytes(p, jmp, 6);
+	}
+
+	// Standard non-hotpatched prologues (including Win10/11 user32!GetClientRect: 8B FF 53 8B DC,
+	// syscall stubs: B8 imm32, and standard frame prologues).
+	size_t copyLen = 0;
+	if (p[0] == 0x8B && p[1] == 0xFF &&
+	    ((p[2] == 0x55 && p[3] == 0x8B && p[4] == 0xEC) ||
+	     (p[2] == 0x53 && p[3] == 0x8B && p[4] == 0xDC))) {
+		copyLen = 5;
+	} else if (p[0] == 0xB8) {
+		copyLen = 5; // mov eax, imm32 (Win10/11 WoW64 syscall stub)
+	} else if (p[0] == 0x6A && p[2] == 0x68) {
+		copyLen = 7; // push imm8; push imm32
+	} else if (p[0] == 0x6A && p[2] == 0xB8) {
+		copyLen = 7; // push imm8; mov eax, imm32
+	} else if (p[0] == 0x55 && p[1] == 0x8B && p[2] == 0xEC) {
+		if (p[3] == 0x83 && (p[4] == 0xEC || p[4] == 0xE4))
+			copyLen = 6;
+		else if (p[3] == 0x6A)
+			copyLen = 5;
+		else if (p[3] >= 0x50 && p[3] <= 0x57 && p[4] >= 0x50 && p[4] <= 0x57)
+			copyLen = 5;
+	}
+	if (copyLen >= 5) {
+		BYTE *tramp = (BYTE *)VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+		if (!tramp) return false;
+		memcpy(tramp, p, copyLen);
+		tramp[copyLen] = 0xE9;
+		int32_t back = (int32_t)((uintptr_t)(p + copyLen) - (uintptr_t)(tramp + copyLen + 5));
+		memcpy(tramp + copyLen + 1, &back, 4);
+		FlushInstructionCache(GetCurrentProcess(), tramp, copyLen + 5);
+
+		BYTE patch[16];
+		memset(patch, 0x90, copyLen);
+		patch[0] = 0xE9;
+		int32_t rel = (int32_t)((uintptr_t)detour - (uintptr_t)(p + 5));
+		memcpy(patch + 1, &rel, 4);
+		if (!PatchBytes(p, patch, copyLen)) {
+			VirtualFree(tramp, 0, MEM_RELEASE);
+			return false;
+		}
+		*trampolineOut = tramp;
+		return true;
 	}
 
 	return false;

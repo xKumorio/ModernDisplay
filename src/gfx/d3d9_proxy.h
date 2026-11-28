@@ -17,6 +17,7 @@ void             SetRawGetClientRectFn(GetClientRect_t fn);
 void             SetRawScreenToClientFn(ScreenToClient_t fn);
 void             SetRawClientToScreenFn(ClientToScreen_t fn);
 HWND             GetActiveGameWindow();
+bool             IsGameFrontendOpen();
 void             PollGameFrontendMouse();
 bool             GetActiveGameSize(UINT &gameW, UINT &gameH);
 bool             NeedsVirtualClientMapping();

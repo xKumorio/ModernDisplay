@@ -902,7 +902,7 @@ void D3D11Device9::ApplyD3DCursor(bool forceIgnorePos)
 
 void STDMETHODCALLTYPE D3D11Device9::SetCursorPosition(int X, int Y, DWORD)
 {
-	if (m_deactivating || IsIconic(m_gameHwnd) || !IsPresentationForeground(m_gameHwnd)) return;
+	if (IsGameFrontendOpen() || m_deactivating || IsIconic(m_gameHwnd) || !IsPresentationForeground(m_gameHwnd)) return;
 	if (m_borderless) {
 		LONG lx = X, ly = Y;
 		if (NeedsVirtualMapping()) MapGameToClient(lx, ly);
@@ -1631,7 +1631,15 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::StretchRect(IDirect3DSurface9 *pSrc, CON
 	FlushUpBatch();
 	D11Surface9 *s = AsD11Surface(pSrc);
 	D11Surface9 *d = AsD11Surface(pDst);
-	if (!s || !d || !s->D3DTex() || !d->D3DTex()) return D3DERR_INVALIDCALL;
+	if (!s || !d || !s->D3DTex() || !d->D3DTex()) {
+		static int s_stretchFailLog = 0;
+		if (s_stretchFailLog < 4) {
+			++s_stretchFailLog;
+			Log("D3D11Backend: StretchRect invalid surface (src=%p/%p dst=%p/%p)",
+			    pSrc, s ? s->D3DTex() : nullptr, pDst, d ? d->D3DTex() : nullptr);
+		}
+		return D3DERR_INVALIDCALL;
+	}
 
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
 	cb.RetainPriv(s);
@@ -2172,6 +2180,10 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::GetVertexDeclaration(IDirect3DVertexDecl
 
 HRESULT STDMETHODCALLTYPE D3D11Device9::SetFVF(DWORD FVF)
 {
+	// Per D3D9 spec (and DXVK): SetFVF(0) is a no-op and must NOT clobber an active VertexDeclaration.
+	// State-saving overlays (ID3DXSprite, SAMPFUNCS, ImGui) call GetVertexDeclaration + GetFVF (which
+	// returns 0 when a VDecl is bound) and then restore SetVertexDeclaration(decl) followed by SetFVF(0).
+	if (FVF == 0) return S_OK;
 	if (m_recordingSB) { m_recSnap.hasFVF = true; m_recSnap.fvf = FVF; m_recSnap.useFvf = true; return S_OK; }
 	if (m_useFvf && m_fvf == FVF) return S_OK;
 	FlushUpBatch();
@@ -2552,11 +2564,11 @@ void D3D11Device9::ApplyStateBlock(const StateSnapshot &sb)
 	if (sb.hasVS) SetVertexShader(sb.vs);
 	if (sb.hasPS) SetPixelShader(sb.ps);
 	if (sb.hasVDecl && sb.hasFVF) {
-		if (sb.useFvf) SetFVF(sb.fvf);
-		else           SetVertexDeclaration(sb.vdecl);
+		if (sb.useFvf && sb.fvf != 0) SetFVF(sb.fvf);
+		else                          SetVertexDeclaration(sb.vdecl);
 	} else if (sb.hasVDecl) {
 		SetVertexDeclaration(sb.vdecl);
-	} else if (sb.hasFVF && sb.useFvf) {
+	} else if (sb.hasFVF && sb.useFvf && sb.fvf != 0) {
 		SetFVF(sb.fvf);
 	}
 	if (sb.hasIB) SetIndices(sb.ib);

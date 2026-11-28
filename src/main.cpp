@@ -22,6 +22,7 @@ typedef BOOL(WINAPI *ScreenToClient_t)(HWND, LPPOINT);
 typedef BOOL(WINAPI *ClientToScreen_t)(HWND, LPPOINT);
 typedef LRESULT(WINAPI *DispatchMessageA_t)(const MSG *);
 typedef LRESULT(WINAPI *DispatchMessageW_t)(const MSG *);
+typedef int(WINAPI *MultiByteToWideChar_t)(UINT, DWORD, LPCCH, int, LPWSTR, int);
 
 static bool IsWindows10OrNewer()
 {
@@ -46,6 +47,7 @@ static ScreenToClient_t    g_origScreenToClient = nullptr;
 static ClientToScreen_t    g_origClientToScreen = nullptr;
 static DispatchMessageA_t  g_origDispatchMessageA = nullptr;
 static DispatchMessageW_t  g_origDispatchMessageW = nullptr;
+static MultiByteToWideChar_t g_origMultiByteToWideChar = nullptr;
 static bool                g_d3d9Hooked = false;
 static bool                g_d3d9Incompatible = false;
 static HMODULE             g_pinnedD3D9 = nullptr;
@@ -178,6 +180,54 @@ static BOOL WINAPI hkClientToScreen(HWND hwnd, LPPOINT lpPoint)
 	return g_origClientToScreen(hwnd, lpPoint);
 }
 
+static bool IsValidUtf8WithHighBytes(const char *s, int len, bool &hasHigh)
+{
+	hasHigh = false;
+	if (!s || len == 0) return true;
+	int i = 0;
+	while (len < 0 ? (s[i] != '\0') : (i < len)) {
+		const unsigned char c = (unsigned char)s[i];
+		if (c < 0x80u) {
+			++i;
+			continue;
+		}
+		hasHigh = true;
+		int need = 0;
+		if ((c & 0xE0u) == 0xC0u) {
+			if (c < 0xC2u) return false; // overlong
+			need = 1;
+		} else if ((c & 0xF0u) == 0xE0u) {
+			need = 2;
+		} else if ((c & 0xF8u) == 0xF0u && c <= 0xF4u) {
+			need = 3;
+		} else {
+			return false;
+		}
+		for (int k = 1; k <= need; ++k) {
+			if (len >= 0 && i + k >= len) return false;
+			const unsigned char cont = (unsigned char)s[i + k];
+			if ((cont & 0xC0u) != 0x80u) return false;
+		}
+		i += need + 1;
+	}
+	return true;
+}
+
+static int WINAPI hkMultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCCH lpMultiByteStr, int cbMultiByte,
+                                        LPWSTR lpWideCharStr, int cchWideChar)
+{
+	if (CodePage == CP_ACP && lpMultiByteStr && cbMultiByte != 0 && !IsSystemModuleCaller(_ReturnAddress())) {
+		bool hasHigh = false;
+		if (!IsValidUtf8WithHighBytes(lpMultiByteStr, cbMultiByte, hasHigh) && hasHigh) {
+			CodePage = 1251u;
+			dwFlags &= ~MB_ERR_INVALID_CHARS;
+		}
+	}
+	return g_origMultiByteToWideChar
+		? g_origMultiByteToWideChar(CodePage, dwFlags, lpMultiByteStr, cbMultiByte, lpWideCharStr, cchWideChar)
+		: 0;
+}
+
 static LRESULT WINAPI hkDispatchMessageA(const MSG *lpMsg)
 {
 	if (lpMsg && IsClientMouseMsg(lpMsg->message) && lpMsg->hwnd == GetActiveGameWindow() && NeedsVirtualClientMapping()) {
@@ -208,12 +258,10 @@ static LRESULT WINAPI hkDispatchMessageW(const MSG *lpMsg)
 	return g_origDispatchMessageW ? g_origDispatchMessageW(lpMsg) : 0;
 }
 
-static bool IsGameFrontendOpen();
-
 static BOOL WINAPI hkSetCursorPos(int x, int y)
 {
 	HWND gw = GetActiveGameWindow();
-	if (gw && (IsGameWindowDeactivating() || IsIconic(gw) || !IsPresentationForeground(gw)))
+	if (gw && (IsGameFrontendOpen() || IsGameWindowDeactivating() || IsIconic(gw) || !IsPresentationForeground(gw)))
 		return TRUE;
 	return g_origSetCursorPos ? g_origSetCursorPos(x, y) : TRUE;
 }
@@ -236,7 +284,7 @@ static BOOL WINAPI hkClipCursor(const RECT *lpRect)
 static DWORD g_origGameProcess = 0;
 static DWORD g_origRenderEffects = 0;
 
-static bool IsGameFrontendOpen()
+bool IsGameFrontendOpen()
 {
 	if (!g_origRenderEffects) return false;
 	__try {
@@ -278,11 +326,14 @@ void ReadRadarBounds(UINT width, UINT height, float (&bounds)[4])
 void PollGameFrontendMouse()
 {
 	static bool wasActive = false;
+	static POINT lastPos = { LONG_MIN, LONG_MIN };
 	HWND window = GetActiveGameWindow();
 	const bool active = IsGameFrontendOpen() && IsPresentationForeground(window) && !IsIconic(window);
-	if (active && !wasActive) {
+	const bool justOpened = active && !wasActive;
+	if (justOpened) {
 		if (g_origClipCursor) g_origClipCursor(nullptr);
 		else ClipCursor(nullptr);
+		lastPos = { LONG_MIN, LONG_MIN };
 	}
 	wasActive = active;
 	if (!active) return;
@@ -294,6 +345,14 @@ void PollGameFrontendMouse()
 	    !(g_origGetClientRect ? g_origGetClientRect(window, &rect) : GetClientRect(window, &rect)) ||
 	    !PtInRect(&rect, pos)) return;
 	if (NeedsVirtualClientMapping()) MapPhysicalClientToGame(pos.x, pos.y);
+
+	// Only write when the Win32 cursor actually moved — when DirectInput owns the mouse,
+	// GetCursorPos() stays stationary and writing it every frame would pin the ESC cursor in place.
+	if (justOpened || (pos.x == lastPos.x && pos.y == lastPos.y)) {
+		lastPos = pos;
+		return;
+	}
+	lastPos = pos;
 
 	// GTA's menu reads these WM_MOUSEMOVE coordinates. SA-MP can consume that message.
 	__try {
@@ -763,6 +822,25 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
 			void *trampDmw = nullptr;
 			if (fnDmw && HookHotpatchFn(fnDmw, (void *)hkDispatchMessageW, &trampDmw))
 				g_origDispatchMessageW = (DispatchMessageW_t)trampDmw;
+
+			if (!g_origGetClientRect || !g_origScreenToClient || !g_origClientToScreen ||
+			    !g_origSetCursorPos || !g_origClipCursor || !g_origDispatchMessageA || !g_origDispatchMessageW) {
+				Log("Hook: partial Win32 hooks (gcr=%d stc=%d cts=%d scp=%d cc=%d dma=%d dmw=%d)",
+				    g_origGetClientRect ? 1 : 0, g_origScreenToClient ? 1 : 0,
+				    g_origClientToScreen ? 1 : 0, g_origSetCursorPos ? 1 : 0,
+				    g_origClipCursor ? 1 : 0, g_origDispatchMessageA ? 1 : 0,
+				    g_origDispatchMessageW ? 1 : 0);
+			}
+		}
+		if (GetACP() == CP_UTF8) {
+			HMODULE kb = GetModuleHandleA("kernelbase.dll");
+			if (!kb) kb = GetModuleHandleA("kernel32.dll");
+			void *fnMb = kb ? (void *)GetProcAddress(kb, "MultiByteToWideChar") : nullptr;
+			void *trampMb = nullptr;
+			if (fnMb && HookHotpatchFn(fnMb, (void *)hkMultiByteToWideChar, &trampMb)) {
+				g_origMultiByteToWideChar = (MultiByteToWideChar_t)trampMb;
+				Log("Compatibility: Windows Beta UTF-8 (ACP=65001) detected - enabled CP1251 fallback for legacy SA-MP/mod strings");
+			}
 		}
 		if (HMODULE existing = GetModuleHandleA("d3d9.dll"))
 			TryHookD3D9(existing);

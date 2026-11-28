@@ -264,8 +264,12 @@ void NvReflex::ApplyDxgiMaxLatency(UINT maxLat)
 			dxgiDev->Release();
 		}
 	}
-	if (m_swapChain2)
-		m_swapChain2->SetMaximumFrameLatency(maxLat);
+	if (m_swapChain2) {
+		// Waitable swapchain latency must be >= 2 so CPU can prepare frame N+1 while GPU renders frame N
+		// without serializing CPU/GPU or stalling on DWM VBlank on Intel/AMD iGPUs.
+		UINT swapLat = (maxLat < 2u) ? 2u : maxLat;
+		m_swapChain2->SetMaximumFrameLatency(swapLat);
+	}
 }
 
 void NvReflex::ReleaseUllQueries()
@@ -380,8 +384,6 @@ int64_t NvReflex::PreInputSync(bool allowSleep)
 			LONG curSeq = InterlockedCompareExchange(&m_presentSeq, 0, 0);
 			if (curSeq != m_lastWaitedSeq) {
 				m_lastWaitedSeq = curSeq;
-				if (m_gpuDoneEvent)
-					WaitForSingleObject(m_gpuDoneEvent, 16);
 				if (m_waitableObj)
 					WaitForSingleObject(m_waitableObj, 16);
 			}
@@ -443,41 +445,15 @@ void NvReflex::OnPresentFinished()
 	if (m_backend != LowLatencyBackend::UniversalDx11)
 		return;
 
-	const ReflexMode mode = GetMode();
-	if (mode != ReflexMode::Off && m_ullQueriesReady && m_ctx && m_ullLastSubmittedSlot >= 0) {
-		auto &s = m_ull[m_ullLastSubmittedSlot];
-		if (s.inFlight && s.doneEv) {
-			if (m_gpuDoneEvent)
-				ResetEvent(m_gpuDoneEvent);
-			InterlockedIncrement(&m_presentSeq);
-
-			// Wait on the D3D11 thread for GPU completion of the just-presented frame (zero queue buildup)
-			// using brief spin backoff then SwitchToThread() so we never burn 100% CPU starving game/audio threads.
-			m_ctx->Flush();
-			BOOL done = FALSE;
-			int64_t deadline = QueryQpcNow() + (m_qpcFreq.QuadPart * 16) / 1000;
-			int spinCount = 0;
-			while (m_ctx->GetData(s.doneEv, &done, sizeof(done), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || !done) {
-				if (QueryQpcNow() >= deadline)
-					break;
-				if (mode == ReflexMode::Boost && spinCount < 64) {
-					++spinCount;
-					YieldProcessor();
-				} else {
-					SwitchToThread();
-				}
-			}
-			if (m_gpuDoneEvent)
-				SetEvent(m_gpuDoneEvent);
-			return;
-		}
-	}
-
+	// Never stall the D3D11 render thread waiting on GPU completion here — doing so holds the
+	// async slot hostage and serializes CPU + GPU (cutting FPS by 2-3x on Intel/AMD GPUs).
+	// GPU queue depth is bounded by IDXGIDevice1::SetMaximumFrameLatency + DXGI waitable object
+	// (latency >= 2), while PollUllTelemetry() reads timestamp queries non-blockingly.
 	if (m_gpuDoneEvent)
 		SetEvent(m_gpuDoneEvent);
 	InterlockedIncrement(&m_presentSeq);
 	// Keep DXGI waitable semaphore drained non-blockingly when ULL is switched OFF
-	if (mode == ReflexMode::Off && m_waitableObj)
+	if (GetMode() == ReflexMode::Off && m_waitableObj)
 		WaitForSingleObject(m_waitableObj, 0);
 }
 

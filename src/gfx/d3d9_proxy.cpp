@@ -2153,7 +2153,7 @@ public:
 	HRESULT STDMETHODCALLTYPE SetCursorProperties(UINT XHotSpot, UINT YHotSpot, IDirect3DSurface9 *pCursorBitmap) override { return m_real->SetCursorProperties(XHotSpot, YHotSpot, UnwrapSurfaceForGpu(pCursorBitmap)); }
 	void    STDMETHODCALLTYPE SetCursorPosition(int X, int Y, DWORD Flags) override
 	{
-		if (m_deactivating || IsIconic(m_gameHwnd) || !IsPresentationForeground(m_gameHwnd)) return;
+		if (IsGameFrontendOpen() || m_deactivating || IsIconic(m_gameHwnd) || !IsPresentationForeground(m_gameHwnd)) return;
 		m_real->SetCursorPosition(X, Y, Flags);
 	}
 	BOOL    STDMETHODCALLTYPE ShowCursor(BOOL bShow) override { return m_real->ShowCursor(bShow); }
