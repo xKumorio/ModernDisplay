@@ -163,6 +163,27 @@ bool HookInlineFn(void *target, void *detour, void **trampolineOut)
 	if (p[0] == 0xE9 || p[0] == 0xEB)
 		return false;
 
+	// Prefer official Microsoft hotpatching (E9 rel32 at p-5 + EB F9 at p) when target has
+	// 8B FF (mov edi, edi) and 5 bytes of 0x90/0xCC padding before it (Win7/8/10/11 d3d9!Present & Reset).
+	// This keeps p+2 (55 8B EC ...) intact so third-party hookers (kthook, MinHook, Detours) chain cleanly.
+	if (p[0] == 0x8B && p[1] == 0xFF) {
+		bool hasPad = true;
+		for (int i = -5; i < 0; ++i) {
+			if (p[i] != 0x90 && p[i] != 0xCC) { hasPad = false; break; }
+		}
+		if (hasPad) {
+			BYTE patch[7];
+			patch[0] = 0xE9;
+			int32_t rel = (int32_t)((uintptr_t)detour - (uintptr_t)p);
+			memcpy(patch + 1, &rel, 4);
+			patch[5] = 0xEB;
+			patch[6] = 0xF9;
+			if (!PatchBytes(p - 5, patch, 7)) return false;
+			*trampolineOut = p + 2;
+			return true;
+		}
+	}
+
 	size_t copyLen = 0;
 	if (p[0] == 0x8B && p[1] == 0xFF && p[2] == 0x55 && p[3] == 0x8B && p[4] == 0xEC) {
 		copyLen = 5; // mov edi, edi; push ebp; mov ebp, esp
