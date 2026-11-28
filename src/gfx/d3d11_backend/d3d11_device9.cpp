@@ -1229,7 +1229,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::CreateOffscreenPlainSurface(UINT Width, 
 void D3D11Device9::EnsureArenaRoom(uint32_t neededBytes, bool flushUp)
 {
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
-	constexpr size_t kAutoFlushArenaBytes = 8u * 1024u * 1024u;
+	constexpr size_t kAutoFlushArenaBytes = 32u * 1024u * 1024u;
 	if (!cb.Empty() && (cb.ArenaSize() + (size_t)neededBytes + 32u > kAutoFlushArenaBytes)) {
 		ScopedProfSync profSync(m_writeSlot, kProfSyncArena);
 		FlushPendingCmdsSync(flushUp);

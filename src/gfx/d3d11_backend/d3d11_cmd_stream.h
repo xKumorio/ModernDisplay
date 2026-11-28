@@ -70,7 +70,7 @@ public:
 		ReleaseRetained();
 		m_cmdBytes = 0;
 		m_arena.clear();
-		if (m_arena.capacity() > 16u * 1024u * 1024u) {
+		if (m_arena.capacity() > 32u * 1024u * 1024u) {
 			std::vector<uint8_t>().swap(m_arena);
 			m_arena.reserve(4u * 1024u * 1024u);
 		}

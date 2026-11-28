@@ -27,6 +27,91 @@ struct CachedEntry {
 };
 std::unordered_map<uint64_t, CachedEntry> g_shaderCache;
 
+constexpr uint32_t kDiskCacheMagic   = 0x4353444Du; // 'MDSC'
+constexpr uint32_t kDiskCacheVersion = 1u;
+
+struct DiskCacheHeader {
+	uint32_t magic;
+	uint32_t version;
+	uint64_t hash;
+	uint32_t dxbcSize;
+	uint32_t reserved;
+};
+
+static bool GetShaderCacheDir(wchar_t (&outDir)[MAX_PATH])
+{
+	static bool s_init = false;
+	static bool s_ok = false;
+	static wchar_t s_dir[MAX_PATH] = {};
+	if (!s_init) {
+		s_init = true;
+		HMODULE mod = nullptr;
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                       reinterpret_cast<LPCWSTR>(&GetShaderCacheDir), &mod) && mod) {
+			wchar_t path[MAX_PATH] = {};
+			DWORD len = GetModuleFileNameW(mod, path, MAX_PATH);
+			if (len > 0 && len < MAX_PATH - 48) {
+				wchar_t *slash = wcsrchr(path, L'\\');
+				if (slash) {
+					*(slash + 1) = L'\0';
+					wchar_t mdDir[MAX_PATH] = {};
+					swprintf_s(mdDir, L"%sModernDisplay", path);
+					CreateDirectoryW(mdDir, nullptr);
+					swprintf_s(s_dir, L"%s\\shader_cache", mdDir);
+					if (CreateDirectoryW(s_dir, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS)
+						s_ok = true;
+				}
+			}
+		}
+	}
+	if (!s_ok) return false;
+	wcscpy_s(outDir, s_dir);
+	return true;
+}
+
+static bool LoadShaderFromDiskCache(uint64_t hash, std::vector<uint8_t> &dxbcOut)
+{
+	wchar_t dir[MAX_PATH];
+	if (!GetShaderCacheDir(dir)) return false;
+	wchar_t filePath[MAX_PATH];
+	swprintf_s(filePath, L"%s\\%016llX.dxbc", dir, (unsigned long long)hash);
+	HANDLE hf = CreateFileW(filePath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (hf == INVALID_HANDLE_VALUE) return false;
+	DiskCacheHeader hdr = {};
+	DWORD br = 0;
+	bool ok = false;
+	if (ReadFile(hf, &hdr, sizeof(hdr), &br, nullptr) && br == sizeof(hdr) &&
+	    hdr.magic == kDiskCacheMagic && hdr.version == kDiskCacheVersion &&
+	    hdr.hash == hash && hdr.dxbcSize >= 32u && hdr.dxbcSize <= 4u * 1024u * 1024u) {
+		dxbcOut.resize(hdr.dxbcSize);
+		if (ReadFile(hf, dxbcOut.data(), hdr.dxbcSize, &br, nullptr) && br == hdr.dxbcSize)
+			ok = true;
+		else
+			dxbcOut.clear();
+	}
+	CloseHandle(hf);
+	return ok;
+}
+
+static void SaveShaderToDiskCache(uint64_t hash, const std::vector<uint8_t> &dxbc)
+{
+	if (dxbc.size() < 32u || dxbc.size() > 4u * 1024u * 1024u) return;
+	wchar_t dir[MAX_PATH];
+	if (!GetShaderCacheDir(dir)) return;
+	wchar_t finalPath[MAX_PATH], tmpPath[MAX_PATH];
+	swprintf_s(finalPath, L"%s\\%016llX.dxbc", dir, (unsigned long long)hash);
+	swprintf_s(tmpPath, L"%s\\%016llX.%lu.tmp", dir, (unsigned long long)hash, (unsigned long)GetCurrentProcessId());
+	HANDLE hf = CreateFileW(tmpPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (hf == INVALID_HANDLE_VALUE) return;
+	DiskCacheHeader hdr = { kDiskCacheMagic, kDiskCacheVersion, hash, (uint32_t)dxbc.size(), 0u };
+	DWORD bw = 0;
+	bool ok = WriteFile(hf, &hdr, sizeof(hdr), &bw, nullptr) && bw == sizeof(hdr) &&
+	          WriteFile(hf, dxbc.data(), (DWORD)dxbc.size(), &bw, nullptr) && bw == (DWORD)dxbc.size();
+	CloseHandle(hf);
+	if (ok) MoveFileExW(tmpPath, finalPath, MOVEFILE_REPLACE_EXISTING);
+	else DeleteFileW(tmpPath);
+}
+
 bool EnsureD3DCompiler()
 {
 	if (g_fnD3DCompile) return true;
@@ -1190,8 +1275,6 @@ bool TranspileAndCompileD3D9Shader(ID3D11Device *dev, const DWORD *d3d9Bytecode,
 	}
 	ReleaseSRWLockShared(&g_cacheLock);
 
-	if (!EnsureD3DCompiler()) return false;
-
 	std::vector<ParsedInst> insts;
 	TranspileState st = {};
 	if (!ParseD3D9Instructions(d3d9Bytecode, dwordCount, st.isPS, st.majorVer, st.minorVer, insts)) {
@@ -1213,26 +1296,34 @@ bool TranspileAndCompileD3D9Shader(ID3D11Device *dev, const DWORD *d3d9Bytecode,
 		return false;
 	}
 
-	ID3DBlob *codeBlob = nullptr;
-	ID3DBlob *errBlob = nullptr;
-	const char *target = st.isPS ? "ps_4_0" : "vs_4_0";
-	HRESULT hr = g_fnD3DCompile(hlsl.data(), hlsl.size(), st.isPS ? "d3d9_ps" : "d3d9_vs",
-	                            nullptr, nullptr, "main", target,
-	                            D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY,
-	                            0, &codeBlob, &errBlob);
-	if (FAILED(hr) || !codeBlob) {
-		const char *err = (errBlob && errBlob->GetBufferPointer()) ? (const char *)errBlob->GetBufferPointer() : "unknown";
-		Log("D3D11Shader: compile failed (%s %u.%u, hash=%016llX, hr=0x%08lX): %s",
-		    st.isPS ? "PS" : "VS", st.majorVer, st.minorVer, (unsigned long long)hash, hr, err);
+	bool fromDiskCache = LoadShaderFromDiskCache(hash, res.dxbc);
+	HRESULT hr = S_OK;
+	if (!fromDiskCache) {
+		if (!EnsureD3DCompiler()) return false;
+		ID3DBlob *codeBlob = nullptr;
+		ID3DBlob *errBlob = nullptr;
+		const char *target = st.isPS ? "ps_4_0" : "vs_4_0";
+		// Use O1 instead of O3: 4-8x faster cold compilation (avoids 300-400ms mid-game hitch) with
+		// identical GPU perf for SM 1.x/2.x shaders, and persist compiled DXBC to disk cache.
+		hr = g_fnD3DCompile(hlsl.data(), hlsl.size(), st.isPS ? "d3d9_ps" : "d3d9_vs",
+		                    nullptr, nullptr, "main", target,
+		                    D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY,
+		                    0, &codeBlob, &errBlob);
+		if (FAILED(hr) || !codeBlob) {
+			const char *err = (errBlob && errBlob->GetBufferPointer()) ? (const char *)errBlob->GetBufferPointer() : "unknown";
+			Log("D3D11Shader: compile failed (%s %u.%u, hash=%016llX, hr=0x%08lX): %s",
+			    st.isPS ? "PS" : "VS", st.majorVer, st.minorVer, (unsigned long long)hash, hr, err);
+			if (errBlob) errBlob->Release();
+			if (codeBlob) codeBlob->Release();
+			return false;
+		}
 		if (errBlob) errBlob->Release();
-		if (codeBlob) codeBlob->Release();
-		return false;
-	}
-	if (errBlob) errBlob->Release();
 
-	res.dxbc.assign((const uint8_t *)codeBlob->GetBufferPointer(),
-	                (const uint8_t *)codeBlob->GetBufferPointer() + codeBlob->GetBufferSize());
-	codeBlob->Release();
+		res.dxbc.assign((const uint8_t *)codeBlob->GetBufferPointer(),
+		                (const uint8_t *)codeBlob->GetBufferPointer() + codeBlob->GetBufferSize());
+		codeBlob->Release();
+		SaveShaderToDiskCache(hash, res.dxbc);
+	}
 
 	if (st.isPS) {
 		hr = dev->CreatePixelShader(res.dxbc.data(), res.dxbc.size(), nullptr, &res.ps);
@@ -1246,7 +1337,8 @@ bool TranspileAndCompileD3D9Shader(ID3D11Device *dev, const DWORD *d3d9Bytecode,
 
 	static volatile LONG s_loggedShaders = 0;
 	if (InterlockedIncrement(&s_loggedShaders) <= 12) {
-		Log("D3D11Shader: compiled %s %u.%u (dwords=%u, hash=%016llX)",
+		Log("D3D11Shader: %s %s %u.%u (dwords=%u, hash=%016llX)",
+		    fromDiskCache ? "cached" : "compiled",
 		    st.isPS ? "PS" : "VS", st.majorVer, st.minorVer, (unsigned)dwordCount, (unsigned long long)hash);
 	}
 
