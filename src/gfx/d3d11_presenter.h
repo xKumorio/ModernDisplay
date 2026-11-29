@@ -65,6 +65,10 @@ struct PrePresentResult {
 	bool          hudCoverage    = false;
 	bool          useDirectDepth = false;
 	bool          hasHudDraws    = true;
+	bool          msaaActive     = false;
+	bool          jitterActive   = false;
+	float         jitterX        = 0.0f;
+	float         jitterY        = 0.0f;
 	CsmShadowData csm            = {};
 };
 
@@ -164,7 +168,8 @@ private:
 	bool CreateTaaPipeline();
 	bool EnsureTaaTargets(UINT w, UINT h);
 	void ReleaseTaaTargets();
-	void RenderTaa(int slot, bool use3dTex, bool hasSmaa, const float reProj[16], bool useHist, const FrameCameraParams &cam);
+	void RenderTaa(int slot, bool use3dTex, bool hasSmaa, const float reProj[16], bool useHist, const FrameCameraParams &cam,
+	               float jitterX, float jitterY, bool msaaActive);
 	bool CreateSmaaPipeline();
 	bool EnsureSmaaTargets(UINT w, UINT h);
 	void ReleaseSmaaTargets();

@@ -49,6 +49,8 @@ if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_neon_extract /Vn kNeonExtractPS /Fh build\obj\neon_extract_bc.h src\gfx\shaders\sun_shafts.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_neon_blur /Vn kNeonBlurPS /Fh build\obj\neon_blur_bc.h src\gfx\shaders\sun_shafts.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_volumetric_composite /Vn kVolCompositePS /Fh build\obj\vol_composite_bc.h src\gfx\shaders\sun_shafts.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_msaa_resolve /Vn kMsaaResolvePS /Fh build\obj\msaa_resolve_bc.h src\gfx\shaders\msaa_resolve.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_taa /Vn kTaaNewPS /Fh build\obj\taa_ps_bc.h src\gfx\shaders\taa.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_ffp_3d /Vn kFfp3dVS /Fh build\obj\ffp_3d_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_ffp_3d_inst /Vn kFfp3dInstVS /Fh build\obj\ffp_3d_inst_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_ffp_2d /Vn kFfp2dVS /Fh build\obj\ffp_2d_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1

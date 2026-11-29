@@ -349,6 +349,18 @@ private:
 	ID3D11Texture2D          *m_actorTex[2] = {};
 	ID3D11ShaderResourceView *m_actorSrv[2] = {};
 
+	// Native D3D11 Hardware MSAA 3D targets (resolved cleanly at Snapshot3D before 2D HUD)
+	UINT                      m_activeMsaaSamples = 1;
+	int                       m_appliedMsaaCfg = 0;
+	ID3D11Texture2D          *m_msaaColorTex[2] = {};
+	ID3D11RenderTargetView   *m_msaaColorRtv[2] = {};
+	ID3D11Texture2D          *m_msaaDepthTex[2] = {};
+	ID3D11DepthStencilView   *m_msaaDepthDsv[2] = {};
+	ID3D11ShaderResourceView *m_msaaDepthSrv[2] = {};
+	ID3D11Texture2D          *m_msaaMatMaskTex[2] = {};
+	ID3D11RenderTargetView   *m_msaaMatMaskRtv[2] = {};
+	ID3D11ShaderResourceView *m_msaaMatMaskSrv[2] = {};
+
 	D11Surface9              *m_mainBBSurf = nullptr;
 	D11Surface9              *m_mainDSSurf = nullptr;
 	D11SwapChain9            *m_swapChain9 = nullptr;

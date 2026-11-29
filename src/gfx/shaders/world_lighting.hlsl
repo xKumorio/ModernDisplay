@@ -220,19 +220,23 @@ float ComputeCsmShadow(float3 wp, float3 N_geo, float3 N_shade, float linZ, floa
 	return lerp(1.0, vis, farFade * ndlFade);
 }
 
-// Screen-Space Sun Contact Shadows (12-step jittered Z-buffer raymarch)
-float ComputeScreenSpaceSunShadow(float3 wp, float3 N_geo, float linZ, float2 uv, float2 pixelPos, float3 sunDir)
+// Screen-Space Sun Contact Shadows (16-step jittered Z-buffer raymarch)
+// When CSM is already active, restrict strictly to tight short-range micro-contact grounding
+// (eliminates long striped screen-space trails and angle-dependent shadow pop-in behind peds).
+float ComputeScreenSpaceSunShadow(float3 wp, float3 N_geo, float linZ, float2 uv, float2 pixelPos, float3 sunDir, bool hasCsm)
 {
-	float NdotL = dot(N_geo, sunDir);
-	if (NdotL <= 0.02 || linZ > 140.0 || linZ < nearZ + 0.15)
+	float3 raySunDir = hasCsm ? normalize(float3(sunDir.x, sunDir.y, max(sunDir.z, 0.16))) : sunDir;
+	float NdotL = dot(N_geo, raySunDir);
+	float maxDist = hasCsm ? 45.0 : 140.0;
+	if (NdotL <= 0.04 || linZ > maxDist || linZ < nearZ + 0.15)
 		return 1.0;
 
-	float distFade = 1.0 - smoothstep(85.0, 140.0, linZ);
-	float maxRayWorld = clamp(linZ * 0.14, 1.8, 12.0);
-	float normalBias  = clamp(linZ * 0.0035, 0.025, 0.22);
+	float distFade    = hasCsm ? (1.0 - smoothstep(24.0, 45.0, linZ)) : (1.0 - smoothstep(85.0, 140.0, linZ));
+	float maxRayWorld = hasCsm ? clamp(linZ * 0.025, 0.22, 0.85) : clamp(linZ * 0.14, 1.8, 12.0);
+	float normalBias  = clamp(linZ * 0.0030, 0.022, 0.18);
 
-	float3 startW = wp + N_geo * normalBias + sunDir * (normalBias * 0.6);
-	float3 endW   = startW + sunDir * maxRayWorld;
+	float3 startW = wp + N_geo * normalBias + raySunDir * (normalBias * 0.55);
+	float3 endW   = startW + raySunDir * maxRayWorld;
 
 	float4 clipStart = mul(float4(startW, 1.0), viewProj);
 	float4 clipEnd   = mul(float4(endW,   1.0), viewProj);
@@ -246,8 +250,8 @@ float ComputeScreenSpaceSunShadow(float3 wp, float3 N_geo, float linZ, float2 uv
 	float  uvLen   = length(uvDelta / invRes);
 	if (uvLen < 1.2) return 1.0;
 
-	// Limit screen-space march length so far rays don't undersample
-	float maxPx = 96.0;
+	// Limit screen-space march length so contact rays stay tight and artifact-free
+	float maxPx = hasCsm ? 18.0 : 96.0;
 	if (uvLen > maxPx) {
 		float s = maxPx / uvLen;
 		uvEnd = uvStart + uvDelta * s;
@@ -271,19 +275,20 @@ float ComputeScreenSpaceSunShadow(float3 wp, float3 N_geo, float linZ, float2 uv
 		if (any(suv < 0.002) || any(suv > 0.998))
 			break;
 
-		float mip = (tQuad > 0.55) ? 1.0 : 0.0;
+		float mip = (!hasCsm && tQuad > 0.55) ? 1.0 : 0.0;
 		float sceneZ = linDepthTex.SampleLevel(smpPoint, suv, mip).r;
 
 		// Perspective-correct linear depth along ray
 		float rayZ = (startLinZ * endLinZ) / max(lerp(endLinZ, startLinZ, tQuad), 1e-4);
 		float dz = rayZ - sceneZ;
 
-		float minBias = clamp(rayZ * 0.0022, 0.02, 0.26);
-		float maxThick = clamp(rayZ * 0.075, 0.85, 6.0);
+		float minBias  = clamp(rayZ * 0.0022, 0.018, 0.24);
+		float maxThick = hasCsm ? clamp(rayZ * 0.028, 0.16, 0.65) : clamp(rayZ * 0.075, 0.85, 6.0);
 
 		if (dz > minBias && dz < maxThick) {
-			float edgeFade = smoothstep(0.0, 0.04, min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y)));
-			float hitWeight = (1.0 - tQuad * 0.35) * edgeFade;
+			float edgeFade  = smoothstep(0.0, 0.04, min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y)));
+			float thickFade = hasCsm ? (1.0 - smoothstep(maxThick * 0.55, maxThick, dz)) : 1.0;
+			float hitWeight = (1.0 - tQuad * (hasCsm ? 0.55 : 0.35)) * edgeFade * thickFade;
 			shadow = max(shadow, hitWeight);
 			if (shadow > 0.95) break;
 		}
@@ -591,10 +596,10 @@ PSOut main(float4 pos : SV_Position, float2 uv : TEXCOORD0)
 	if ((needCsm || needSss) && sunActive > 0.01) {
 		float3 N_csmShade = (isVeh && hasSmoothN) ? N_vtx : N_geo;
 		float csmVis = needCsm ? ComputeCsmShadow(wp, N_geo, N_csmShade, linZ, pos.xy, sunDir, isPed) : 1.0;
-		float sssVis = needSss ? ComputeScreenSpaceSunShadow(wp, N_geo, linZ, uv, pos.xy, sunDir) : 1.0;
+		float sssVis = needSss ? ComputeScreenSpaceSunShadow(wp, N_geo, linZ, uv, pos.xy, sunDir, needCsm) : 1.0;
 
 		float csmOcc = needCsm ? ((1.0 - csmVis) * csmParams.x) : 0.0;
-		float sssOcc = needSss ? ((1.0 - sssVis) * sunShadowStr * (needCsm ? 0.65 : 1.0)) : 0.0;
+		float sssOcc = needSss ? ((1.0 - sssVis) * sunShadowStr * (needCsm ? 0.50 : 1.0)) : 0.0;
 		float combinedOcc = max(csmOcc, sssOcc);
 		sunVis = saturate(1.0 - combinedOcc);
 

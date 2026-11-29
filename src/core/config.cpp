@@ -242,13 +242,23 @@ void ConfigSave()
 			"; In-game: /md aostr <0.1-2.0> (or /md ao 1.2)\n"
 			"ao_strength=%.2f\n\n"
 
-			"; 3D anti-aliasing SMAA 1x / Temporal AA (SMAA T2x) - removes jagged edges and shimmering without blur.\n"
+			"; Native D3D11 Hardware MSAA + Alpha-to-Coverage (A2C) for 3D geometry, wires, cars, and foliage.\n"
+			"; Works alongside XeGTAO, SSR, SSGI, CSM, Car PBR, and TAA; resolved cleanly before 2D HUD/chat.\n"
+			"; In-game: /md msaa <0|2|4|8|off>\n"
+			";   0 - off\n"
+			";   2 - 2x Hardware MSAA + A2C\n"
+			";   4 - 4x Hardware MSAA + A2C (recommended, razor-sharp edges with zero blur)\n"
+			";   8 - 8x Hardware MSAA + A2C (maximum hardware edge quality)\n"
+			"msaa=%d\n\n"
+
+			"; 3D anti-aliasing SMAA 1x / Temporal AA - removes jagged edges and motion shimmer without blur.\n"
+			"; Combine msaa=4 + aa=3 for Hardware 4x MSAA + A2C + SMAA + Temporal AA (crisp edges, zero flicker).\n"
 			"; Masked strictly to the 3D world; never touches SA-MP chat, nametags, or HUD.\n"
 			"; In-game: /md aa <0|1|2|3|off|med|high|taa> (or /md taa)\n"
 			";   0 - off\n"
 			";   1 - SMAA 1x Medium (~0.08 ms)\n"
 			";   2 - SMAA 1x High + Depth/AO Edge (~0.12 ms)\n"
-			";   3 - SMAA T2x (Temporal AA using GTA SA camera matrices, removes motion shimmer, ~0.18 ms)\n"
+			";   3 - Temporal AA (SMAA + Catmull-Rom + Karis YCoCg Variance Clip, ~0.18 ms)\n"
 			"aa=%d\n\n"
 
 			"; Screen-Space Reflections SSR (water and wet asphalt in rain, ~0.25 ms, 3D-only).\n"
@@ -449,6 +459,7 @@ void ConfigSave()
 			g_cfg.bgFpsLimit,
 			g_cfg.aoQuality,
 			g_cfg.aoStrength,
+			g_cfg.msaaSamples,
 			g_cfg.aaQuality,
 			g_cfg.ssrQuality,
 			g_cfg.giStrength,
@@ -592,13 +603,23 @@ void ConfigSave()
 		"; Команда в игре: /md aostr <0.1-2.0> (или /md ao 1.2)\n"
 		"ao_strength=%.2f\n\n"
 
-		"; 3D-сглаживание SMAA 1x / Temporal AA (SMAA T2x) — убирает лесенки и мерцание проводов/рельс без мыла.\n"
+		"; Нативное аппаратное D3D11 MSAA + Alpha-to-Coverage (A2C) для 3D-геометрии, проводов, машин и листвы.\n"
+		"; Работает вместе с XeGTAO, SSR, SSGI, CSM, Car PBR и TAA; резолвится до 2D-чата и HUD.\n"
+		"; Команда в игре: /md msaa <0|2|4|8|off>\n"
+		";   0 — выключено\n"
+		";   2 — 2x Hardware MSAA + A2C\n"
+		";   4 — 4x Hardware MSAA + A2C (рекомендуется, идеально ровные грани без мыла)\n"
+		";   8 — 8x Hardware MSAA + A2C (максимальная гладкость краёв)\n"
+		"msaa=%d\n\n"
+
+		"; 3D-сглаживание SMAA 1x / Temporal AA — убирает лесенки и мерцание проводов/сеток в движении без мыла.\n"
+		"; В связке msaa=4 + aa=3 работают 4x MSAA + A2C + SMAA + Temporal AA (чёткие грани и 0%% мерцания).\n"
 		"; Работает строго по 3D-маске и вообще не трогает чат, ники и HUD SA-MP.\n"
 		"; Команда в игре: /md aa <0|1|2|3|off|med|high|taa> (или /md taa)\n"
 		";   0 — выключено\n"
 		";   1 — SMAA 1x Medium (~0.08 мс)\n"
 		";   2 — SMAA 1x High + Depth/AO Edge (~0.12 мс)\n"
-		";   3 — SMAA T2x (Temporal AA по матрицам камеры GTA SA, убирает мерцание в движении, ~0.18 мс)\n"
+		";   3 — Temporal AA (SMAA + Catmull-Rom + Karis YCoCg Variance Clip, ~0.18 мс)\n"
 		"aa=%d\n\n"
 
 		"; Отражения в экранном пространстве SSR (вода и мокрый асфальт в дождь, ~0.25 мс, 3D-only).\n"
@@ -799,6 +820,7 @@ void ConfigSave()
 		g_cfg.bgFpsLimit,
 		g_cfg.aoQuality,
 		g_cfg.aoStrength,
+		g_cfg.msaaSamples,
 		g_cfg.aaQuality,
 		g_cfg.ssrQuality,
 		g_cfg.giStrength,
@@ -865,7 +887,7 @@ void ConfigLoad()
 	bool firstLine = true;
 	bool hasLang = false, hasBackend = false, sawRuComments = false, sawEnComments = false;
 	bool hasStateCache = false, hasSmartManaged = false, hasAsyncShot = false, hasWinUiFix = false, hasLegacyKey = false;
-	bool hasAo = false, hasAa = false, hasAf = false, hasDeband = false, hasScale = false;
+	bool hasAo = false, hasMsaa = false, hasAa = false, hasAf = false, hasDeband = false, hasScale = false;
 	bool hasSsr = false, hasGi = false, hasRainFx = false, hasRainLighting = false, hasBloom = false, hasFog = false, hasTonemap = false, hasClarity = false;
 	bool hasSunShadows = false, hasPbrRelief = false, hasSkyClouds = false, hasDynLights = false;
 	while (fgets(line, sizeof(line), f)) {
@@ -942,6 +964,16 @@ void ConfigLoad()
 			hasAo = true;
 		} else if (_stricmp(k, "ao_strength") == 0) {
 			g_cfg.aoStrength = ClampF((float)atof(v), 0.1f, 2.0f);
+		} else if (_stricmp(k, "msaa") == 0 || _stricmp(k, "msaa_samples") == 0) {
+			if (_stricmp(v, "off") == 0 || strcmp(v, "0") == 0) g_cfg.msaaSamples = 0;
+			else {
+				int m = atoi(v);
+				if (m <= 1) g_cfg.msaaSamples = 0;
+				else if (m <= 2) g_cfg.msaaSamples = 2;
+				else if (m <= 4) g_cfg.msaaSamples = 4;
+				else g_cfg.msaaSamples = 8;
+			}
+			hasMsaa = true;
 		} else if (_stricmp(k, "aa") == 0 || _stricmp(k, "smaa") == 0 || _stricmp(k, "taa") == 0) {
 			if (_stricmp(v, "off") == 0) g_cfg.aaQuality = 0;
 			else if (_stricmp(v, "med") == 0 || _stricmp(v, "medium") == 0 || _stricmp(v, "on") == 0) g_cfg.aaQuality = 1;
@@ -1101,7 +1133,7 @@ void ConfigLoad()
 	bool langMismatch = (g_cfg.english && !sawEnComments) || (!g_cfg.english && !sawRuComments);
 	if (!hasRainLighting) g_cfg.rainLighting = g_cfg.rainFx;
 	if (!hasLang || !hasBackend || langMismatch || !hasStateCache || !hasSmartManaged || !hasAsyncShot || !hasWinUiFix || hasLegacyKey ||
-	    !hasAo || !hasAa || !hasAf || !hasDeband || !hasScale ||
+	    !hasAo || !hasMsaa || !hasAa || !hasAf || !hasDeband || !hasScale ||
 	    !hasSsr || !hasGi || !hasRainFx || !hasRainLighting || !hasBloom || !hasFog || !hasTonemap || !hasClarity ||
 	    !hasSunShadows || !hasPbrRelief || !hasSkyClouds || !hasDynLights)
 		ConfigSave();
@@ -1111,10 +1143,10 @@ void ConfigLoad()
 	char fpsStr[16];
 	FormatFpsLimit(g_cfg.fpsLimit, fpsStr, sizeof(fpsStr));
 	Log("Config: path='%s'", path);
-	Log("Config: backend=%s, reflex=%s, async=%d, cache=%d, managed=%d, hiz=%d, shot=%d, fps=%s, bgfps=%d, ao=%d(%.2f), aa=%d, ssr=%d, gi=%.2f, rainfx=%d, bloom=%.2f(flare=%d), fog=%.2f, tm=%d, clarity=%.2f, cas=%.2f(3d=%d), af=%dx, vib=%.2f, deband=%d, 10b=%d, lut='%s', ssaa=%.2f, scale=%s, gamma=%d, hud=%d, win=%d",
+	Log("Config: backend=%s, reflex=%s, async=%d, cache=%d, managed=%d, hiz=%d, shot=%d, fps=%s, bgfps=%d, ao=%d(%.2f), msaa=%dx, aa=%d, ssr=%d, gi=%.2f, rainfx=%d, bloom=%.2f(flare=%d), fog=%.2f, tm=%d, clarity=%.2f, cas=%.2f(3d=%d), af=%dx, vib=%.2f, deband=%d, 10b=%d, lut='%s', ssaa=%.2f, scale=%s, gamma=%d, hud=%d, win=%d",
 		RenderBackendName(g_cfg.backend), ReflexModeName(g_cfg.reflex), g_cfg.asyncPresent ? 1 : 0, g_cfg.stateCache ? 1 : 0, g_cfg.smartManaged ? 1 : 0, g_cfg.hizCull ? 1 : 0,
 		g_cfg.asyncScreenshot ? 1 : 0, fpsStr, g_cfg.bgFpsLimit,
-		g_cfg.aoQuality, g_cfg.aoStrength, g_cfg.aaQuality, g_cfg.ssrQuality,
+		g_cfg.aoQuality, g_cfg.aoStrength, g_cfg.msaaSamples, g_cfg.aaQuality, g_cfg.ssrQuality,
 		g_cfg.giStrength, g_cfg.rainFx ? 1 : 0,
 		g_cfg.bloomStrength, g_cfg.bloomFlare ? 1 : 0, g_cfg.fogStrength, g_cfg.tonemapMode, g_cfg.clarity,
 		g_cfg.sharpness, g_cfg.depthCas ? 1 : 0, g_cfg.anisotropy,

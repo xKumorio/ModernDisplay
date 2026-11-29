@@ -155,17 +155,20 @@ void __cdecl CmdModernDisplay(const char *params)
 			t.lowLatBackend ? t.lowLatBackend : "LowLat",
 			ReflexModeName(g_cfg.reflex), t.gameSleep ? "+Sleep" : "", fpsStr);
 		static const char *kAoNames[4] = { "OFF", "LOW", "MED", "HIGH" };
-		static const char *kAaNames[4] = { "OFF", "SMAA", "SMAA+", "T2x" };
+		static const char *kAaNames[4] = { "OFF", "SMAA", "SMAA+", "TAA" };
 		static const char *kSsrNames[3] = { "OFF", "MED", "HIGH" };
 		static const char *kTmNames[3] = { "OFF", "ACES", "AgX" };
 		int aoIdx = (g_cfg.aoQuality >= 0 && g_cfg.aoQuality <= 3) ? g_cfg.aoQuality : 0;
 		int aaIdx = (g_cfg.aaQuality >= 0 && g_cfg.aaQuality <= 3) ? g_cfg.aaQuality : 0;
 		int ssrIdx = (g_cfg.ssrQuality >= 0 && g_cfg.ssrQuality <= 2) ? g_cfg.ssrQuality : 0;
 		int tmIdx = (g_cfg.tonemapMode >= 0 && g_cfg.tonemapMode <= 2) ? g_cfg.tonemapMode : 0;
-		ChatPrintf("{CCCCCC}AO: {FFFFFF}%s(%.2f) {CCCCCC}| AA: {FFFFFF}%s {CCCCCC}| SSR: {FFFFFF}%s {CCCCCC}| GI: {FFFFFF}%.0f%% {CCCCCC}| Bloom: {FFFFFF}%.0f%% {CCCCCC}| Fog: {FFFFFF}%.0f%% {CCCCCC}| TM: {FFFFFF}%s",
-			kAoNames[aoIdx], g_cfg.aoStrength, kAaNames[aaIdx], kSsrNames[ssrIdx],
+		char msaaStr[8];
+		if (g_cfg.msaaSamples >= 2) snprintf(msaaStr, sizeof(msaaStr), "%dx", g_cfg.msaaSamples);
+		else                        snprintf(msaaStr, sizeof(msaaStr), "OFF");
+		ChatPrintf("{CCCCCC}AO: {FFFFFF}%s(%.2f) {CCCCCC}| MSAA: {FFFFFF}%s {CCCCCC}| AA: {FFFFFF}%s {CCCCCC}| SSR: {FFFFFF}%s {CCCCCC}| GI: {FFFFFF}%.0f%% {CCCCCC}| Bloom: {FFFFFF}%.0f%% {CCCCCC}| TM: {FFFFFF}%s",
+			kAoNames[aoIdx], g_cfg.aoStrength, msaaStr, kAaNames[aaIdx], kSsrNames[ssrIdx],
 			g_cfg.giStrength * 100.0f,
-			g_cfg.bloomStrength * 100.0f, g_cfg.fogStrength * 100.0f, kTmNames[tmIdx]);
+			g_cfg.bloomStrength * 100.0f, kTmNames[tmIdx]);
 		static const char *kCsmNames[3] = { "OFF", "MED", "HIGH" };
 		int csmIdx = (g_cfg.csmQuality >= 0 && g_cfg.csmQuality <= 2) ? g_cfg.csmQuality : 0;
 		ChatPrintf("{CCCCCC}CSM: {FFFFFF}%s {CCCCCC}| SSS: {FFFFFF}%.0f%% {CCCCCC}| PBR: {FFFFFF}%.0f%% {CCCCCC}| CarPBR: {FFFFFF}%.0f%% {CCCCCC}| Sky: {FFFFFF}%.0f%% {CCCCCC}| Lights: {FFFFFF}%.0f%%",
@@ -174,7 +177,7 @@ void __cdecl CmdModernDisplay(const char *params)
 		ChatPrintf("{CCCCCC}Render {FFFFFF}%ux%u {CCCCCC}-> output {FFFFFF}%ux%u @ %uHz {CCCCCC}| VSync {FFFFFF}%s {CCCCCC}| Focus {FFFFFF}%s",
 		           t.gameW, t.gameH, t.swapW, t.swapH, t.refreshHz, g_cfg.vsync ? "ON" : "OFF",
 		           IsPresentationForeground(GetActiveGameWindow()) ? "ON" : "OFF");
-		ChatMsg("{CCCCCC}/md {FFFFFF}on | off | light | native | vsync | fps | bgfps | reflex | async | prof | ao | aa | ssr | gi | bloom | hud");
+		ChatMsg("{CCCCCC}/md {FFFFFF}on | off | light | native | vsync | fps | bgfps | reflex | async | prof | ao | msaa | aa | ssr | gi | bloom | hud");
 		return;
 	}
 
@@ -323,6 +326,29 @@ void __cdecl CmdModernDisplay(const char *params)
 		ConfigNotifyChanged();
 		ConfigSave();
 		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}XeGTAO Strength: {A8FFB0}%.2f", g_cfg.aoStrength);
+	} else if (_stricmp(cmd, "msaa") == 0) {
+		if (!arg[0]) {
+			if (g_cfg.msaaSamples == 0)      g_cfg.msaaSamples = 2;
+			else if (g_cfg.msaaSamples == 2) g_cfg.msaaSamples = 4;
+			else if (g_cfg.msaaSamples == 4) g_cfg.msaaSamples = 8;
+			else                             g_cfg.msaaSamples = 0;
+		} else if (_stricmp(arg, "off") == 0 || strcmp(arg, "0") == 0) {
+			g_cfg.msaaSamples = 0;
+		} else if (_stricmp(arg, "on") == 0) {
+			g_cfg.msaaSamples = 4;
+		} else {
+			int n = atoi(arg);
+			if (n <= 1)      g_cfg.msaaSamples = 0;
+			else if (n <= 2) g_cfg.msaaSamples = 2;
+			else if (n <= 4) g_cfg.msaaSamples = 4;
+			else             g_cfg.msaaSamples = 8;
+		}
+		ConfigNotifyChanged();
+		ConfigSave();
+		if (g_cfg.msaaSamples == 0)
+			ChatMsg("{FF6EC7}<" MD_NAME "> {FFFFFF}Hardware 3D MSAA + A2C: {A8FFB0}OFF");
+		else
+			ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Hardware 3D MSAA + A2C: {A8FFB0}%dx", g_cfg.msaaSamples);
 	} else if (_stricmp(cmd, "aa") == 0 || _stricmp(cmd, "smaa") == 0) {
 		if (!arg[0]) g_cfg.aaQuality = (g_cfg.aaQuality + 1) % 4;
 		else if (_stricmp(arg, "off") == 0) g_cfg.aaQuality = 0;
@@ -332,14 +358,14 @@ void __cdecl CmdModernDisplay(const char *params)
 		else { int n = atoi(arg); g_cfg.aaQuality = (n < 0) ? 0 : (n > 3 ? 3 : n); }
 		ConfigNotifyChanged();
 		ConfigSave();
-		static const char *kAaNames[4] = { "OFF", "SMAA 1x MEDIUM", "SMAA 1x HIGH + DEPTH/AO", "SMAA T2x (TEMPORAL AA)" };
+		static const char *kAaNames[4] = { "OFF", "SMAA 1x MEDIUM", "SMAA 1x HIGH + DEPTH/AO", "TEMPORAL AA (SMAA + TAA)" };
 		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}3D Anti-Aliasing: {A8FFB0}%s", kAaNames[g_cfg.aaQuality]);
 	} else if (_stricmp(cmd, "taa") == 0 || _stricmp(cmd, "t2x") == 0) {
 		bool enable = ParseBoolArg(arg, g_cfg.aaQuality == 3);
 		g_cfg.aaQuality = enable ? 3 : 2;
 		ConfigNotifyChanged();
 		ConfigSave();
-		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Temporal AA (SMAA T2x): {A8FFB0}%s", enable ? "ON" : "OFF (SMAA 1x High)");
+		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Temporal AA (SMAA + TAA): {A8FFB0}%s", enable ? "ON" : "OFF (SMAA 1x High)");
 	} else if (_stricmp(cmd, "ssr") == 0) {
 		if (!arg[0]) g_cfg.ssrQuality = (g_cfg.ssrQuality + 1) % 3;
 		else if (_stricmp(arg, "off") == 0) g_cfg.ssrQuality = 0;
@@ -735,7 +761,7 @@ void __cdecl CmdModernDisplay(const char *params)
 	} else if (_stricmp(cmd, "off") == 0 || _stricmp(cmd, "light") == 0) {
 		const bool light = _stricmp(cmd, "light") == 0;
 		const bool anyGfxOn = g_cfg.brightness != 100 ||
-			g_cfg.aoQuality > 0 || g_cfg.aaQuality > 0 || g_cfg.ssrQuality > 0 ||
+			g_cfg.aoQuality > 0 || g_cfg.msaaSamples > 0 || g_cfg.aaQuality > 0 || g_cfg.ssrQuality > 0 ||
 			g_cfg.giStrength > 0.001f || g_cfg.rainFx || g_cfg.rainLighting || g_cfg.bloomStrength > 0.001f ||
 			g_cfg.bloomFlare || g_cfg.fogStrength > 0.001f || g_cfg.csmQuality > 0 ||
 			g_cfg.sunShadows > 0.001f || g_cfg.pbrRelief > 0.001f || g_cfg.carPbr > 0.001f ||
@@ -751,6 +777,7 @@ void __cdecl CmdModernDisplay(const char *params)
 		}
 		g_mdPresetApplied = true;
 		g_cfg.aoQuality     = 0;
+		g_cfg.msaaSamples   = 0;
 		g_cfg.aaQuality     = 0;
 		g_cfg.ssrQuality    = 0;
 		g_cfg.giStrength    = 0.0f;
@@ -790,6 +817,7 @@ void __cdecl CmdModernDisplay(const char *params)
 		if (g_mdPresetApplied && g_mdHasSavedGfx) {
 			g_cfg.aoQuality     = g_mdSavedGfx.aoQuality;
 			g_cfg.aoStrength    = g_mdSavedGfx.aoStrength;
+			g_cfg.msaaSamples   = g_mdSavedGfx.msaaSamples;
 			g_cfg.aaQuality     = g_mdSavedGfx.aaQuality;
 			g_cfg.ssrQuality    = g_mdSavedGfx.ssrQuality;
 			g_cfg.giStrength    = g_mdSavedGfx.giStrength;
@@ -820,6 +848,7 @@ void __cdecl CmdModernDisplay(const char *params)
 		} else {
 			g_cfg.aoQuality     = 2;
 			g_cfg.aoStrength    = 0.85f;
+			g_cfg.msaaSamples   = 4;
 			g_cfg.aaQuality     = 3;
 			g_cfg.ssrQuality    = 1;
 			g_cfg.giStrength    = 0.35f;
@@ -882,6 +911,7 @@ void __cdecl CmdModernDisplay(const char *params)
 		g_cfg.renderScale  = 1.0f;
 		if (maxMinLat) {
 			g_cfg.aoQuality     = 0;
+			g_cfg.msaaSamples   = 0;
 			g_cfg.aaQuality     = 0;
 			g_cfg.ssrQuality    = 0;
 			g_cfg.giStrength    = 0.0f;
@@ -943,8 +973,8 @@ void __cdecl CmdModernDisplay(const char *params)
 			                "{FF6EC7}<" MD_NAME "> {FFFFFF}Profiler running for {A8FFB0}%ds{FFFFFF} — play normally, report prints to chat & ModernDisplay.log"), sec);
 		}
 	} else {
-		ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {CCCCCC}Команды: /md on | off | light | native | vsync | fps | bgfps | async | reflex | prof | ao | aa | ssr | gi | bloom | hud",
-		             "{FF6EC7}<" MD_NAME "> {CCCCCC}Commands: /md on | off | light | native | vsync | fps | bgfps | async | reflex | prof | ao | aa | ssr | gi | bloom | hud"));
+		ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {CCCCCC}Команды: /md on | off | light | native | vsync | fps | bgfps | async | reflex | prof | ao | msaa | aa | ssr | gi | bloom | hud",
+		             "{FF6EC7}<" MD_NAME "> {CCCCCC}Commands: /md on | off | light | native | vsync | fps | bgfps | async | reflex | prof | ao | msaa | aa | ssr | gi | bloom | hud"));
 	}
 }
 

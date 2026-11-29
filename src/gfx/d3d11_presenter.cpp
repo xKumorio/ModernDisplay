@@ -14,6 +14,7 @@
 #include "neon_extract_bc.h"
 #include "neon_blur_bc.h"
 #include "vol_composite_bc.h"
+#include "taa_ps_bc.h"
 #include "lut_loader.h"
 #include "../core/log.h"
 #include "../core/profiler.h"
@@ -175,9 +176,13 @@ struct TaaCBData {
 	uint32_t hasHistory;
 	uint32_t hasSmaa;
 	float    baseBlend;
-	float    padTaa;
+	float    jitterX;
+	float    jitterY;
+	float    pad0;
+	float    pad1;
+	float    pad2;
 };
-static_assert(sizeof(TaaCBData) == 96, "TaaCBData must match TaaParams cbuffer");
+static_assert(sizeof(TaaCBData) == 112, "TaaCBData must match TaaParams cbuffer");
 
 struct AoDepthCBData {
 	float v0;
@@ -2136,7 +2141,7 @@ void D3D11Presenter::RenderBloom(int slot, bool use3dTex, bool flareOn)
 
 bool D3D11Presenter::CreateTaaPipeline()
 {
-	if (FAILED(m_dev->CreatePixelShader(kTaaPS, sizeof(kTaaPS), nullptr, &m_taaPS))) return false;
+	if (FAILED(m_dev->CreatePixelShader(kTaaNewPS, sizeof(kTaaNewPS), nullptr, &m_taaPS))) return false;
 	D3D11_BUFFER_DESC cbd = {};
 	cbd.ByteWidth = sizeof(TaaCBData);
 	cbd.Usage = D3D11_USAGE_DYNAMIC;
@@ -2184,7 +2189,8 @@ bool D3D11Presenter::EnsureTaaTargets(UINT w, UINT h)
 	return true;
 }
 
-void D3D11Presenter::RenderTaa(int slot, bool use3dTex, bool hasSmaa, const float reProj[16], bool useHist, const FrameCameraParams &cam)
+void D3D11Presenter::RenderTaa(int slot, bool use3dTex, bool hasSmaa, const float reProj[16], bool useHist, const FrameCameraParams &cam,
+                               float jitterX, float jitterY, bool msaaActive)
 {
 	(void)slot; (void)cam;
 	m_taaOutputSrv = nullptr;
@@ -2207,8 +2213,10 @@ void D3D11Presenter::RenderTaa(int slot, bool use3dTex, bool hasSmaa, const floa
 		cb->prevFarZ   = m_prevFarZ;
 		cb->hasHistory = histReady ? 1u : 0u;
 		cb->hasSmaa    = (hasSmaa && m_smaaWeightSrv) ? 1u : 0u;
-		cb->baseBlend  = 0.84f;
-		cb->padTaa     = 0.0f;
+		cb->baseBlend  = msaaActive ? 0.84f : 0.88f;
+		cb->jitterX    = jitterX;
+		cb->jitterY    = jitterY;
+		cb->pad0 = cb->pad1 = cb->pad2 = 0.0f;
 		m_ctx->Unmap(m_taaCB, 0);
 	}
 
@@ -3797,7 +3805,7 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	bool hasSmaa = runSmaa && (m_smaaWeightSrv != nullptr);
 
 	if (wantTaa && depthPyrReady)
-		RenderTaa(slot, has3dMask, hasSmaa, reProjF, useTempHist, qf.cam);
+		RenderTaa(slot, has3dMask, hasSmaa, reProjF, useTempHist, qf.cam, pre.jitterX, pre.jitterY, pre.msaaActive);
 	else
 		m_taaHasHist = false;
 	bool hasTaa = wantTaa && depthPyrReady && (m_taaOutputSrv != nullptr);

@@ -601,7 +601,17 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 
 	uint alphaFunc = psFlags.x & 0xFu;
 	if (alphaFunc != 0u) {
-		DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
+		if (psFlags.x & (1u << 12u)) {
+			// Hardware MSAA Alpha-to-Coverage: sharpen alpha around alphaRef using bounded screen-space derivative
+			// so cutout fences, railings, palm leaves, and trees stay solid inside and anti-aliased on edges
+			// without lifting transparent fence gaps into dithered stipple dots.
+			float aRef = asfloat(psFlags.y);
+			float fw = clamp(fwidth(cur.a), 0.04f, 0.35f);
+			cur.a = saturate((cur.a - aRef) / fw + 0.5f);
+			clip(cur.a - 0.12f);
+		} else {
+			DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
+		}
 	}
 
 	return MakeFfpOutput(cur, inp.tex7.xyz);
@@ -640,7 +650,14 @@ FfpPixelOutput ps_ffp_1tex_fog_at(VsToPs inp)
 	}
 	uint alphaFunc = psFlags.x & 0xFu;
 	if (alphaFunc != 0u) {
-		DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
+		if (psFlags.x & (1u << 12u)) {
+			float aRef = asfloat(psFlags.y);
+			float fw = clamp(fwidth(cur.a), 0.04f, 0.35f);
+			cur.a = saturate((cur.a - aRef) / fw + 0.5f);
+			clip(cur.a - 0.12f);
+		} else {
+			DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
+		}
 	}
 	return MakeFfpOutput(cur, inp.tex7.xyz);
 }

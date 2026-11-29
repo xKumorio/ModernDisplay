@@ -396,12 +396,19 @@ struct CsmCameraInput {
 	bool  hasViewProj    = false;
 	bool  inInterior     = false;
 	int   quality        = 0; // 0=off, 1=1024, 2=2048
+	int   jitterPhases   = 0; // 0=off, 8=8-phase Halton(2,3) subpixel jitter (3D-only)
+	UINT  renderW        = 0;
+	UINT  renderH        = 0;
 };
 
 struct ExecuteResult {
 	bool hudCoverage    = false;
 	bool useDirectDepth = false;
 	bool hasHudDraws    = true;
+	bool msaaActive     = false;
+	bool jitterActive   = false;
+	float jitterX       = 0.0f;
+	float jitterY       = 0.0f;
 	ID3D11ShaderResourceView *csmSrv = nullptr;
 	float csmLightVP[2][16] = {};
 	float csmWorldTexel[2]  = {};
@@ -421,6 +428,10 @@ public:
 	                     ID3D11Texture2D *const depthTex[2], ID3D11Texture2D *const depthSnapTex[2],
 	                     ID3D11Texture2D *const actorTex[2], ID3D11RenderTargetView *const hudRtv[2],
 	                     bool hasDirectDepth = false, ID3D11RenderTargetView *const matMaskRtv[2] = nullptr);
+	void BindMsaaSlotTargets(ID3D11Texture2D *const msaaColorTex[2], ID3D11RenderTargetView *const msaaColorRtv[2],
+	                         ID3D11DepthStencilView *const msaaDepthDsv[2], ID3D11ShaderResourceView *const msaaDepthSrv[2],
+	                         ID3D11RenderTargetView *const msaaMatMaskRtv[2], ID3D11ShaderResourceView *const msaaMatMaskSrv[2],
+	                         ID3D11DepthStencilView *const depthDsv[2], UINT msaaSamples, UINT msaaW, UINT msaaH);
 
 	// Replays all commands in cmd onto ctx (always called on the D3D11 Render Thread!)
 	ExecuteResult Execute(ID3D11DeviceContext *ctx, const FrameCmdBuffer &cmd, int profSlot = -1,
@@ -679,6 +690,13 @@ private:
 	void ExecuteStretchRect(ID3D11DeviceContext *ctx, const PayStretchRect &p);
 	void BindReplayTargets(ID3D11DeviceContext *ctx);
 	void ApplyReplayViewportAndScissor(ID3D11DeviceContext *ctx);
+	bool ShouldUseMsaaForPhase1() const;
+	bool ShouldUseMsaaForReplay() const;
+	bool ShouldUseA2c() const;
+	bool ShouldApplyJitter() const;
+	void BuildJitteredProj(float outProj[16]) const;
+	void ResolveMsaaColorOnly(ID3D11DeviceContext *ctx, int slot);
+	void ResolveMsaaTargets(ID3D11DeviceContext *ctx, int slot);
 
 	bool GrowRingVB(UINT needBytes);
 	bool GrowRingIB(UINT needBytes);
@@ -731,6 +749,9 @@ private:
 	ID3D11PixelShader  *m_blitPS       = nullptr;
 	ID3D11VertexShader *m_clearVS      = nullptr;
 	ID3D11PixelShader  *m_clearPS      = nullptr;
+	ID3D11PixelShader  *m_msaaResolvePS = nullptr;
+	ID3D11Buffer       *m_msaaResolveCB = nullptr;
+	ID3D11DepthStencilState *m_msaaResolveDs = nullptr;
 
 	// D3D11.1 CB1 Ring Buffer + Legacy Fallback CBs
 	ID3D11Buffer *m_cbRing        = nullptr;
@@ -781,6 +802,26 @@ private:
 	ID3D11Texture2D        *m_slotActorTex[2]     = {};
 	ID3D11RenderTargetView *m_slotHudRtv[2]       = {};
 	bool                    m_slotDirectDepthOk   = false;
+	ID3D11Texture2D          *m_slotMsaaColorTex[2]   = {};
+	ID3D11RenderTargetView   *m_slotMsaaColorRtv[2]   = {};
+	ID3D11DepthStencilView   *m_slotMsaaDepthDsv[2]   = {};
+	ID3D11ShaderResourceView *m_slotMsaaDepthSrv[2]   = {};
+	ID3D11RenderTargetView   *m_slotMsaaMatMaskRtv[2] = {};
+	ID3D11ShaderResourceView *m_slotMsaaMatMaskSrv[2] = {};
+	ID3D11DepthStencilView   *m_slotDepthDsv[2]       = {};
+	UINT                      m_slotMsaaSamples       = 1;
+	UINT                      m_slotMsaaW             = 0;
+	UINT                      m_slotMsaaH             = 0;
+	int                       m_execSlot              = -1;
+	bool                      m_msaaActive            = false;
+	bool                      m_repResolvedMsaa       = false;
+	bool                      m_repEverUsedMsaa       = false;
+	uint32_t                  m_jitterPhase           = 0;
+	bool                      m_execJitterActive      = false;
+	float                     m_execJitterPxX         = 0.0f;
+	float                     m_execJitterPxY         = 0.0f;
+	float                     m_execJitterNdcX        = 0.0f;
+	float                     m_execJitterNdcY        = 0.0f;
 
 	// Phase 1 logical HUD & lazy-snapshot tracking state
 	ID3D11Texture2D        *m_after3dColor = nullptr;

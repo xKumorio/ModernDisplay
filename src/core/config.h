@@ -37,7 +37,8 @@ struct DisplayConfig {
 	int         bgFpsLimit      = 30;   // 0 = off, >0 = FPS cap when unfocused / minimized
 	int         aoQuality       = 0;    // 0 = off, 1 = low, 2 = medium, 3 = high (D3D11 Temporal XeGTAO)
 	float       aoStrength      = 0.85f;
-	int         aaQuality       = 0;    // 0 = off, 1 = SMAA 1x Med, 2 = SMAA 1x High, 3 = SMAA T2x (Temporal AA)
+	int         msaaSamples     = 0;    // 0 = off, 2 = 2x, 4 = 4x, 8 = 8x (Native D3D11 Hardware MSAA + A2C, 3D-only)
+	int         aaQuality       = 0;    // 0 = off, 1 = SMAA 1x Med, 2 = SMAA 1x High, 3 = Subpixel-Jittered TAA
 	int         ssrQuality      = 0;    // 0 = off, 1 = Med (water + rain wet roads), 2 = High (32-step SSR)
 	float       giStrength      = 0.0f; // 0.00..1.00 Temporal Screen-Space Global Illumination (SSGI color bounce)
 	bool        ssgiDisplayRes  = false;
