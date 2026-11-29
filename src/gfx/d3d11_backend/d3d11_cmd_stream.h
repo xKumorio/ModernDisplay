@@ -396,10 +396,6 @@ struct CsmCameraInput {
 	bool  hasViewProj    = false;
 	bool  inInterior     = false;
 	int   quality        = 0; // 0=off, 1=1024, 2=2048
-	// Native NVIDIA DLAA Halton(2,3) subpixel jitter (native 2D HUD preserved)
-	UINT  nativeW        = 0;
-	UINT  nativeH        = 0;
-	int   jitterPhases   = 0; // 0=off, 8=DLAA
 };
 
 struct ExecuteResult {
@@ -412,10 +408,6 @@ struct ExecuteResult {
 	float csmInvRes         = 0.0f;
 	float csmSplitDist[2]   = { 26.0f, 128.0f };
 	bool  csmValid          = false;
-	// Native DLAA jitter outputs
-	float jitterX       = 0.0f;
-	float jitterY       = 0.0f;
-	bool  jitterActive  = false;
 };
 
 // D3D11 Render-Thread Executor: Two-Phase CB1-Ring + Front-to-Back Opaque/Cutout Sorting + Auto GPU Instancing +
@@ -815,13 +807,6 @@ private:
 	ID3D11RenderTargetView *m_repMatMaskRtv = nullptr;
 	ID3D11Texture2D        *m_repMatMaskColor = nullptr;
 	uint8_t                 m_matTag = 0;
-
-	// Native NVIDIA DLAA Halton(2,3) Subpixel Jitter
-	int                       m_execSlot = -1;
-	bool                      m_execJitterActive = false;
-	float                     m_execJitterNdcX = 0.0f;
-	float                     m_execJitterNdcY = 0.0f;
-	uint32_t                  m_dlssJitterIdx = 0;
 
 	// PSO Caches
 	std::unordered_map<uint64_t, ID3D11BlendState *>        m_blendCache;

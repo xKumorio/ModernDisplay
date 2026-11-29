@@ -1546,13 +1546,6 @@ void D3D11Executor::EnsureFfpFrameCbSlice()
 	FfpVsFrameCBData cb = {};
 	memcpy(cb.mView, m_matView, 64);
 	memcpy(cb.mProj, m_matProj, 64);
-	if (!m_sawSnapshot && m_execJitterActive && m_execSlot >= 0 && m_execSlot < 2 &&
-	    m_curRtTex[0] == m_slotColorTex[m_execSlot] &&
-	    fabsf(cb.mProj[11] - 1.0f) < 0.02f && fabsf(cb.mProj[15]) < 0.02f &&
-	    fabsf(cb.mProj[0]) > 0.25f && fabsf(cb.mProj[5]) > 0.25f) {
-		cb.mProj[8] += m_execJitterNdcX;
-		cb.mProj[9] += m_execJitterNdcY;
-	}
 	cb.viewport[0] = m_curVp.TopLeftX;
 	cb.viewport[1] = m_curVp.TopLeftY;
 	cb.viewport[2] = (m_curVp.Width  > 0.5f) ? (1.0f / m_curVp.Width)  : 1.0f;
@@ -1602,19 +1595,7 @@ void D3D11Executor::BuildFfpVsDrawCB(FfpVsDrawCBData &cb, bool isRhw)
 		memset(&cb, 0, sizeof(cb));
 	} else {
 		if (m_dirtyVpMat) {
-			const bool applyJitter = !m_sawSnapshot && m_execJitterActive && m_execSlot >= 0 && m_execSlot < 2 &&
-			                         m_curRtTex[0] == m_slotColorTex[m_execSlot] &&
-			                         fabsf(m_matProj[11] - 1.0f) < 0.02f && fabsf(m_matProj[15]) < 0.02f &&
-			                         fabsf(m_matProj[0]) > 0.25f && fabsf(m_matProj[5]) > 0.25f;
-			if (applyJitter) {
-				float projJ[16];
-				memcpy(projJ, m_matProj, 64);
-				projJ[8] += m_execJitterNdcX;
-				projJ[9] += m_execJitterNdcY;
-				MatMul4x4_SSE2(m_matView, projJ, m_matVP);
-			} else {
-				MatMul4x4_SSE2(m_matView, m_matProj, m_matVP);
-			}
+			MatMul4x4_SSE2(m_matView, m_matProj, m_matVP);
 			m_dirtyVpMat = false;
 		}
 		memcpy(cb.mWorld, m_matWorld, 64);
@@ -1772,27 +1753,13 @@ void D3D11Executor::EnsureCustomVsCbSlices()
 	const uint32_t byteSize = maxConsts * 16u;
 	if (m_dirtyCustomVsF || !m_curCustomVsFSlice.Valid() || m_curCustomVsFSlice.byteSize < byteSize) {
 		m_dirtyCustomVsF = false;
-		const bool needInline = (m_vs && m_vs->Compiled().usesRelativeConst && !m_vs->Compiled().inlineConsts.empty());
-		const bool jitterSkin = !m_sawSnapshot && m_execJitterActive && m_execSlot >= 0 && m_execSlot < 2 &&
-		                        m_curRtTex[0] == m_slotColorTex[m_execSlot] &&
-		                        m_rs[D3DRS_ZENABLE] != D3DZB_FALSE && maxConsts >= 4u &&
-		                        (fabsf(m_vsConstF[3][0]) + fabsf(m_vsConstF[3][1]) + fabsf(m_vsConstF[3][2])) > 1e-4f;
-		if (needInline || jitterSkin) {
+		if (m_vs && m_vs->Compiled().usesRelativeConst && !m_vs->Compiled().inlineConsts.empty()) {
 			float tmp[256][4];
-			const uint32_t copyBytes = needInline ? (256u * 16u) : byteSize;
-			memcpy(tmp, m_vsConstF, copyBytes);
-			if (needInline) {
-				for (const auto &ic : m_vs->Compiled().inlineConsts) {
-					if (ic.regIndex < 256) memcpy(tmp[ic.regIndex], ic.val, 16);
-				}
+			memcpy(tmp, m_vsConstF, 256u * 16u);
+			for (const auto &ic : m_vs->Compiled().inlineConsts) {
+				if (ic.regIndex < 256) memcpy(tmp[ic.regIndex], ic.val, 16);
 			}
-			if (jitterSkin) {
-				for (int k = 0; k < 4; ++k) {
-					tmp[0][k] += m_execJitterNdcX * tmp[3][k];
-					tmp[1][k] += m_execJitterNdcY * tmp[3][k];
-				}
-			}
-			m_curCustomVsFSlice = AllocCbSlice(tmp, copyBytes);
+			m_curCustomVsFSlice = AllocCbSlice(tmp, 256u * 16u);
 		} else {
 			m_curCustomVsFSlice = AllocCbSlice(m_vsConstF, byteSize);
 		}
@@ -2767,18 +2734,6 @@ void D3D11Executor::ApplyDrawStatePacket(ID3D11DeviceContext *ctx, ID3D11DeviceC
 	}
 }
 
-static float HaltonSeq(uint32_t idx, uint32_t base)
-{
-	float f = 1.0f;
-	float r = 0.0f;
-	while (idx > 0u) {
-		f /= (float)base;
-		r += f * (float)(idx % base);
-		idx /= base;
-	}
-	return r;
-}
-
 void D3D11Executor::ApplyReplayViewportAndScissor(ID3D11DeviceContext *ctx)
 {
 	ctx->RSSetViewports(1, &m_repVp);
@@ -3604,29 +3559,6 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	m_csmWorlds.clear();
 	m_csmSkinConsts.clear();
 	m_csmSlot = profSlot;
-	m_execSlot = profSlot;
-
-	// Native NVIDIA DLAA Halton(2,3) projection jitter setup
-	m_execJitterActive = false;
-	m_execJitterNdcX = 0.0f;
-	m_execJitterNdcY = 0.0f;
-
-	if (csmCam && profSlot >= 0 && profSlot < 2 && csmCam->nativeW >= 160u && csmCam->nativeH >= 120u &&
-	    csmCam->jitterPhases > 0) {
-		const uint32_t phase = (m_dlssJitterIdx++ % (uint32_t)csmCam->jitterPhases) + 1u;
-		const float jx = HaltonSeq(phase, 2u) - 0.5f;
-		const float jy = HaltonSeq(phase, 3u) - 0.5f;
-		m_execJitterActive = true;
-		m_execJitterNdcX = (-2.0f * jx) / (float)csmCam->nativeW;
-		m_execJitterNdcY = ( 2.0f * jy) / (float)csmCam->nativeH;
-		execRes.jitterX = jx;
-		execRes.jitterY = jy;
-		execRes.jitterActive = true;
-	}
-	m_dirtyVpMat = true;
-	m_dirtyFfpFrame = true;
-	m_dirtyFfpDraw = true;
-	m_dirtyCustomVsF = true;
 
 	const bool wantCsm = (csmCam != nullptr && csmCam->quality > 0 && csmCam->hasViewProj &&
 	                      !csmCam->inInterior && csmCam->sunDirWorld[2] > 0.03f && csmCam->rain < 0.88f &&
@@ -3746,12 +3678,6 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 			m_dirtyBlend = true;
 			if (m_after3dColor) {
 				m_dirtySamplers = 0xFFFFu;
-			}
-			if (m_execJitterActive) {
-				m_dirtyVpMat = true;
-				m_dirtyFfpFrame = true;
-				m_dirtyFfpDraw = true;
-				m_dirtyCustomVsF = true;
 			}
 			ReplayOp op = {};
 			op.kind = ReplayKind::SetTargets;
@@ -4414,12 +4340,6 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				m_sawSnapshot = true;
 				m_dirtyBlend = true;
 				m_dirtyFfpPs = true;
-				if (m_execJitterActive) {
-					m_dirtyVpMat = true;
-					m_dirtyFfpFrame = true;
-					m_dirtyFfpDraw = true;
-					m_dirtyCustomVsF = true;
-				}
 				m_snapFlushedEarly = false;
 				m_snapSlot = p.slot;
 				m_snapOpIdx = m_ops.size();

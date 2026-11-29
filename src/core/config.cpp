@@ -55,11 +55,6 @@ const char *RenderBackendName(RenderBackend b)
 	return (b == RenderBackend::D3D11) ? "d3d11" : "d3d9";
 }
 
-const char *DlssModeName(int m)
-{
-	return (m == 1) ? "dlaa" : "off";
-}
-
 void FormatFpsLimit(int v, char *buf, size_t cap)
 {
 	if (v < 0)      snprintf(buf, cap, "auto");
@@ -398,13 +393,6 @@ void ConfigSave()
 			"; Empty or off - disabled.\n"
 			"lut=%s\n\n"
 
-			"; Hardware NVIDIA DLAA (100%% native resolution Tensor-Core AI Anti-Aliasing, Preset K Transformer on RTX).\n"
-			"; Smooths ONLY the 3D world while keeping SA-MP chat, nametags, radar, and dialogs at 100%% native resolution.\n"
-			"; In-game: /md dlss <off|dlaa>  (or /md dlaa [on|off])\n"
-			";   off  - disabled (default)\n"
-			";   dlaa - 100%% native resolution Tensor-Core AI Anti-Aliasing (Preset K Transformer)\n"
-			"dlss=%s\n\n"
-
 			"; Internal SSAA supersampling scale (1.00 = native, 1.25..2.00 = SSAA + Catmull-Rom downscale).\n"
 			"; In-game: /md ssaa <1.0-2.0>\n"
 			";   1.00       - native resolution (default)\n"
@@ -490,7 +478,6 @@ void ConfigSave()
 			g_cfg.deband ? 1 : 0,
 			g_cfg.output10Bit ? 1 : 0,
 			g_cfg.lutName[0] ? g_cfg.lutName : "",
-			DlssModeName(g_cfg.dlssMode),
 			g_cfg.renderScale,
 			g_cfg.gammaLut ? 1 : 0,
 			ScalingModeName(g_cfg.scaling),
@@ -756,13 +743,6 @@ void ConfigSave()
 		"; Пустое значение или off — выключено.\n"
 		"lut=%s\n\n"
 
-		"; Аппаратный NVIDIA DLAA (нейросетевое сглаживание в 100%% родном разрешении на Tensor Cores RTX, Preset K).\n"
-		"; Сглаживает ТОЛЬКО 3D-мир, оставляя чат SA-MP, ники, радар и диалоги в 100%% нативном разрешении.\n"
-		"; Команда в игре: /md dlss <off|dlaa>  (или /md dlaa [on|off])\n"
-		";   off  — выключен (по умолчанию)\n"
-		";   dlaa — 100%% родное разрешение + нейросетевое сглаживание (Preset K Transformer)\n"
-		"dlss=%s\n\n"
-
 		"; Внутренний SSAA суперсэмплинг (1.00 = родное разрешение, 1.25..2.00 = SSAA + Catmull-Rom даунскейл).\n"
 		"; Команда в игре: /md ssaa <1.0-2.0>\n"
 		";   1.00       — родное разрешение (по умолчанию)\n"
@@ -848,7 +828,6 @@ void ConfigSave()
 		g_cfg.deband ? 1 : 0,
 		g_cfg.output10Bit ? 1 : 0,
 		g_cfg.lutName[0] ? g_cfg.lutName : "",
-		DlssModeName(g_cfg.dlssMode),
 		g_cfg.renderScale,
 		g_cfg.gammaLut ? 1 : 0,
 		ScalingModeName(g_cfg.scaling),
@@ -1077,10 +1056,7 @@ void ConfigLoad()
 		} else if (_stricmp(k, "lut") == 0) {
 			if (_stricmp(v, "off") == 0 || strcmp(v, "0") == 0) g_cfg.lutName[0] = 0;
 			else strncpy_s(g_cfg.lutName, v, _TRUNCATE);
-		} else if (_stricmp(k, "dlss") == 0 || _stricmp(k, "dlaa") == 0) {
-			if (_stricmp(v, "dlaa") == 0 || _stricmp(v, "on") == 0 || strcmp(v, "1") == 0) g_cfg.dlssMode = 1;
-			else g_cfg.dlssMode = 0;
-		} else if (_stricmp(k, "upscaler") == 0 || _stricmp(k, "fsr") == 0) {
+		} else if (_stricmp(k, "dlss") == 0 || _stricmp(k, "dlaa") == 0 || _stricmp(k, "upscaler") == 0 || _stricmp(k, "fsr") == 0) {
 			hasLegacyKey = true;
 		} else if (_stricmp(k, "render_scale") == 0 || _stricmp(k, "ssaa") == 0) {
 			g_cfg.renderScale = ClampF((float)atof(v), 1.0f, 2.0f);
@@ -1135,7 +1111,7 @@ void ConfigLoad()
 	char fpsStr[16];
 	FormatFpsLimit(g_cfg.fpsLimit, fpsStr, sizeof(fpsStr));
 	Log("Config: path='%s'", path);
-	Log("Config: backend=%s, reflex=%s, async=%d, cache=%d, managed=%d, hiz=%d, shot=%d, fps=%s, bgfps=%d, ao=%d(%.2f), aa=%d, ssr=%d, gi=%.2f, rainfx=%d, bloom=%.2f(flare=%d), fog=%.2f, tm=%d, clarity=%.2f, cas=%.2f(3d=%d), af=%dx, vib=%.2f, deband=%d, 10b=%d, lut='%s', dlss=%s, ssaa=%.2f, scale=%s, gamma=%d, hud=%d, win=%d",
+	Log("Config: backend=%s, reflex=%s, async=%d, cache=%d, managed=%d, hiz=%d, shot=%d, fps=%s, bgfps=%d, ao=%d(%.2f), aa=%d, ssr=%d, gi=%.2f, rainfx=%d, bloom=%.2f(flare=%d), fog=%.2f, tm=%d, clarity=%.2f, cas=%.2f(3d=%d), af=%dx, vib=%.2f, deband=%d, 10b=%d, lut='%s', ssaa=%.2f, scale=%s, gamma=%d, hud=%d, win=%d",
 		RenderBackendName(g_cfg.backend), ReflexModeName(g_cfg.reflex), g_cfg.asyncPresent ? 1 : 0, g_cfg.stateCache ? 1 : 0, g_cfg.smartManaged ? 1 : 0, g_cfg.hizCull ? 1 : 0,
 		g_cfg.asyncScreenshot ? 1 : 0, fpsStr, g_cfg.bgFpsLimit,
 		g_cfg.aoQuality, g_cfg.aoStrength, g_cfg.aaQuality, g_cfg.ssrQuality,
@@ -1143,7 +1119,7 @@ void ConfigLoad()
 		g_cfg.bloomStrength, g_cfg.bloomFlare ? 1 : 0, g_cfg.fogStrength, g_cfg.tonemapMode, g_cfg.clarity,
 		g_cfg.sharpness, g_cfg.depthCas ? 1 : 0, g_cfg.anisotropy,
 		g_cfg.vibrance, g_cfg.deband ? 1 : 0, g_cfg.output10Bit ? 1 : 0, g_cfg.lutName,
-		DlssModeName(g_cfg.dlssMode), g_cfg.renderScale,
+		g_cfg.renderScale,
 		ScalingModeName(g_cfg.scaling), g_cfg.gammaLut ? 1 : 0, g_cfg.overlay ? 1 : 0,
 		g_cfg.forceWindowed ? 1 : 0);
 }

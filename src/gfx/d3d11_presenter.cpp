@@ -14,7 +14,6 @@
 #include "neon_extract_bc.h"
 #include "neon_blur_bc.h"
 #include "vol_composite_bc.h"
-#include "dlss_prep_bc.h"
 #include "lut_loader.h"
 #include "../core/log.h"
 #include "../core/profiler.h"
@@ -277,17 +276,6 @@ struct SmaaCBData {
 };
 static_assert(sizeof(SmaaCBData) == 32, "SmaaCBData must match SmaaParams cbuffer");
 
-struct DlssPrepCBData {
-	float    currToPrevClip[16];
-	float    renderSize[2];
-	float    invRenderSize[2];
-	float    aoStrength;
-	float    giStrength;
-	uint32_t flags;
-	float    pad0;
-};
-static_assert(sizeof(DlssPrepCBData) == 96, "DlssPrepCBData must match DlssPrepParams cbuffer");
-
 struct HudCBData {
 	float invSwapW;
 	float invSwapH;
@@ -495,7 +483,6 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 			if (SUCCEEDED(adapter->GetDesc(&desc))) {
 				gpuName = WideToUtf8(desc.Description);
 				vendorId = desc.VendorId;
-				m_adapterLuid = desc.AdapterLuid;
 			}
 			adapter->Release();
 		}
@@ -563,7 +550,6 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	bool taaReady   = CreateTaaPipeline();   // Non-fatal
 	bool wlReady    = CreateWorldLightingPipeline(); // Non-fatal
 	bool volReady   = CreateVolNeonPipeline();       // Non-fatal
-	bool dlaaReady  = CreateDlaaPipeline();          // Non-fatal
 	bool hudReady   = CreateHudPipeline();   // Non-fatal
 	(void)CreateHiZPipeline();               // Non-fatal
 	UpdateLutIfChanged();
@@ -589,11 +575,11 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	if (m_thread)
 		SetThreadPriority(m_thread, THREAD_PRIORITY_ABOVE_NORMAL);
 
-	Log("D3D11: Presenter ready on %s (vendor 0x%04X, FL 0x%X, %ux%u, %s, FLIP_DISCARD, tearing=%d, async=%d, ao=%d, ssr=%d, ssgi=%d, bloom=%d, taa=%d, smaa=%d, wl=%d, vol=%d, dlaa=%d, hud=%d)",
+	Log("D3D11: Presenter ready on %s (vendor 0x%04X, FL 0x%X, %ux%u, %s, FLIP_DISCARD, tearing=%d, async=%d, ao=%d, ssr=%d, ssgi=%d, bloom=%d, taa=%d, smaa=%d, wl=%d, vol=%d, hud=%d)",
 		gpuName.c_str(), vendorId, (unsigned)actualFl, m_swapW, m_swapH,
 		(m_swapFormat == DXGI_FORMAT_R10G10B10A2_UNORM) ? "10-bit" : "8-bit",
 		m_tearingSupported ? 1 : 0, m_thread ? 1 : 0,
-		aoReady ? 1 : 0, ssrReady ? 1 : 0, ssgiReady ? 1 : 0, bloomReady ? 1 : 0, taaReady ? 1 : 0, smaaReady ? 1 : 0, wlReady ? 1 : 0, volReady ? 1 : 0, dlaaReady ? 1 : 0, hudReady ? 1 : 0);
+		aoReady ? 1 : 0, ssrReady ? 1 : 0, ssgiReady ? 1 : 0, bloomReady ? 1 : 0, taaReady ? 1 : 0, smaaReady ? 1 : 0, wlReady ? 1 : 0, volReady ? 1 : 0, hudReady ? 1 : 0);
 	return true;
 }
 
@@ -611,7 +597,6 @@ void D3D11Presenter::Shutdown()
 	}
 
 	m_reflex.Disable();
-	m_dlssBridge.Shutdown();
 
 	UnbindSharedTextures();
 	ReleaseVolNeonTargets();
@@ -632,8 +617,6 @@ void D3D11Presenter::Shutdown()
 	m_loadedLutName.clear();
 	m_loadedBrightness = 100;
 
-	SafeRelease(m_dlssPrepCB);
-	SafeRelease(m_dlssPrepPS);
 	SafeRelease(m_volNeonCB);
 	SafeRelease(m_volCompositePS);
 	SafeRelease(m_neonBlurPS);
@@ -2867,94 +2850,6 @@ bool D3D11Presenter::RenderVolumetricAndNeon(int slot, float sunShaftsStr, float
 	return true;
 }
 
-bool D3D11Presenter::CreateDlaaPipeline()
-{
-	if (!m_dev) return false;
-	if (FAILED(m_dev->CreatePixelShader(kDlssPrepPS, sizeof(kDlssPrepPS), nullptr, &m_dlssPrepPS)) || !m_dlssPrepPS)
-		return false;
-
-	D3D11_BUFFER_DESC cbd = {};
-	cbd.Usage = D3D11_USAGE_DYNAMIC;
-	cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-	cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-	cbd.ByteWidth = sizeof(DlssPrepCBData);
-	if (FAILED(m_dev->CreateBuffer(&cbd, nullptr, &m_dlssPrepCB)) || !m_dlssPrepCB) return false;
-	return true;
-}
-
-ID3D11ShaderResourceView *D3D11Presenter::RunDlaa(int slot, float jitterX, float jitterY,
-                                                  bool hasAo, float aoStrength, ID3D11ShaderResourceView *ssrSrv,
-                                                  bool hasSsgi, float giStrength, const float reProj[16], bool useHist,
-                                                  bool resetHistory, float frameDeltaMs, uint64_t frameId)
-{
-	(void)slot;
-	if (!m_dlssPrepPS || !m_dlssPrepCB || !m_active3dSrv || !m_activeDepthSrv ||
-	    m_gameW < 64 || m_gameH < 64 || m_dlssBridge.IsUnavailable())
-		return nullptr;
-
-	if (!m_dlssBridge.EnsureReady(m_dev, m_adapterLuid, DLSS_MODE_DLAA, m_gameW, m_gameH, m_gameW, m_gameH))
-		return nullptr;
-
-	ID3D11RenderTargetView *colRtv = nullptr, *mvRtv = nullptr, *depRtv = nullptr;
-	if (!m_dlssBridge.BeginInputs(colRtv, mvRtv, depRtv))
-		return nullptr;
-
-	D3D11_MAPPED_SUBRESOURCE ms = {};
-	if (SUCCEEDED(m_ctx->Map(m_dlssPrepCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
-		auto *cb = (DlssPrepCBData *)ms.pData;
-		if (reProj) {
-			memcpy(cb->currToPrevClip, reProj, sizeof(cb->currToPrevClip));
-		} else {
-			memset(cb->currToPrevClip, 0, sizeof(cb->currToPrevClip));
-			cb->currToPrevClip[0] = cb->currToPrevClip[5] = cb->currToPrevClip[10] = cb->currToPrevClip[15] = 1.0f;
-		}
-		cb->renderSize[0]    = (float)m_gameW;
-		cb->renderSize[1]    = (float)m_gameH;
-		cb->invRenderSize[0] = 1.0f / (float)m_gameW;
-		cb->invRenderSize[1] = 1.0f / (float)m_gameH;
-		cb->aoStrength       = hasAo ? aoStrength : 0.0f;
-		cb->giStrength       = hasSsgi ? giStrength : 0.0f;
-		uint32_t f = 0;
-		if (hasAo && m_aoOutputSrv)       f |= 1u;
-		if (ssrSrv)                       f |= 2u;
-		if (hasSsgi && m_ssgiOutputSrv)   f |= 4u;
-		if (useHist && !resetHistory)     f |= 8u;
-		cb->flags = f;
-		cb->pad0  = 0.0f;
-		m_ctx->Unmap(m_dlssPrepCB, 0);
-	}
-
-	ID3D11SamplerState *smps[2] = { m_smpPoint, m_smpLinear };
-	ID3D11ShaderResourceView *prepSrvs[5] = {
-		m_active3dSrv,
-		m_activeDepthSrv,
-		(hasAo && m_aoOutputSrv) ? m_aoOutputSrv : nullptr,
-		ssrSrv,
-		(hasSsgi && m_ssgiOutputSrv) ? m_ssgiOutputSrv : nullptr,
-	};
-	ID3D11ShaderResourceView *null5[5] = {};
-	ID3D11RenderTargetView *null3[3] = {};
-	ID3D11RenderTargetView *mrts[3] = { colRtv, mvRtv, depRtv };
-	D3D11_VIEWPORT vpR = { 0.0f, 0.0f, (float)m_gameW, (float)m_gameH, 0.0f, 1.0f };
-	m_ctx->RSSetViewports(1, &vpR);
-	m_ctx->RSSetState(m_rsNoCull);
-	m_ctx->OMSetBlendState(m_bsOpaque, nullptr, 0xFFFFFFFFu);
-	m_ctx->OMSetDepthStencilState(m_dsOff, 0);
-	m_ctx->IASetInputLayout(nullptr);
-	m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-	m_ctx->VSSetShader(m_blitVS, nullptr, 0);
-	m_ctx->PSSetShader(m_dlssPrepPS, nullptr, 0);
-	m_ctx->PSSetConstantBuffers(0, 1, &m_dlssPrepCB);
-	m_ctx->PSSetSamplers(0, 2, smps);
-	m_ctx->OMSetRenderTargets(3, mrts, nullptr);
-	m_ctx->PSSetShaderResources(0, 5, prepSrvs);
-	m_ctx->Draw(3, 0);
-	m_ctx->PSSetShaderResources(0, 5, null5);
-	m_ctx->OMSetRenderTargets(3, null3, nullptr);
-
-	return m_dlssBridge.Evaluate(m_ctx, jitterX, jitterY, frameDeltaMs, resetHistory, frameId);
-}
-
 void D3D11Presenter::UpdateSwapFormatIfChanged()
 {
 	if (!m_swapChain || m_swapW == 0 || m_swapH == 0) return;
@@ -3768,16 +3663,12 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	float dynLightStr  = world ? g_cfg.dynLights  : 0.0f;
 	int tonemapMode = world ? g_cfg.tonemapMode : 0;
 	float clarity = world ? g_cfg.clarity : 0;
-	const bool wantDlaa = world && (g_cfg.dlssMode == 1) && (g_cfg.renderScale <= 1.01f) &&
-	                      !m_dlssBridge.IsUnavailable() && (m_dlssPrepPS != nullptr);
-	if (!wantDlaa && g_cfg.dlssMode == 0 && m_dlssBridge.IsActive())
-		m_dlssBridge.ReleaseSession();
 
 	m_activeDepthSrv   = (pre.useDirectDepth && m_directDepthSrv[slot]) ? m_directDepthSrv[slot] : m_sharedDepthSrv[slot];
 	m_activeRaw3dSrv   = pre.hasHudDraws ? m_shared3dSrv[slot] : m_sharedSrv[slot];
 	m_activeMatMaskSrv = m_matMaskSrv[slot];
 	bool has3dMask = world && qf.has3dMask && m_activeRaw3dSrv &&
-	                 (g_cfg.depthCas || g_cfg.brightness != 100 || ssrQuality > 0 || wantDlaa);
+	                 (g_cfg.depthCas || g_cfg.brightness != 100 || ssrQuality > 0);
 	bool hasLut = world && (m_lutSrv != nullptr && m_lutSize >= 2.0f);
 	bool hasDepth = world && qf.hasDepth && (m_activeDepthSrv != nullptr);
 
@@ -3814,7 +3705,7 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	bool wantAo    = (aoQuality > 0 && hasDepth && m_aoPS != nullptr);
 	bool wantSsr   = (ssrQuality > 0 && hasDepth && qf.cam.hasViewProj && !qf.cam.inInterior && m_ssrPS != nullptr);
 	bool wantSsgi  = (giStr > 0.001f && hasDepth && m_ssgiPS != nullptr);
-	bool wantTaa   = (aaQuality >= 3 && !wantDlaa && hasDepth && qf.cam.hasViewProj && m_taaPS != nullptr);
+	bool wantTaa   = (aaQuality >= 3 && hasDepth && qf.cam.hasViewProj && m_taaPS != nullptr);
 	bool wantBloom = (bloomStr > 0.001f && m_bloomPrePS != nullptr);
 	bool wantDepthPyr = wantWorldLight || wantVolNeon || wantAo || wantSsr || wantSsgi || wantTaa;
 
@@ -3826,25 +3717,22 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		HiZInvalidate();
 	}
 
-	// Compute shared exact 64-bit inverse ViewProj and camera world pos ONCE for WorldLighting, Volumetric, SSR, DLAA, and Temporal passes
+	// Compute shared exact 64-bit inverse ViewProj and camera world pos ONCE for WorldLighting, Volumetric, SSR, and Temporal passes
 	double currVP[16] = {};
 	double invCurrVP[16] = {};
 	float  camPosW[3] = {};
-	float  camFwdW[3] = { 0.0f, 1.0f, 0.0f };
 	bool   validCurrVP = false;
-	if (qf.cam.hasViewProj && (depthPyrReady || wantDlaa) &&
-	    (wantWorldLight || wantVolNeon || wantSsr || wantAo || wantSsgi || wantTaa || wantDlaa)) {
+	if (qf.cam.hasViewProj && depthPyrReady &&
+	    (wantWorldLight || wantVolNeon || wantSsr || wantAo || wantSsgi || wantTaa)) {
 		for (int k = 0; k < 16; ++k) currVP[k] = (double)qf.cam.viewProj[k];
 		validCurrVP = Invert4x4Double(currVP, invCurrVP);
 		const float *vm = qf.cam.viewMat;
 		camPosW[0] = -(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]);
 		camPosW[1] = -(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]);
 		camPosW[2] = -(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]);
-		const float fl = sqrtf(vm[2] * vm[2] + vm[6] * vm[6] + vm[10] * vm[10]);
-		if (fl > 1e-4f) { camFwdW[0] = vm[2] / fl; camFwdW[1] = vm[6] / fl; camFwdW[2] = vm[10] / fl; }
 	}
 
-	const bool needHudRestore = pre.hasHudDraws && has3dMask && (g_cfg.depthCas || wantDlaa) && m_hudRestorePS;
+	const bool needHudRestore = pre.hasHudDraws && has3dMask && g_cfg.depthCas && m_hudRestorePS;
 	const bool skipWlFull = (!pre.hasHudDraws || needHudRestore) && has3dMask;
 	bool hasWorldLight = false;
 	if (wantWorldLight && depthPyrReady && validCurrVP) {
@@ -3865,10 +3753,10 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		}
 	}
 
-	// Compute shared currClip -> prevClip reprojection matrix ONCE for Temporal XeGTAO, SSGI, SMAA T2x & Hardware DLAA
+	// Compute shared currClip -> prevClip reprojection matrix ONCE for Temporal XeGTAO, SSGI & SMAA T2x
 	float reProjF[16] = {};
 	bool useTempHist = false;
-	if (qf.cam.hasViewProj && ((depthPyrReady && (wantAo || wantSsgi || wantTaa)) || wantDlaa)) {
+	if (qf.cam.hasViewProj && depthPyrReady && (wantAo || wantSsgi || wantTaa)) {
 		useTempHist = m_hasPrevViewProj && validCurrVP;
 		if (useTempHist) {
 			for (int r = 0; r < 4; ++r) {
@@ -3902,58 +3790,23 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		m_ssgiHasHist = false;
 	bool hasSsgi = wantSsgi && depthPyrReady && (m_ssgiOutputSrv != nullptr);
 
-	// Hardware NVIDIA DLAA (100% native resolution Tensor-Core AI Anti-Aliasing, native 2D HUD preserved)
-	bool usedDlaa = false;
-	if (wantDlaa && hasDepth && m_active3dSrv) {
-		bool resetHistory = !useTempHist || !m_hasPrevCamPose;
-		if (!resetHistory && validCurrVP) {
-			const float dx = camPosW[0] - m_prevCamPosW[0];
-			const float dy = camPosW[1] - m_prevCamPosW[1];
-			const float dz = camPosW[2] - m_prevCamPosW[2];
-			const float dotFwd = camFwdW[0] * m_prevCamFwdW[0] + camFwdW[1] * m_prevCamFwdW[1] + camFwdW[2] * m_prevCamFwdW[2];
-			if ((dx * dx + dy * dy + dz * dz) > 144.0f || dotFwd < 0.35f)
-				resetHistory = true;
-		}
-		float emaMs = LoadAtomicFloat(&m_emaFrameMsBits);
-		if (emaMs < 0.5f || emaMs > 200.0f) emaMs = 16.67f;
-		ID3D11ShaderResourceView *dlaaSrv = RunDlaa(
-			slot, pre.jitterX, pre.jitterY,
-			hasAo, aoStrength, ssrOutput, hasSsgi, giStr,
-			reProjF, useTempHist, resetHistory, emaMs, qf.frameId);
-		if (dlaaSrv) {
-			m_active3dSrv = dlaaSrv;
-			if (!has3dMask || !pre.hasHudDraws)
-				m_activeFullSrv = dlaaSrv;
-			usedDlaa = true;
-		}
-		if (validCurrVP) {
-			memcpy(m_prevCamPosW, camPosW, sizeof(m_prevCamPosW));
-			memcpy(m_prevCamFwdW, camFwdW, sizeof(m_prevCamFwdW));
-			m_hasPrevCamPose = true;
-		} else {
-			m_hasPrevCamPose = false;
-		}
-	} else {
-		m_hasPrevCamPose = false;
-	}
-
-	bool runSmaa = !usedDlaa && (aaQuality > 0 && m_smaaEdgePS != nullptr && m_smaaWeightPS != nullptr);
+	bool runSmaa = (aaQuality > 0 && m_smaaEdgePS != nullptr && m_smaaWeightPS != nullptr);
 	if (runSmaa)
 		RenderSmaa(slot, (aaQuality >= 2) ? 2 : 1, has3dMask, hasDepth,
 		           hasAo ? m_aoOutputSrv : nullptr, qf.cam);
 	bool hasSmaa = runSmaa && (m_smaaWeightSrv != nullptr);
 
-	if (wantTaa && !usedDlaa && depthPyrReady)
+	if (wantTaa && depthPyrReady)
 		RenderTaa(slot, has3dMask, hasSmaa, reProjF, useTempHist, qf.cam);
 	else
 		m_taaHasHist = false;
-	bool hasTaa = wantTaa && !usedDlaa && depthPyrReady && (m_taaOutputSrv != nullptr);
+	bool hasTaa = wantTaa && depthPyrReady && (m_taaOutputSrv != nullptr);
 
 	// Save current Mip 0 linear depth + View*Proj ONCE after all temporal passes complete
 	if (depthPyrReady && (wantAo || wantSsgi || wantTaa) && m_aoPrevDepthTex && m_aoDepthTex) {
 		m_ctx->CopySubresourceRegion(m_aoPrevDepthTex, 0, 0, 0, 0, m_aoDepthTex, 0, nullptr);
 	}
-	if ((wantAo || wantSsgi || wantTaa || wantDlaa) && validCurrVP) {
+	if ((wantAo || wantSsgi || wantTaa) && validCurrVP) {
 		for (int k = 0; k < 16; ++k) m_prevViewProj[k] = currVP[k];
 		m_prevNearZ = qf.cam.nearZ;
 		m_prevFarZ  = qf.cam.farZ;
@@ -3984,14 +3837,11 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 
 	float compareSplitPx = -1.0f;
 
-	const bool postHasAo   = usedDlaa ? false : hasAo;
-	const bool postHasSsr  = usedDlaa ? false : hasSsr;
-	const bool postHasSsgi = usedDlaa ? false : hasSsgi;
 	bool is10Bit = (m_swapFormat == DXGI_FORMAT_R10G10B10A2_UNORM);
 	bool hasAnyPostFx = (sharp > 0.001f) || (fabsf(vib) > 0.001f) || (clarity > 0.001f) ||
 	                    (fogStr > 0.001f) || (tonemapMode > 0) || (compareSplitNorm >= 0.0f) ||
-	                    gammaActive || deband || hasWorldLight || hasVolNeon || usedDlaa ||
-	                    postHasAo || postHasSsr || postHasSsgi ||
+	                    gammaActive || deband || hasWorldLight || hasVolNeon ||
+	                    hasAo || hasSsr || hasSsgi ||
 	                    hasRainDrops || hasBloom || hasTaa || hasSmaa || hasLut;
 	bool needShader = is10Bit || (m_gameW != m_swapW || m_gameH != m_swapH) || hasAnyPostFx;
 
@@ -4038,16 +3888,16 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		if (usePoint)          postFlags |= 4u;
 		if (deband)            postFlags |= 8u;
 		if (bicubicSsaa)       postFlags |= 16u;
-		if (postHasAo)         postFlags |= 32u;
+		if (hasAo)             postFlags |= 32u;
 		if (hasLut)            postFlags |= 64u;
 		if (g_cfg.depthCas)    postFlags |= 128u;
 		if (hasSmaa)           postFlags |= 256u;
 		if (hasDepth)          postFlags |= 512u;
-		if (postHasSsr)        postFlags |= 1024u;
+		if (hasSsr)            postFlags |= 1024u;
 		if (hasTaa)            postFlags |= 2048u;
 		if (hasBloom)          postFlags |= 4096u;
 		if (qf.cam.inInterior) postFlags |= 8192u;
-		if (postHasSsgi)       postFlags |= 16384u;
+		if (hasSsgi)           postFlags |= 16384u;
 		if (hasRainDrops)      postFlags |= 32768u;
 
 		// Transform world sun direction into camera view space (aligned with screen +X/+Y/+Z) for Mie forward scattering
@@ -4071,7 +3921,7 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 			cb->invDstH       = (m_swapH > 0) ? (1.0f / (float)m_swapH) : (1.0f / 1080.0f);
 			cb->sharpness     = sharp;
 			cb->vibrance      = vib;
-			cb->aoStrength    = postHasAo ? aoStrength : 0.0f;
+			cb->aoStrength    = hasAo ? aoStrength : 0.0f;
 			cb->lutSize       = hasLut ? m_lutSize : 0.0f;
 			cb->flags         = postFlags;
 			cb->debandThresh  = 0.026f;
@@ -4089,7 +3939,7 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 			cb->fogStart      = qf.cam.fogStart;
 			cb->projScaleX    = qf.cam.projScaleX;
 			cb->projScaleY    = qf.cam.projScaleY;
-			cb->giStrength    = postHasSsgi ? giStr : 0.0f;
+			cb->giStrength    = hasSsgi ? giStr : 0.0f;
 			cb->rainDropAmt   = rainDropAmt;
 			cb->timeSec        = (float)(GetTickCount() & 0xFFFFFu) * 0.001f;
 			cb->camPitchZ      = qf.cam.camPitchZ;
@@ -4099,20 +3949,20 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 			m_ctx->Unmap(m_postCB, 0);
 		}
 
-		const bool use3dForPost0 = (needHudRestore || !pre.hasHudDraws || usedDlaa) && (m_active3dSrv != nullptr);
+		const bool use3dForPost0 = (needHudRestore || !pre.hasHudDraws) && (m_active3dSrv != nullptr);
 		ID3D11SamplerState *smps[2] = { m_smpLinear, m_smpPoint };
 		ID3D11ShaderResourceView *srvs[11] = {
 			use3dForPost0 ? m_active3dSrv : m_activeFullSrv,
 			m_gammaSrv,
 			has3dMask ? m_active3dSrv : nullptr,
-			postHasAo ? m_aoOutputSrv : nullptr,
+			hasAo ? m_aoOutputSrv : nullptr,
 			hasLut ? m_lutSrv : nullptr,
 			hasSmaa ? m_smaaWeightSrv : nullptr,
 			hasDepth ? m_activeDepthSrv : nullptr,
-			postHasSsr ? ssrOutput : nullptr,
+			hasSsr ? ssrOutput : nullptr,
 			hasBloom ? m_bloomUpSrv[0] : nullptr,
 			hasTaa ? m_taaOutputSrv : nullptr,
-			postHasSsgi ? m_ssgiOutputSrv : nullptr,
+			hasSsgi ? m_ssgiOutputSrv : nullptr,
 		};
 
 		m_ctx->OMSetRenderTargets(1, &m_backBufferRtv, nullptr);

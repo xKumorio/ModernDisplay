@@ -4391,16 +4391,6 @@ PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11
 	memcpy(csmIn.viewProj, cam.viewProj, sizeof(csmIn.viewProj));
 	memcpy(csmIn.sunDirWorld, cam.sunDirWorld, sizeof(csmIn.sunDirWorld));
 
-	// Native NVIDIA DLAA Halton(2,3) 8-phase subpixel jitter (2D HUD stays 100% native & unjittered!)
-	const UINT natW = self->m_pp.BackBufferWidth;
-	const UINT natH = self->m_pp.BackBufferHeight;
-	csmIn.nativeW = natW;
-	csmIn.nativeH = natH;
-	if (cam.hasViewProj && !self->m_frontEndFrame && natW >= 320u && natH >= 240u &&
-	    g_cfg.renderScale <= 1.01f && g_cfg.dlssMode == 1 && !self->m_presenter.IsDlssUnavailable()) {
-		csmIn.jitterPhases = 8;
-	}
-
 	const ExecuteResult r = self->m_executor.Execute(ctx, self->m_cmdBuf[slot], slot, &csmIn);
 	self->m_cmdBuf[slot].ReleaseRetained();
 	PrePresentResult res = {};
@@ -4413,9 +4403,6 @@ PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11
 	memcpy(res.csm.lightVP, r.csmLightVP, sizeof(res.csm.lightVP));
 	memcpy(res.csm.worldTexel, r.csmWorldTexel, sizeof(res.csm.worldTexel));
 	memcpy(res.csm.splitDist, r.csmSplitDist, sizeof(res.csm.splitDist));
-	res.jitterX         = r.jitterX;
-	res.jitterY         = r.jitterY;
-	res.jitterActive    = r.jitterActive;
 	return res;
 }
 

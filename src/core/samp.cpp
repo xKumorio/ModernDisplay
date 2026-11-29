@@ -168,9 +168,8 @@ void __cdecl CmdModernDisplay(const char *params)
 			g_cfg.bloomStrength * 100.0f, g_cfg.fogStrength * 100.0f, kTmNames[tmIdx]);
 		static const char *kCsmNames[3] = { "OFF", "MED", "HIGH" };
 		int csmIdx = (g_cfg.csmQuality >= 0 && g_cfg.csmQuality <= 2) ? g_cfg.csmQuality : 0;
-		ChatPrintf("{CCCCCC}CSM: {FFFFFF}%s {CCCCCC}| SSS: {FFFFFF}%.0f%% {CCCCCC}| PBR: {FFFFFF}%.0f%% {CCCCCC}| CarPBR: {FFFFFF}%.0f%% {CCCCCC}| DLAA: {FFFFFF}%s {CCCCCC}| Sky: {FFFFFF}%.0f%% {CCCCCC}| Lights: {FFFFFF}%.0f%%",
+		ChatPrintf("{CCCCCC}CSM: {FFFFFF}%s {CCCCCC}| SSS: {FFFFFF}%.0f%% {CCCCCC}| PBR: {FFFFFF}%.0f%% {CCCCCC}| CarPBR: {FFFFFF}%.0f%% {CCCCCC}| Sky: {FFFFFF}%.0f%% {CCCCCC}| Lights: {FFFFFF}%.0f%%",
 			kCsmNames[csmIdx], g_cfg.sunShadows * 100.0f, g_cfg.pbrRelief * 100.0f, g_cfg.carPbr * 100.0f,
-			g_cfg.dlssMode == 1 ? "ON" : "OFF",
 			g_cfg.skyClouds * 100.0f, g_cfg.dynLights * 100.0f);
 		ChatPrintf("{CCCCCC}Render {FFFFFF}%ux%u {CCCCCC}-> output {FFFFFF}%ux%u @ %uHz {CCCCCC}| VSync {FFFFFF}%s {CCCCCC}| Focus {FFFFFF}%s",
 		           t.gameW, t.gameH, t.swapW, t.swapH, t.refreshHz, g_cfg.vsync ? "ON" : "OFF",
@@ -639,17 +638,6 @@ void __cdecl CmdModernDisplay(const char *params)
 			ConfigSave();
 			ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}3D LUT: {A8FFB0}%s", g_cfg.lutName);
 		}
-	} else if (_stricmp(cmd, "dlss") == 0 || _stricmp(cmd, "dlaa") == 0) {
-		bool enable = false;
-		if (!arg[0]) enable = (g_cfg.dlssMode != 1);
-		else if (_stricmp(arg, "dlaa") == 0 || _stricmp(arg, "on") == 0 || strcmp(arg, "1") == 0) enable = true;
-		else if (_stricmp(arg, "off") == 0 || strcmp(arg, "0") == 0) enable = false;
-		else enable = ParseBoolArg(arg, g_cfg.dlssMode == 1);
-		g_cfg.dlssMode = enable ? 1 : 0;
-		if (enable && g_cfg.renderScale > 1.01f) g_cfg.renderScale = 1.0f;
-		ConfigNotifyChanged();
-		ConfigSave();
-		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}NVIDIA DLAA (Native AI AA): {A8FFB0}%s", enable ? "ON" : "OFF");
 	} else if (_stricmp(cmd, "ssaa") == 0 || _stricmp(cmd, "res") == 0) {
 		if (!arg[0]) {
 			g_cfg.renderScale = (g_cfg.renderScale > 1.05f) ? 1.0f : 1.5f;
@@ -659,7 +647,6 @@ void __cdecl CmdModernDisplay(const char *params)
 			if (sc > 10.0f) sc *= 0.01f;
 			g_cfg.renderScale = (sc < 1.0f) ? 1.0f : (sc > 2.0f ? 2.0f : sc);
 		}
-		if (g_cfg.renderScale > 1.01f) g_cfg.dlssMode = 0;
 		ConfigNotifyChanged();
 		ConfigSave();
 		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}SSAA Render Scale: {A8FFB0}%.2fx", g_cfg.renderScale);
@@ -756,7 +743,7 @@ void __cdecl CmdModernDisplay(const char *params)
 			g_cfg.skyClouds > 0.001f || g_cfg.dynLights > 0.001f ||
 			g_cfg.tonemapMode > 0 ||
 			g_cfg.clarity > 0.001f || g_cfg.sharpness > 0.001f || (g_cfg.vibrance > 0.001f || g_cfg.vibrance < -0.001f) ||
-			g_cfg.anisotropy > 0 || g_cfg.deband || g_cfg.output10Bit || g_cfg.dlssMode > 0 ||
+			g_cfg.anisotropy > 0 || g_cfg.deband || g_cfg.output10Bit ||
 			g_cfg.renderScale > 1.01f || g_cfg.lutName[0] != 0;
 		if (anyGfxOn && !g_mdPresetApplied) {
 			g_mdSavedGfx = g_cfg;
@@ -789,7 +776,6 @@ void __cdecl CmdModernDisplay(const char *params)
 		g_cfg.anisotropy    = light ? 4 : 0;
 		g_cfg.deband        = false;
 		g_cfg.output10Bit   = false;
-		g_cfg.dlssMode      = 0;
 		g_cfg.renderScale   = 1.0f;
 		g_cfg.lutName[0]    = 0;
 		g_cfg.compareMode   = 0;
@@ -829,7 +815,6 @@ void __cdecl CmdModernDisplay(const char *params)
 			g_cfg.anisotropy    = g_mdSavedGfx.anisotropy;
 			g_cfg.deband        = g_mdSavedGfx.deband;
 			g_cfg.output10Bit   = g_mdSavedGfx.output10Bit;
-			g_cfg.dlssMode      = g_mdSavedGfx.dlssMode;
 			g_cfg.renderScale   = g_mdSavedGfx.renderScale;
 			strncpy_s(g_cfg.lutName, g_mdSavedGfx.lutName, _TRUNCATE);
 		} else {
@@ -912,7 +897,6 @@ void __cdecl CmdModernDisplay(const char *params)
 			g_cfg.sunShafts     = 0.0f;
 			g_cfg.winRefl       = 0.0f;
 			g_cfg.neonGlow      = 0.0f;
-			g_cfg.dlssMode      = 0;
 			g_cfg.brightness    = 100;
 			g_cfg.skyClouds     = 0.0f;
 			g_cfg.dynLights     = 0.0f;

@@ -67,7 +67,6 @@ struct DisplayConfig {
 	bool        deband          = false;// Sky/fog debanding + triangular dithering
 	bool        output10Bit     = false; // 10-bit R10G10B10A2_UNORM swapchain when supported
 	char        lutName[128]    = {};   // Optional .cube 3D LUT file in ModernDisplay/luts
-	int         dlssMode        = 0;    // 0 = off, 1 = NVIDIA DLAA (100% native Tensor-Core AI AA, Preset K)
 	float       renderScale     = 1.0f; // 1.00..2.00 (1.00 = native, 1.25..2.00 = SSAA supersampling)
 	ScalingMode scaling         = ScalingMode::Stretch;
 	bool        gammaLut        = true;
@@ -122,5 +121,4 @@ void ConfigNotifyChanged();
 const char *ReflexModeName(ReflexMode m);
 const char *ScalingModeName(ScalingMode m);
 const char *RenderBackendName(RenderBackend b);
-const char *DlssModeName(int m);
 void        FormatFpsLimit(int v, char *buf, size_t cap);

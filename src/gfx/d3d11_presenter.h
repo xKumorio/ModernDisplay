@@ -11,7 +11,6 @@
 #include "nvapi_reflex.h"
 #include "road_surface.h"
 #include "hiz_culler.h"
-#include "dlss_bridge.h"
 #include "../core/config.h"
 
 void ComputeDisplayViewport(UINT gameW, UINT gameH, UINT swapW, UINT swapH, ScalingMode mode,
@@ -67,10 +66,6 @@ struct PrePresentResult {
 	bool          useDirectDepth = false;
 	bool          hasHudDraws    = true;
 	CsmShadowData csm            = {};
-	// Native NVIDIA DLAA Halton(2,3) jitter inputs
-	float         jitterX        = 0.0f;
-	float         jitterY        = 0.0f;
-	bool          jitterActive   = false;
 };
 
 class D3D11Presenter {
@@ -124,7 +119,6 @@ public:
 	NvReflex &Reflex() { return m_reflex; }
 	UINT SwapWidth() const { return m_swapW; }
 	UINT SwapHeight() const { return m_swapH; }
-	bool IsDlssUnavailable() const { return m_dlssBridge.IsUnavailable(); }
 
 private:
 	struct QueuedFrame {
@@ -187,11 +181,6 @@ private:
 	bool RenderVolumetricAndNeon(int slot, float sunShaftsStr, float neonGlowStr, float compareSplitNorm,
 	                             const FrameCameraParams &cam, const double *sharedInvVpD, const float *sharedCamPosW,
 	                             const CsmShadowData *csm = nullptr);
-	bool CreateDlaaPipeline();
-	ID3D11ShaderResourceView *RunDlaa(int slot, float jitterX, float jitterY,
-	                                  bool hasAo, float aoStrength, ID3D11ShaderResourceView *ssrSrv,
-	                                  bool hasSsgi, float giStrength, const float reProj[16], bool useHist,
-	                                  bool resetHistory, float frameDeltaMs, uint64_t frameId);
 	void UpdateLutIfChanged();
 	bool CreateHiZPipeline();
 	void ReleaseHiZPipeline();
@@ -228,15 +217,6 @@ private:
 	ID3D11ShaderResourceView *m_activeRaw3dSrv = nullptr;
 	ID3D11ShaderResourceView *m_activeDepthSrv = nullptr;
 	ID3D11ShaderResourceView *m_activeMatMaskSrv = nullptr;
-
-	// Hardware NVIDIA DLAA (100% native resolution Tensor-Core AI AA via x64 sidecar)
-	LUID                      m_adapterLuid = {};
-	DlssBridge                m_dlssBridge;
-	ID3D11PixelShader        *m_dlssPrepPS = nullptr;
-	ID3D11Buffer             *m_dlssPrepCB = nullptr;
-	float                     m_prevCamPosW[3] = {};
-	float                     m_prevCamFwdW[3] = {};
-	bool                      m_hasPrevCamPose = false;
 
 	// World Lighting & Atmosphere pass (Screen-Space Sun Shadows + Procedural PBR + Physical Sky/Clouds + Deferred Point Lights)
 	ID3D11PixelShader        *m_worldLightPS = nullptr;
