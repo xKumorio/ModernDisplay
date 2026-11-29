@@ -4469,8 +4469,13 @@ PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11
 	csmIn.hasViewProj  = cam.hasViewProj;
 	csmIn.inInterior   = cam.inInterior;
 	csmIn.rain         = cam.rain;
+	csmIn.fogStart     = cam.fogStart;
+	csmIn.farZ         = cam.farZ;
 	csmIn.renderW      = self->m_pp.BackBufferWidth;
 	csmIn.renderH      = self->m_pp.BackBufferHeight;
+	csmIn.planarEnabled = g_cfg.rainFx && g_cfg.ssrQuality > 0 && !cam.inInterior &&
+	                      cam.hasPlanarGround && (cam.rain > 0.05f || cam.wetRoads > 0.65f);
+	csmIn.planarGroundZ = cam.planarGroundZ;
 	// Keep projection unjittered so WorldLighting (PBR/CSM/SunShadows), XeGTAO, SSR, SSGI, and Fog
 	// (which consume the 3D depth buffer and composite after TAA) stay 100% subpixel-locked with zero
 	// 360 Hz shimmer. Spatial subpixel AA comes from Hardware MSAA + A2C + SMAA; TAA handles temporal
@@ -4479,6 +4484,7 @@ PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11
 	memcpy(csmIn.viewMat, cam.viewMat, sizeof(csmIn.viewMat));
 	memcpy(csmIn.viewProj, cam.viewProj, sizeof(csmIn.viewProj));
 	memcpy(csmIn.sunDirWorld, cam.sunDirWorld, sizeof(csmIn.sunDirWorld));
+	memcpy(csmIn.skyBot, cam.skyBot, sizeof(csmIn.skyBot));
 
 	const ExecuteResult r = self->m_executor.Execute(ctx, self->m_cmdBuf[slot], slot, &csmIn);
 	self->m_cmdBuf[slot].ReleaseRetained();
@@ -4496,6 +4502,9 @@ PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11
 	memcpy(res.csm.lightVP, r.csmLightVP, sizeof(res.csm.lightVP));
 	memcpy(res.csm.worldTexel, r.csmWorldTexel, sizeof(res.csm.worldTexel));
 	memcpy(res.csm.splitDist, r.csmSplitDist, sizeof(res.csm.splitDist));
+	res.planarSrv       = r.planarSrv;
+	res.planarGroundZ   = r.planarGroundZ;
+	res.planarValid     = r.planarValid;
 	return res;
 }
 
@@ -4522,7 +4531,8 @@ void D3D11Device9::MarkInputSampled()
 		ProfSlot(m_writeSlot).preInputMs = ProfTicksToMs(t0 - m_profLastPresentExitQpc);
 	m_presenter.Reflex().PreInputSync(!m_isMinimized && m_hasPresented);
 	const int64_t t1 = prof ? ProfQpcNow() : 0;
-	m_pacer.Pace(ComputeTargetFps());
+	m_curTargetFps = ComputeTargetFps();
+	m_curTargetPresentQpc = m_presenter.Pacer().PaceInput(m_curTargetFps);
 	const int64_t t2 = prof ? ProfQpcNow() : 0;
 	if (prof) {
 		auto &ps = ProfSlot(m_writeSlot);
@@ -4862,6 +4872,37 @@ HRESULT D3D11Device9::FinishPresent()
 		if (m_actorCaptured) {
 			memcpy(m_curCamParams.actorCrop, m_playerMirror.crop, sizeof(m_curCamParams.actorCrop));
 			memcpy(m_curCamParams.actorGround, m_actorGround, sizeof(m_curCamParams.actorGround));
+			m_curCamParams.planarGroundZ   = m_actorGround[3];
+			m_curCamParams.hasPlanarGround = true;
+		} else if (m_curCamParams.hasRoadGrid) {
+			// Pick the valid road elevation closest to camera's forward ground point (works in cars & free cam!)
+			const float *vm = m_curCamParams.viewMat;
+			const float cx = -(vm[12] * vm[0] + vm[13] * vm[1] + vm[14] * vm[2]);
+			const float cy = -(vm[12] * vm[4] + vm[13] * vm[5] + vm[14] * vm[6]);
+			const float cz = -(vm[12] * vm[8] + vm[13] * vm[9] + vm[14] * vm[10]);
+			const float px = cx + vm[2] * 6.0f;
+			const float py = cy + vm[6] * 6.0f;
+			const int gx = (int)floorf(px / kRoadGridSpacing) - grid.originX;
+			const int gy = (int)floorf(py / kRoadGridSpacing) - grid.originY;
+			float bestScore = 1e9f;
+			float bestZ = 0.0f;
+			bool foundZ = false;
+			for (int dy = -3; dy <= 3; ++dy) {
+				const int iy = gy + dy;
+				if (iy < 0 || iy >= kRoadGridSize) continue;
+				for (int dx = -3; dx <= 3; ++dx) {
+					const int ix = gx + dx;
+					if (ix < 0 || ix >= kRoadGridSize) continue;
+					float h = grid.heights[iy * kRoadGridSize + ix];
+					if (h <= kNoRoadHeight + 1.0f) continue;
+					if (h >= kUnknownMaterialOffset * 0.5f) h -= kUnknownMaterialOffset;
+					if (h >= cz - 0.15f) continue;
+					const float score = (float)(dx * dx + dy * dy) * 0.5f + fabsf((cz - 1.8f) - h);
+					if (score < bestScore) { bestScore = score; bestZ = h; foundZ = true; }
+				}
+			}
+			m_curCamParams.planarGroundZ   = bestZ;
+			m_curCamParams.hasPlanarGround = foundZ;
 		}
 	}
 
@@ -4903,7 +4944,7 @@ HRESULT D3D11Device9::FinishPresent()
 		// Single-device D3D11 context is strictly GPU FIFO-ordered -> needGpuSlotFence=false avoids redundant CPU GPU-wait.
 		m_presenter.SubmitFrame(slot, m_curFrameId, g_cfg.asyncPresent, m_isMinimized, m_curInputQpc,
 		                        m_has3dMaskThisFrame, m_hasDepthThisFrame, &m_curCamParams, m_frontEndFrame,
-		                        ExecuteFrameCallback, this, false);
+		                        ExecuteFrameCallback, this, false, m_curTargetFps, m_curTargetPresentQpc);
 		const float subMs = prof ? ProfTicksToMs(ProfQpcNow() - tSubStart) : 0.0f;
 		if (prof && !g_cfg.asyncPresent)
 			ProfSlot(slot).submitMs = subMs;
@@ -4999,6 +5040,8 @@ HRESULT D3D11Device9::FinishPresent()
 	m_hizBegunThisFrame = false;
 	HiZEndFrame();
 	m_curInputQpc = 0;
+	m_curTargetFps = 0.0;
+	m_curTargetPresentQpc = 0;
 	m_profBefore2dQpc = 0;
 	m_profLastPresentExitQpc = prof ? ProfQpcNow() : 0;
 	if (prof) ProfStackFrameBegin(m_curFrameId + 1, m_profLastPresentExitQpc, kProfPhasePreInput);
@@ -5136,7 +5179,9 @@ HRESULT D3D11Device9::ResetInternal(D3DPRESENT_PARAMETERS *pPP)
 	TryInstallD3dxSurfaceHook();
 	m_inputSampledThisFrame = false;
 	m_renderStartedThisFrame = false;
-	m_pacer.Reset();
+	m_curTargetFps = 0.0;
+	m_curTargetPresentQpc = 0;
+	m_presenter.Pacer().Reset();
 
 	m_presenter.ResizeSwapChain(swapW, swapH);
 	m_playerMirror.Release();
@@ -5610,7 +5655,7 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 		}
 		if (msg == WM_SETFOCUS) {
 			self->m_isForeground = true; self->m_isMinimized = false; self->m_deactivating = false;
-			self->m_pacer.Reset();
+			self->m_presenter.Pacer().Reset();
 			self->ApplyD3DCursor(false);
 		}
 		if (msg == WM_ACTIVATEAPP) {
@@ -5642,7 +5687,7 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 					if (GetCursorPos(&cur) && (cur.x > monRc.left + 4 || cur.y > monRc.top + 4)) {
 						self->m_desktopCursor = cur; self->m_hasDesktopCursor = true;
 					}
-					self->m_pacer.Reset();
+					self->m_presenter.Pacer().Reset();
 					if (self->m_borderless && IsIconic(hwnd)) {
 						self->m_inOwnResize = true; ShowWindow(hwnd, SW_RESTORE); self->m_inOwnResize = false;
 					}

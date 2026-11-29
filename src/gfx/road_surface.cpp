@@ -100,15 +100,15 @@ bool RoadSurfaceCache::Update(const float view[16], RoadSurfaceGrid &output)
 		                 static_cast<unsigned>(x) % kRoadGridSize];
 	};
 
-	// Pass 1: fill newly entered / invalid cells first (up to 16/frame) so puddles ahead of a fast car
-	// are 100% ready ~100m in front before you ever reach them.
+	// Pass 1: fill newly entered / invalid cells first (up to 32/frame) so puddles stay ready
+	// even when raising the camera high or driving fast.
 	int queries = 0;
-	for (int visited = 0; visited < count && queries < 16; ++visited) {
+	for (int visited = 0; visited < count && queries < 32; ++visited) {
 		const int i = static_cast<int>(m_cursor++ % count);
 		const int x = x0 + i % kRoadGridSize;
 		const int y = y0 + i / kRoadGridSize;
 		Sample &sample = cell(x, y);
-		const bool valid = sample.initialized && sample.x == x && sample.y == y && std::fabs(sample.cameraZ - cz) < 4.0f;
+		const bool valid = sample.initialized && sample.x == x && sample.y == y && std::fabs(sample.cameraZ - cz) < 8.0f;
 		if (valid) continue;
 		bool groundKnown = false;
 		const float height = SampleHeight(x * kRoadGridSpacing, y * kRoadGridSpacing, cz, groundKnown);
@@ -143,7 +143,7 @@ bool RoadSurfaceCache::Update(const float view[16], RoadSurfaceGrid &output)
 		const int x = x0 + i % kRoadGridSize;
 		const int y = y0 + i / kRoadGridSize;
 		const Sample &sample = cell(x, y);
-		const bool valid = sample.initialized && sample.x == x && sample.y == y && std::fabs(sample.cameraZ - cz) < 4.0f;
+		const bool valid = sample.initialized && sample.x == x && sample.y == y && std::fabs(sample.cameraZ - cz) < 8.0f;
 		output.heights[i] = valid ? sample.height : kNoRoadHeight;
 		roadSamples += output.heights[i] != kNoRoadHeight;
 	}

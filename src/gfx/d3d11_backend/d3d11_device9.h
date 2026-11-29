@@ -523,6 +523,8 @@ private:
 
 	uint64_t         m_curFrameId = 0;
 	int64_t          m_curInputQpc = 0;
+	double           m_curTargetFps = 0.0;
+	int64_t          m_curTargetPresentQpc = 0;
 	int64_t          m_profFrameStartQpc = 0;
 	int64_t          m_profBefore2dQpc = 0;
 	int64_t          m_profLastPresentExitQpc = 0;
@@ -541,7 +543,6 @@ private:
 	D3DMATRIX        m_sceneViewMat = {};
 	D3DMATRIX        m_sceneProjMat = {};
 	FrameCameraParams m_curCamParams = {};
-	FramePacer       m_pacer;
 	RoadSurfaceCache m_roadSurfaceCache;
 	PlayerReflection m_playerMirror;
 	bool             m_replayPlayerDraw = false;

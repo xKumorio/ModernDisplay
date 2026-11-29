@@ -12,6 +12,7 @@
 #include "road_surface.h"
 #include "hiz_culler.h"
 #include "../core/config.h"
+#include "../core/frame_pacer.h"
 
 void ComputeDisplayViewport(UINT gameW, UINT gameH, UINT swapW, UINT swapH, ScalingMode mode,
                             float &vpX, float &vpY, float &vpW, float &vpH,
@@ -45,6 +46,8 @@ struct FrameCameraParams {
 	float camPitchZ     = 0.0f;   // Camera forward world Z (-1=down, 0=horizon, +1=up)
 	bool  inInterior    = false;  // CGame::currArea != 0
 	bool  hasRoadGrid   = false;
+	bool  hasPlanarGround = false;
+	float planarGroundZ   = 0.0f;
 	float actorCrop[4] = {}; // screen UV origin and extent of reflected player
 	float actorGround[4] = {}; // player XYZ and reflecting plane Z
 	float radarBounds[4] = {};
@@ -70,6 +73,9 @@ struct PrePresentResult {
 	float         jitterX        = 0.0f;
 	float         jitterY        = 0.0f;
 	CsmShadowData csm            = {};
+	ID3D11ShaderResourceView *planarSrv = nullptr;
+	float         planarGroundZ  = 0.0f;
+	bool          planarValid    = false;
 };
 
 class D3D11Presenter {
@@ -113,7 +119,8 @@ public:
 	                 int64_t inputSampleQpc = 0, bool has3dMask = false, bool hasDepth = false,
 	                 const FrameCameraParams *cam = nullptr, bool frontEnd = false,
 	                 PrePresentFn prePresent = nullptr, void *prePresentUser = nullptr,
-	                 bool needGpuSlotFence = true);
+	                 bool needGpuSlotFence = true,
+	                 double targetFps = 0.0, int64_t targetPresentQpc = 0);
 	void RunOnRenderThread(RenderThreadFn fn, void *user);
 	void DrainAsync();
 
@@ -121,6 +128,7 @@ public:
 	DisplayTelemetry SnapshotTelemetry(bool realBB, UINT refreshHz) const;
 
 	NvReflex &Reflex() { return m_reflex; }
+	FramePacer &Pacer() { return m_pacer; }
 	UINT SwapWidth() const { return m_swapW; }
 	UINT SwapHeight() const { return m_swapH; }
 
@@ -129,6 +137,8 @@ private:
 		int               slot = -1;
 		uint64_t          frameId = 0;
 		int64_t           inputQpc = 0;
+		double            targetFps = 0.0;
+		int64_t           targetPresentQpc = 0;
 		bool              has3dMask = false;
 		bool              hasDepth = false;
 		bool              frontEnd = false;
@@ -156,7 +166,8 @@ private:
 	bool EnsurePuddleTarget();
 	void ReleaseSsrTargets();
 	ID3D11ShaderResourceView *RenderSsr(int slot, int quality, bool use3dTex, bool rainFx, const FrameCameraParams &cam,
-	                                    const double *sharedInvVpD, const float *sharedCamPosW);
+	                                    const double *sharedInvVpD, const float *sharedCamPosW,
+	                                    ID3D11ShaderResourceView *planarSrv = nullptr, float planarGroundZ = 0.0f, bool planarValid = false);
 	bool CreateSsgiPipeline();
 	bool EnsureSsgiTargets(UINT w, UINT h, float depthMip);
 	void ReleaseSsgiTargets();
@@ -268,6 +279,7 @@ private:
 	ID3D11SamplerState       *m_smpPoint = nullptr;
 	ID3D11SamplerState       *m_smpPointMipLin = nullptr;
 	ID3D11SamplerState       *m_smpShadowCmp = nullptr;
+	ID3D11SamplerState       *m_smpEnvWrapU = nullptr;
 	ID3D11RasterizerState    *m_rsNoCull = nullptr;
 	ID3D11BlendState         *m_bsOpaque = nullptr;
 	ID3D11BlendState         *m_bsAlpha = nullptr;
@@ -376,6 +388,16 @@ private:
 	ID3D11RenderTargetView   *m_puddleRtv = nullptr;
 	ID3D11ShaderResourceView *m_puddleSrv = nullptr;
 	UINT                      m_puddleW = 0, m_puddleH = 0;
+
+	// 360-degree Upper-Hemisphere Temporal World Environment Probe (512x256 ping-pong)
+	ID3D11PixelShader        *m_envProbePS = nullptr;
+	ID3D11Buffer             *m_envProbeCB = nullptr;
+	ID3D11Texture2D          *m_envTex[2] = {};
+	ID3D11RenderTargetView   *m_envRtv[2] = {};
+	ID3D11ShaderResourceView *m_envSrv[2] = {};
+	int                       m_envIdx = 0;
+	bool                      m_envHasHist = false;
+	float                     m_envLastCam[3] = {};
 
 	// Temporal Screen-Space Global Illumination (SSGI — half-res 3D color bounce + bilateral blur + temporal reprojection)
 	ID3D11PixelShader        *m_ssgiPS = nullptr;
@@ -487,6 +509,7 @@ private:
 	// Timing & telemetry
 	static constexpr int      kFrameHistCap = 256;
 	NvReflex                  m_reflex;
+	FramePacer                m_pacer;
 	LARGE_INTEGER             m_qpcFreq = {};
 	LARGE_INTEGER             m_lastPresentQpc = {};
 	volatile LONG             m_emaFrameMsBits = 0;

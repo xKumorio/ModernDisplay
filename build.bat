@@ -44,6 +44,10 @@ if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E main /Vn kWorldLightingPS /Fh build\obj\world_lighting_bc.h src\gfx\shaders\world_lighting.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_csm_inst /Vn kCsmInstVS /Fh build\obj\csm_inst_vs_bc.h src\gfx\shaders\csm_shadows.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_csm_cutout /Vn kCsmCutoutPS /Fh build\obj\csm_cutout_ps_bc.h src\gfx\shaders\csm_shadows.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_planar_inst /Vn kPlanarReflVS /Fh build\obj\planar_refl_vs_bc.h src\gfx\shaders\planar_reflection.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_planar /Vn kPlanarReflPS /Fh build\obj\planar_refl_ps_bc.h src\gfx\shaders\planar_reflection.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_planar_skin /Vn kPlanarReflSkinPS /Fh build\obj\planar_refl_skin_ps_bc.h src\gfx\shaders\planar_reflection.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_env_probe /Vn kEnvProbePS /Fh build\obj\env_probe_ps_bc.h src\gfx\shaders\env_probe.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_volumetric_shafts /Vn kVolShaftsPS /Fh build\obj\vol_shafts_bc.h src\gfx\shaders\sun_shafts.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_volumetric_blur /Vn kVolBlurPS /Fh build\obj\vol_blur_bc.h src\gfx\shaders\sun_shafts.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_neon_extract /Vn kNeonExtractPS /Fh build\obj\neon_extract_bc.h src\gfx\shaders\sun_shafts.hlsl || exit /b 1

@@ -627,12 +627,13 @@ public:
 		if (m_inputSampledThisFrame) return;
 		m_inputSampledThisFrame = true;
 		FlushDeferredMouseMove();
-		// Cap FPS with high-res FramePacer FIRST, then run Reflex Sleep / ULL waitable sync
-		// right before sampling input so FramePacer never fights NvAPI_D3D_Sleep's wakeup phase.
+		// Run Reflex Sleep / ULL waitable sync FIRST, then phase-locked Stage-1 FramePacer SECOND
+		// so FramePacer automatically accounts for any Reflex sleep time and never double-sleeps.
 		if (!g_cfg.asyncPresent && m_presenter.Reflex().Active() && !m_isMinimized && m_hasPresented)
 			m_presenter.WaitSubmitIdle();
-		m_pacer.Pace(ComputeTargetFps());
 		m_presenter.Reflex().PreInputSync(!m_isMinimized && m_hasPresented);
+		m_curTargetFps = ComputeTargetFps();
+		m_curTargetPresentQpc = m_presenter.Pacer().PaceInput(m_curTargetFps);
 		LARGE_INTEGER qpcNow = {};
 		QueryPerformanceCounter(&qpcNow);
 		m_curInputQpc = qpcNow.QuadPart;
@@ -1427,7 +1428,7 @@ public:
 			self->m_isMinimized = false;
 			self->m_deactivating = false;
 			self->m_lastWinSyncTick = GetTickCount();
-			self->m_pacer.Reset();
+			self->m_presenter.Pacer().Reset();
 		}
 
 		if (self && hwnd == self->m_gameHwnd && msg == WM_ACTIVATEAPP) {
@@ -1474,7 +1475,7 @@ public:
 						}
 					}
 					self->m_deactivating = false;
-					self->m_pacer.Reset();
+					self->m_presenter.Pacer().Reset();
 					if (self->m_borderless && IsIconic(hwnd)) {
 						self->m_inOwnResize = true;
 						ShowWindow(hwnd, SW_RESTORE);
@@ -1766,7 +1767,8 @@ public:
 		}
 		m_hasPresented = true;
 		m_presenter.SubmitFrame(slot, fid, g_cfg.asyncPresent, m_isMinimized, inQpc,
-		                        m_has3dMaskThisFrame, m_hasDepthThisFrame, &m_curCamParams, m_frontEndFrame);
+		                        m_has3dMaskThisFrame, m_hasDepthThisFrame, &m_curCamParams, m_frontEndFrame,
+		                        nullptr, nullptr, true, m_curTargetFps, m_curTargetPresentQpc);
 		m_writeSlot ^= 1;
 
 		// Upload up to 4 background-decoded mipmapped textures during async D3D11 overlap (0ms frame-time hitch!)
@@ -1785,6 +1787,8 @@ public:
 		m_hasSceneMats = false;
 		m_checkedDrawTransforms = false;
 		m_curInputQpc = 0;
+		m_curTargetFps = 0.0;
+		m_curTargetPresentQpc = 0;
 		return S_OK;
 	}
 
@@ -1951,7 +1955,9 @@ public:
 		m_isForeground = (GetForegroundWindow() == m_gameHwnd);
 		m_lastWinSyncTick = GetTickCount();
 
-		m_pacer.Reset();
+		m_presenter.Pacer().Reset();
+		m_curTargetFps = 0.0;
+		m_curTargetPresentQpc = 0;
 		m_hasPresented = false;
 		m_renderStartedThisFrame = false;
 		m_inputSampledThisFrame = false;
@@ -3721,7 +3727,8 @@ private:
 	D3DFORMAT              m_sysReadbackFmt = D3DFMT_UNKNOWN;
 
 	D3D11Presenter         m_presenter;
-	FramePacer             m_pacer;
+	double                 m_curTargetFps = 0.0;
+	int64_t                m_curTargetPresentQpc = 0;
 	WNDPROC                m_prevWndProc = nullptr;
 	POINT                  m_desktopCursor = {};
 	bool                   m_hasDesktopCursor = false;

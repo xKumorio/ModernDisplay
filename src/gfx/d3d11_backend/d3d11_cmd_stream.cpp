@@ -19,6 +19,9 @@
 #include "util_clear_ps_bc.h"
 #include "csm_inst_vs_bc.h"
 #include "csm_cutout_ps_bc.h"
+#include "planar_refl_vs_bc.h"
+#include "planar_refl_ps_bc.h"
+#include "planar_refl_skin_ps_bc.h"
 #include "msaa_resolve_bc.h"
 
 #include <algorithm>
@@ -516,6 +519,29 @@ bool D3D11Executor::Init(ID3D11Device *dev)
 		m_csmDrawCbStaging.reserve(1024u * 256u);
 	}
 
+	// Render-Thread True 3D Planar World Reflection shaders (reuses m_csmWorldSrv + m_csmDsState!)
+	dev->CreateVertexShader(kPlanarReflVS, sizeof(kPlanarReflVS), nullptr, &m_planarVS);
+	dev->CreatePixelShader(kPlanarReflPS, sizeof(kPlanarReflPS), nullptr, &m_planarPS);
+	dev->CreatePixelShader(kPlanarReflSkinPS, sizeof(kPlanarReflSkinPS), nullptr, &m_planarSkinPS);
+	if (m_planarVS && m_planarPS && m_csmWorldSrv) {
+		D3D11_RASTERIZER_DESC prd = {};
+		prd.FillMode = D3D11_FILL_SOLID;
+		prd.CullMode = D3D11_CULL_NONE;
+		prd.DepthClipEnable = TRUE;
+		dev->CreateRasterizerState(&prd, &m_planarRast);
+
+		D3D11_BUFFER_DESC pbd = {};
+		pbd.Usage = D3D11_USAGE_DYNAMIC;
+		pbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		pbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		pbd.ByteWidth = 128u;
+		dev->CreateBuffer(&pbd, nullptr, &m_planarFrameCB);
+
+		pbd.ByteWidth = m_hasCbOffsetting ? (kCsmDrawCbMax * 256u) : 256u;
+		dev->CreateBuffer(&pbd, nullptr, &m_planarDrawCB);
+		m_planarDrawCbStaging.reserve(1024u * 256u);
+	}
+
 	auto makeDynCB = [&](UINT bytes, ID3D11Buffer *&out) -> bool {
 		D3D11_BUFFER_DESC bd = {};
 		bd.ByteWidth = (bytes + 15u) & ~15u;
@@ -793,6 +819,14 @@ void D3D11Executor::Shutdown()
 	m_rastCache.clear();
 	m_samplerCache.clear();
 	m_layoutCache.clear();
+
+	ReleasePlanarTargets();
+	SafeRel(m_planarDrawCB);
+	SafeRel(m_planarFrameCB);
+	SafeRel(m_planarRast);
+	SafeRel(m_planarSkinPS);
+	SafeRel(m_planarPS);
+	SafeRel(m_planarVS);
 
 	ReleaseCsmTargets();
 	SafeRel(m_csmWorldSrv);
@@ -2315,8 +2349,8 @@ void D3D11Executor::FlushOpaqueRun(ID3D11DeviceContext *ctx, ID3D11DeviceContext
 			op.u.draw.instanceCount = 1;
 		}
 		m_ops.push_back(op);
-		// Record shadow caster draw for Render-Thread 2-Cascade CSM (0% game CPU!)
-		if (m_csmRecording && !m_sawSnapshot && m_csmSlot >= 0 && m_csmSlot < 2 &&
+		// Record 3D world draw for Render-Thread 2-Cascade CSM & True 3D Planar Reflections (0% game CPU!)
+		if (m_worldRecActive && !m_sawSnapshot && m_csmSlot >= 0 && m_csmSlot < 2 &&
 		    m_curRtTex[0] == m_slotColorTex[m_csmSlot] && first.indexCount > 0 &&
 		    (m_csmWorlds.size() / 16u) + count <= kCsmMaxWorlds &&
 		    m_csmDraws.size() < kCsmDrawCbMax) {
@@ -2340,9 +2374,32 @@ void D3D11Executor::FlushOpaqueRun(ID3D11DeviceContext *ctx, ID3D11DeviceContext
 			cd.baseWorld    = baseW;
 			cd.instCount    = count;
 			cd.isCutout     = (first.depthBucket >= 4u) && (first.srv[0] != nullptr);
-			cd.srv0         = cd.isCutout ? first.srv[0] : nullptr;
-			cd.smp0         = cd.isCutout ? first.smp[0] : nullptr;
+			cd.srv0         = first.srv[0];
+			cd.smp0         = first.smp[0];
 			cd.alphaRefBits = first.alphaRefBits;
+			const uint32_t f0 = first.drawCb.flags[0];
+			const uint32_t f1 = first.drawCb.flags[1];
+			const bool colorVert = (f0 & (1u << 8)) != 0u;
+			const uint32_t diffSrc = (f1 >> 0u) & 3u;
+			const uint32_t ambSrc  = (f1 >> 2u) & 3u;
+			const uint32_t emisSrc = (f1 >> 6u) & 3u;
+			uint32_t pf = 0u;
+			if (cd.srv0 != nullptr)          pf |= (1u << 0);
+			if (cd.isCutout)                 pf |= (1u << 1);
+			if (f0 & (1u << 1))              pf |= (1u << 2); // kAttrDiffuse
+			if (f0 & (1u << 7))              pf |= (1u << 3); // kStateLighting
+			if (f0 & (1u << 0))              pf |= (1u << 4); // kAttrNormal
+			if (colorVert && diffSrc == 1u)  pf |= (1u << 5); // kPlanarDiffVert
+			if (colorVert && emisSrc == 1u)  pf |= (1u << 6); // kPlanarEmisVert (GTA:SA prelit buildings/roads)
+			if (!colorVert || emisSrc == 0u) pf |= (1u << 7); // kPlanarEmisMat (NEVER leak stale matEmissive!)
+			if (colorVert && ambSrc == 1u)   pf |= (1u << 8); // kPlanarAmbVert
+			cd.planarFlags = pf;
+			memcpy(cd.matDiff, first.drawCb.matDiffuse, 16);
+			memcpy(cd.matEmis, first.drawCb.matEmissive, 16);
+			float gAmb[4] = {};
+			UnpackD3DColor(m_rs[D3DRS_AMBIENT], gAmb);
+			for (int c = 0; c < 3; ++c) cd.matAmb[c] = first.drawCb.matAmbient[c] * gAmb[c];
+			cd.matAmb[3] = 1.0f;
 			m_csmDraws.push_back(cd);
 		}
 		i = j;
@@ -3797,6 +3854,252 @@ void D3D11Executor::RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceCo
 	outRes.csmValid        = true;
 }
 
+void D3D11Executor::ReleasePlanarTargets()
+{
+	SafeRel(m_planarDsv);
+	SafeRel(m_planarDepthTex);
+	SafeRel(m_planarSrv);
+	SafeRel(m_planarRtv);
+	SafeRel(m_planarTex);
+	m_planarW = m_planarH = 0;
+}
+
+bool D3D11Executor::EnsurePlanarTargets(UINT w, UINT h)
+{
+	if (w < 64u) w = 64u;
+	if (h < 64u) h = 64u;
+	if (m_planarTex && m_planarRtv && m_planarSrv && m_planarDsv && m_planarW == w && m_planarH == h)
+		return true;
+	ReleasePlanarTargets();
+
+	D3D11_TEXTURE2D_DESC ctd = {};
+	ctd.Width = w;
+	ctd.Height = h;
+	ctd.MipLevels = 1;
+	ctd.ArraySize = 1;
+	ctd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	ctd.SampleDesc.Count = 1;
+	ctd.Usage = D3D11_USAGE_DEFAULT;
+	ctd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+	if (FAILED(m_dev->CreateTexture2D(&ctd, nullptr, &m_planarTex)) || !m_planarTex ||
+	    FAILED(m_dev->CreateRenderTargetView(m_planarTex, nullptr, &m_planarRtv)) || !m_planarRtv ||
+	    FAILED(m_dev->CreateShaderResourceView(m_planarTex, nullptr, &m_planarSrv)) || !m_planarSrv) {
+		ReleasePlanarTargets();
+		return false;
+	}
+
+	D3D11_TEXTURE2D_DESC dtd = {};
+	dtd.Width = w;
+	dtd.Height = h;
+	dtd.MipLevels = 1;
+	dtd.ArraySize = 1;
+	dtd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+	dtd.SampleDesc.Count = 1;
+	dtd.Usage = D3D11_USAGE_DEFAULT;
+	dtd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+	if (FAILED(m_dev->CreateTexture2D(&dtd, nullptr, &m_planarDepthTex)) || !m_planarDepthTex ||
+	    FAILED(m_dev->CreateDepthStencilView(m_planarDepthTex, nullptr, &m_planarDsv)) || !m_planarDsv) {
+		ReleasePlanarTargets();
+		return false;
+	}
+	m_planarW = w;
+	m_planarH = h;
+	Log("Rain: true 3D planar world reflections ready (%ux%u, 0%% game CPU)", w, h);
+	return true;
+}
+
+void D3D11Executor::RenderPlanarReflection(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1,
+                                           const CsmCameraInput &cam, ExecuteResult &outRes)
+{
+	if (!ctx || m_csmDraws.empty() || !m_planarRtv || !m_planarDsv || !m_planarSrv ||
+	    !m_planarVS || !m_planarPS || !m_planarRast || !m_csmDsState ||
+	    !m_planarFrameCB || !m_planarDrawCB || !m_csmWorldBuf || !m_csmWorldSrv)
+		return;
+
+	// Exact algebraic planar mirror across Z = groundZ:
+	// [x, y, z, 1] * M_mirror * sceneVP = [x, y, 2*groundZ - z, 1] * sceneVP
+	// Every reflected world point above the road lands at the EXACT screen UV of the puddle pixel!
+	float mirrorVP[16];
+	const float twoZ = 2.0f * cam.planarGroundZ;
+	for (int c = 0; c < 4; ++c) {
+		mirrorVP[0 * 4 + c] =  cam.viewProj[0 * 4 + c];
+		mirrorVP[1 * 4 + c] =  cam.viewProj[1 * 4 + c];
+		mirrorVP[2 * 4 + c] = -cam.viewProj[2 * 4 + c];
+		mirrorVP[3 * 4 + c] =  cam.viewProj[3 * 4 + c] + twoZ * cam.viewProj[2 * 4 + c];
+	}
+
+	const float *vm = cam.viewMat;
+	const float camPos[3] = {
+		-(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]),
+		-(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]),
+		-(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]),
+	};
+	// Only render if camera is above the reflection plane
+	if (camPos[2] <= cam.planarGroundZ + 0.15f)
+		return;
+
+	// Upload world matrices if CSM did not already upload them this frame
+	if (!m_csmRecording && !m_csmWorlds.empty()) {
+		D3D11_MAPPED_SUBRESOURCE ms = {};
+		if (SUCCEEDED(ctx->Map(m_csmWorldBuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+			memcpy(ms.pData, m_csmWorlds.data(), m_csmWorlds.size() * sizeof(float));
+			ctx->Unmap(m_csmWorldBuf, 0);
+		}
+	}
+
+	struct PlanarFrameCBData {
+		float mMirrorVP[16];
+		float planeParams[4]; // x=groundZ, y=clipBias, z=fogStart, w=invFogSpan
+		float fogColor[4];    // rgb=skyBot, a=fogStr
+		float lightDirAmb[4]; // xyz=sunDir, w=ambientBase
+		float camPosW[4];
+	};
+	static_assert(sizeof(PlanarFrameCBData) == 128, "PlanarFrameCBData must be 128 bytes");
+
+	float sx = cam.sunDirWorld[0], sy = cam.sunDirWorld[1], sz = cam.sunDirWorld[2];
+	const float sLen = sqrtf(sx * sx + sy * sy + sz * sz);
+	if (sLen > 1e-4f) { sx /= sLen; sy /= sLen; sz /= sLen; }
+	else { sx = 0.3f; sy = 0.5f; sz = 0.8f; }
+	const float lightScale = (sz > 0.05f) ? (0.40f + 0.55f * (sz > 0.6f ? 0.6f : sz)) : 0.22f;
+
+	{
+		D3D11_MAPPED_SUBRESOURCE ms = {};
+		if (SUCCEEDED(ctx->Map(m_planarFrameCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+			auto *fb = reinterpret_cast<PlanarFrameCBData *>(ms.pData);
+			memcpy(fb->mMirrorVP, mirrorVP, 64);
+			const float fogSpan = (cam.farZ > cam.fogStart + 25.0f) ? (cam.farZ - cam.fogStart) : 250.0f;
+			fb->planeParams[0] = cam.planarGroundZ;
+			fb->planeParams[1] = 0.10f; // cleanly clips road mesh itself & low curbs
+			fb->planeParams[2] = cam.fogStart;
+			fb->planeParams[3] = 1.0f / fogSpan;
+			fb->fogColor[0] = cam.skyBot[0];
+			fb->fogColor[1] = cam.skyBot[1];
+			fb->fogColor[2] = cam.skyBot[2];
+			fb->fogColor[3] = 0.50f;
+			fb->lightDirAmb[0] = sx;
+			fb->lightDirAmb[1] = sy;
+			fb->lightDirAmb[2] = sz;
+			fb->lightDirAmb[3] = lightScale;
+			fb->camPosW[0] = camPos[0];
+			fb->camPosW[1] = camPos[1];
+			fb->camPosW[2] = camPos[2];
+			fb->camPosW[3] = 0.0f;
+			ctx->Unmap(m_planarFrameCB, 0);
+		}
+	}
+
+	const UINT drawCount = (m_csmDraws.size() > kCsmDrawCbMax) ? kCsmDrawCbMax : (UINT)m_csmDraws.size();
+	const bool useCb1 = m_hasCbOffsetting && (ctx1 != nullptr);
+	if (useCb1) {
+		m_planarDrawCbStaging.assign((size_t)drawCount * 256u, 0);
+		for (UINT di = 0; di < drawCount; ++di) {
+			const CsmDrawItem &d = m_csmDraws[di];
+			uint8_t *base = m_planarDrawCbStaging.data() + (size_t)di * 256u;
+			uint32_t *u = reinterpret_cast<uint32_t *>(base);
+			u[0] = d.baseWorld;
+			u[1] = d.alphaRefBits;
+			u[2] = d.planarFlags;
+			u[3] = 0u;
+			memcpy(base + 16u, d.matDiff, 16u);
+			memcpy(base + 32u, d.matEmis, 16u);
+			memcpy(base + 48u, d.matAmb,  16u);
+		}
+		D3D11_MAPPED_SUBRESOURCE ms = {};
+		if (SUCCEEDED(ctx->Map(m_planarDrawCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+			memcpy(ms.pData, m_planarDrawCbStaging.data(), m_planarDrawCbStaging.size());
+			ctx->Unmap(m_planarDrawCB, 0);
+		}
+	}
+
+	ID3D11RenderTargetView *nullRtvs[5] = {};
+	ID3D11ShaderResourceView *nullSrvs[16] = {};
+	ctx->PSSetShaderResources(0, 16, nullSrvs);
+
+	const float clearCol[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	ctx->ClearRenderTargetView(m_planarRtv, clearCol);
+	ctx->ClearDepthStencilView(m_planarDsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+	ctx->OMSetRenderTargets(1, &m_planarRtv, m_planarDsv);
+
+	D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)m_planarW, (float)m_planarH, 0.0f, 1.0f };
+	ctx->RSSetViewports(1, &vp);
+	ctx->RSSetState(m_planarRast);
+	ctx->OMSetDepthStencilState(m_csmDsState, 0);
+	ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+
+	UINT dummyStride = 16, dummyOff = 0;
+	ctx->IASetVertexBuffers(15, 1, &m_dummyVB, &dummyStride, &dummyOff);
+	ctx->VSSetShaderResources(0, 1, &m_csmWorldSrv);
+	ctx->VSSetConstantBuffers(0, 1, &m_planarFrameCB);
+	ctx->PSSetConstantBuffers(0, 1, &m_planarFrameCB);
+	ctx->VSSetShader(m_planarVS, nullptr, 0);
+	ctx->PSSetShader(m_planarPS, nullptr, 0);
+
+	ID3D11InputLayout        *curIL   = nullptr;
+	ID3D11Buffer             *curVB   = nullptr;
+	UINT                      curStr  = 0, curOff = 0xFFFFFFFFu;
+	ID3D11Buffer             *curIB   = nullptr;
+	DXGI_FORMAT               curIbF  = DXGI_FORMAT_UNKNOWN;
+	D3D11_PRIMITIVE_TOPOLOGY  curTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	ID3D11ShaderResourceView *curSrv  = nullptr;
+	ID3D11SamplerState       *curSmp  = nullptr;
+
+	for (UINT di = 0; di < drawCount; ++di) {
+		const CsmDrawItem &d = m_csmDraws[di];
+		// Skip skinned peds here: custom skinVS lacks SV_ClipDistance0 and local player already has full-res actorReflection.
+		if (d.isSkinned || !d.il || !d.vb0 || !d.ib || d.indexCount == 0) continue;
+
+		if (useCb1) {
+			const UINT firstC = di * 16u;
+			const UINT numC = 16u;
+			ctx1->VSSetConstantBuffers1(1, 1, &m_planarDrawCB, &firstC, &numC);
+			ctx1->PSSetConstantBuffers1(1, 1, &m_planarDrawCB, &firstC, &numC);
+		} else {
+			D3D11_MAPPED_SUBRESOURCE ms = {};
+			if (SUCCEEDED(ctx->Map(m_planarDrawCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+				uint8_t *base = (uint8_t *)ms.pData;
+				uint32_t *u = reinterpret_cast<uint32_t *>(base);
+				u[0] = d.baseWorld; u[1] = d.alphaRefBits; u[2] = d.planarFlags; u[3] = 0u;
+				memcpy(base + 16u, d.matDiff, 16u);
+				memcpy(base + 32u, d.matEmis, 16u);
+				memcpy(base + 48u, d.matAmb,  16u);
+				ctx->Unmap(m_planarDrawCB, 0);
+			}
+			ctx->VSSetConstantBuffers(1, 1, &m_planarDrawCB);
+			ctx->PSSetConstantBuffers(1, 1, &m_planarDrawCB);
+		}
+
+		ID3D11ShaderResourceView *useSrv = d.srv0 ? d.srv0 : m_whiteSrv;
+		if (curSrv != useSrv) { ctx->PSSetShaderResources(0, 1, &useSrv); curSrv = useSrv; }
+		ID3D11SamplerState *useSmp = d.smp0 ? d.smp0 : m_utilSmpLinear;
+		if (curSmp != useSmp) { ctx->PSSetSamplers(0, 1, &useSmp); curSmp = useSmp; }
+
+		if (curIL != d.il) { ctx->IASetInputLayout(d.il); curIL = d.il; }
+		if (curVB != d.vb0 || curStr != d.vbStride || curOff != d.vbOff) {
+			ctx->IASetVertexBuffers(0, 1, &d.vb0, &d.vbStride, &d.vbOff);
+			curVB = d.vb0; curStr = d.vbStride; curOff = d.vbOff;
+		}
+		if (curIB != d.ib || curIbF != d.ibFmt) {
+			ctx->IASetIndexBuffer(d.ib, d.ibFmt, 0);
+			curIB = d.ib; curIbF = d.ibFmt;
+		}
+		if (curTopo != d.topo) { ctx->IASetPrimitiveTopology(d.topo); curTopo = d.topo; }
+
+		if (d.instCount > 1u)
+			ctx->DrawIndexedInstanced(d.indexCount, d.instCount, d.startIndex, d.baseVertex, 0);
+		else
+			ctx->DrawIndexed(d.indexCount, d.startIndex, d.baseVertex);
+	}
+
+	ctx->OMSetRenderTargets(5, nullRtvs, nullptr);
+	ctx->PSSetShaderResources(0, 1, nullSrvs);
+	ctx->VSSetShaderResources(0, 1, nullSrvs);
+	m_boundVsSrv0 = nullptr;
+
+	outRes.planarSrv     = m_planarSrv;
+	outRes.planarGroundZ = cam.planarGroundZ;
+	outRes.planarValid   = true;
+}
+
 // ============================================================================
 // Main Frame Entry Point: Two-Phase Execute()
 // ============================================================================
@@ -3854,6 +4157,14 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	                      profSlot >= 0 && profSlot < 2 && m_csmInstVS && m_csmCutoutPS && m_csmWorldSrv);
 	const UINT csmRes = (csmCam && csmCam->quality >= 2) ? 2048u : 1024u;
 	m_csmRecording = wantCsm && EnsureCsmTargets(csmRes);
+
+	const bool wantPlanar = (csmCam != nullptr && csmCam->planarEnabled && csmCam->hasViewProj &&
+	                         !csmCam->inInterior && profSlot >= 0 && profSlot < 2 &&
+	                         m_planarVS && m_planarPS && m_planarRast && m_csmWorldSrv);
+	const UINT planarW = (csmCam && csmCam->renderW > 0) ? ((csmCam->renderW / 2u) > 320u ? (csmCam->renderW / 2u) : 320u) : 640u;
+	const UINT planarH = (csmCam && csmCam->renderH > 0) ? ((csmCam->renderH / 2u) > 180u ? (csmCam->renderH / 2u) : 180u) : 360u;
+	m_planarRecording = wantPlanar && EnsurePlanarTargets(planarW, planarH);
+	m_worldRecActive = m_csmRecording || m_planarRecording;
 
 	m_after3dColor = nullptr;
 	m_hudRtv = nullptr;
@@ -4441,7 +4752,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				                              m_rs[D3DRS_ALPHATESTENABLE] != 0 &&
 				                              m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS &&
 				                              m_rs[D3DRS_DESTBLEND] != D3DBLEND_ONE);
-				if (m_csmRecording && !m_sawSnapshot && m_csmSlot >= 0 && m_csmSlot < 2 &&
+				if (m_worldRecActive && !m_sawSnapshot && m_csmSlot >= 0 && m_csmSlot < 2 &&
 				    m_curRtTex[0] == m_slotColorTex[m_csmSlot] && m_curDsv && iCnt > 0 &&
 				    m_rs[D3DRS_ZENABLE] != D3DZB_FALSE && m_rs[D3DRS_ZWRITEENABLE] != 0 &&
 				    (m_rs[D3DRS_ALPHABLENDENABLE] == 0 || isCutoutFoliage || isSkinnedDraw) &&
@@ -4461,6 +4772,9 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 									if (ic.regIndex < nConst) memcpy(dstC + (size_t)ic.regIndex * 4u, ic.val, 16);
 								}
 							}
+							const bool isCut = (m_rs[D3DRS_ALPHATESTENABLE] != 0 && m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS && pkt.srv[0] != nullptr);
+							const float aRefF = (float)(m_rs[D3DRS_ALPHAREF] & 0xFFu) * (1.0f / 255.0f);
+							uint32_t aRefBits = 0; memcpy(&aRefBits, &aRefF, 4);
 							CsmDrawItem cd = {};
 							cd.il             = pkt.il;
 							cd.vb0            = pkt.vbs[0];
@@ -4472,6 +4786,11 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 							cd.indexCount     = iCnt;
 							cd.startIndex     = p.startIndex;
 							cd.baseVertex     = p.baseVertex;
+							cd.srv0           = pkt.srv[0];
+							cd.smp0           = pkt.smp[0];
+							cd.alphaRefBits   = aRefBits;
+							cd.isCutout       = isCut;
+							cd.planarFlags    = (cd.srv0 ? 1u : 0u) | (isCut ? 2u : 0u);
 							cd.isSkinned      = true;
 							cd.skinVS         = m_vs->Compiled().vs;
 							cd.skinConstOff   = offF4;
@@ -4502,9 +4821,33 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 						cd.baseWorld    = baseW;
 						cd.instCount    = 1;
 						cd.isCutout     = isCut;
-						cd.srv0         = isCut ? pkt.srv[0] : nullptr;
-						cd.smp0         = isCut ? pkt.smp[0] : nullptr;
+						cd.srv0         = pkt.srv[0];
+						cd.smp0         = pkt.smp[0];
 						cd.alphaRefBits = aRefBits;
+						const uint32_t attrMask = m_vdecl->FfpAttrMask();
+						const bool colorVert = (m_rs[D3DRS_COLORVERTEX] != 0);
+						const DWORD diffSrc  = m_rs[D3DRS_DIFFUSEMATERIALSOURCE] & 3u;
+						const DWORD ambSrc   = m_rs[D3DRS_AMBIENTMATERIALSOURCE] & 3u;
+						const DWORD emisSrc  = m_rs[D3DRS_EMISSIVEMATERIALSOURCE] & 3u;
+						uint32_t pf = 0u;
+						if (cd.srv0 != nullptr)          pf |= (1u << 0);
+						if (isCut)                       pf |= (1u << 1);
+						if (attrMask & (1u << 1))        pf |= (1u << 2); // kAttrDiffuse
+						if (m_rs[D3DRS_LIGHTING] != 0)   pf |= (1u << 3); // kStateLighting
+						if (attrMask & (1u << 0))        pf |= (1u << 4); // kAttrNormal
+						if (colorVert && diffSrc == 1u)  pf |= (1u << 5); // kPlanarDiffVert
+						if (colorVert && emisSrc == 1u)  pf |= (1u << 6); // kPlanarEmisVert
+						if (!colorVert || emisSrc == 0u) pf |= (1u << 7); // kPlanarEmisMat
+						if (colorVert && ambSrc == 1u)   pf |= (1u << 8); // kPlanarAmbVert
+						cd.planarFlags = pf;
+						cd.matDiff[0] = m_mat.Diffuse.r; cd.matDiff[1] = m_mat.Diffuse.g; cd.matDiff[2] = m_mat.Diffuse.b; cd.matDiff[3] = m_mat.Diffuse.a;
+						cd.matEmis[0] = m_mat.Emissive.r; cd.matEmis[1] = m_mat.Emissive.g; cd.matEmis[2] = m_mat.Emissive.b; cd.matEmis[3] = m_mat.Emissive.a;
+						float gAmb[4] = {};
+						UnpackD3DColor(m_rs[D3DRS_AMBIENT], gAmb);
+						cd.matAmb[0] = m_mat.Ambient.r * gAmb[0];
+						cd.matAmb[1] = m_mat.Ambient.g * gAmb[1];
+						cd.matAmb[2] = m_mat.Ambient.b * gAmb[2];
+						cd.matAmb[3] = 1.0f;
 						m_csmDraws.push_back(cd);
 					}
 				}
@@ -4715,7 +5058,11 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 
 	if (m_csmRecording && csmCam)
 		RenderCsmShadowMaps(ctx, ctx1, *csmCam, execRes);
+	if (m_planarRecording && csmCam)
+		RenderPlanarReflection(ctx, ctx1, *csmCam, execRes);
 	m_csmRecording = false;
+	m_planarRecording = false;
+	m_worldRecActive = false;
 
 	// Cleanly unbind RTVs/SRVs before D3D11Presenter reads slot textures as SRVs
 	ID3D11RenderTargetView *nullRtvs[5] = {};

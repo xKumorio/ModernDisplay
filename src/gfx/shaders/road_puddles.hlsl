@@ -16,6 +16,9 @@ cbuffer SsrParams : register(b0)
     float unknownMaterialOffset;
     float4 actorCrop;
     float4 actorGround;
+    float4 planarParams; // x = planarGroundZ, y = hasPlanar, z = hasEnvProbe, w = hasSkyLayers
+    float4 skyEnvParams; // x = cloudTurn, y = stormAmt, z = daylight, w = clockHours
+    float4 sunDirSky;    // xyz = sunDirWorld, w = skyCloudStr
 };
 
 Texture2D<float4> worldColor : register(t0);
@@ -24,8 +27,74 @@ Texture2D<float> sceneDepth : register(t2);
 Texture2D<float> roadHeights : register(t3);
 Texture2D<float4> classicReflection : register(t4);
 Texture2D<float4> actorReflection : register(t5);
+Texture2D<float4> planarReflection : register(t6);
+Texture2D<float4> envProbe : register(t7);
+Texture2DArray<float2> skyLayers : register(t8);
 SamplerState pointSampler : register(s0);
 SamplerState linearSampler : register(s1);
+SamplerState wrapUClampVSampler : register(s2);
+
+static const float kPuddlePi = 3.14159265359;
+
+float3 SampleReflectedSky(float3 ray)
+{
+    float elev = saturate(ray.z);
+    float3 baseSky = lerp(skyBottom, skyTop, saturate(elev * 1.45));
+    baseSky = max(baseSky, float3(0.018, 0.024, 0.038)) * lerp(1.04, 0.90, elev);
+    if (planarParams.w < 0.5 || sunDirSky.w < 0.02)
+        return baseSky;
+
+    float daylight = skyEnvParams.z;
+    float clockH   = skyEnvParams.w;
+    float dusk = max(1.0 - smoothstep(0.2, 1.8, abs(clockH - 6.5)),
+                     1.0 - smoothstep(0.2, 1.8, abs(clockH - 19.3)));
+    float3 sun = normalize(sunDirSky.xyz + float3(0.0, 0.0, 1e-5));
+    float towardsSun = saturate(dot(ray, sun));
+    float horizon = exp2(-4.8 * elev);
+    float storm = skyEnvParams.y;
+
+    float u = frac(atan2(ray.y, ray.x + 1e-8) / (2.0 * kPuddlePi) + 0.75 + skyEnvParams.x);
+    float v = acos(elev) * (2.0 / kPuddlePi);
+    float2 clouds = skyLayers.SampleLevel(wrapUClampVSampler, float3(u, v, 0), 1.5);
+
+    float3 zenith = lerp(float3(0.060, 0.082, 0.130), float3(0.19, 0.43, 0.69), daylight);
+    float3 rim    = lerp(float3(0.115, 0.135, 0.180), float3(0.73, 0.82, 0.88), daylight);
+    zenith = lerp(zenith, float3(0.19, 0.25, 0.43), dusk * 0.74);
+    rim    = lerp(rim, lerp(float3(0.76, 0.56, 0.56), float3(0.98, 0.66, 0.40), towardsSun), dusk * 0.92);
+    float3 clear = lerp(zenith, rim, horizon);
+    clear += float3(0.15, 0.115, 0.075) * pow(towardsSun, 16.0) * daylight;
+
+    float3 shade = lerp(float3(0.075, 0.095, 0.135), float3(0.55, 0.62, 0.72), daylight);
+    float3 light = lerp(float3(0.185, 0.215, 0.275), float3(0.99, 0.985, 0.96), daylight);
+    shade = lerp(shade, float3(0.42, 0.39, 0.51), dusk * 0.83);
+    light = lerp(light, float3(1.0, 0.72, 0.53), dusk * 0.91);
+    float3 bank = lerp(shade, light, clouds.y);
+    float3 skyCol = lerp(clear, bank, clouds.x);
+
+    if (storm > 0.002) {
+        float density = skyLayers.SampleLevel(wrapUClampVSampler, float3(frac(u + 0.31), v, 1), 1.5).r;
+        float3 overcast = lerp(float3(0.22, 0.27, 0.34), float3(0.74, 0.78, 0.80), density);
+        overcast = lerp(overcast, float3(0.50, 0.55, 0.60), horizon * 0.45);
+        overcast *= lerp(0.24, 1.0, daylight);
+        skyCol = lerp(skyCol, overcast, smoothstep(0.07, 0.96, storm));
+    }
+    return lerp(baseSky, saturate(skyCol), saturate(sunDirSky.w));
+}
+
+float4 SampleEnvProbe(float3 ray)
+{
+    if (planarParams.z < 0.5) return 0;
+    float u = atan2(ray.y, ray.x) * (1.0 / (2.0 * kPuddlePi)) + 0.5;
+    float elev = asin(clamp(ray.z, -1.0, 1.0));
+    float v = saturate((elev + 0.04) / 1.58);
+    float2 uv0 = float2(u, v);
+    float4 e0 = envProbe.SampleLevel(wrapUClampVSampler, uv0, 0);
+    float4 e1 = envProbe.SampleLevel(wrapUClampVSampler, uv0 + float2( 0.0028,  0.0040), 0);
+    float4 e2 = envProbe.SampleLevel(wrapUClampVSampler, uv0 + float2(-0.0028, -0.0040), 0);
+    float4 sum = e0 * 0.54 + (e1 + e2) * 0.23;
+    if (sum.a <= 0.01) return 0;
+    return float4(sum.rgb * rcp(max(sum.a, 0.01)), saturate(sum.a));
+}
 
 float Linearize(float depth)
 {
@@ -164,6 +233,7 @@ float4 TraceReflection(float3 surface, float3 floorNormal, float3 direction)
     // Precompute projective UV numerator so each step needs only 1 rcp + 2 MADs instead of 4D clip + ScreenUV.
     float2 startUVw = start.xy * float2(0.5, -0.5) + 0.5 * start.w;
     float2 alongUVw = along.xy * float2(0.5, -0.5) + 0.5 * along.w;
+    float2 prevUV = startUVw * rcp(max(start.w, 1e-5));
 
     uint width, height;
     sceneDepth.GetDimensions(width, height);
@@ -172,7 +242,7 @@ float4 TraceReflection(float3 surface, float3 floorNormal, float3 direction)
 
     float lastT = 0;
     float lastDelta = -0.0025;
-    uint steps = (quality & 0xff) >= 2 ? 26 : 17;
+    uint steps = (quality & 0xff) >= 2 ? 32 : 22;
     float invSteps = rcp(steps - 0.6);
 
     [loop]
@@ -180,11 +250,25 @@ float4 TraceReflection(float3 surface, float3 floorNormal, float3 direction)
         // Start within a shoe tread of the receiver. The first few samples
         // must cover the contact before the ray advances to a distant facade.
         float t = (step - 0.6) * invSteps;
-        float dist = 0.005 + t * t * (5.0 + t * (57.0 + t * 54.0));
+        float dist = 0.005 + t * t * (4.5 + t * (54.0 + t * 58.0));
         float w = start.w + along.w * dist;
         if (w <= nearZ) break;
         float2 uv = (startUVw + alongUVw * dist) * rcp(w);
-        if (any(uv <= 0) || any(uv >= 1)) break;
+
+        bool outOfBounds = any(uv <= 0.001) || any(uv >= 0.999);
+        if (outOfBounds) {
+            float2 dUV = uv - prevUV;
+            float f = 1.0;
+            if (uv.x < 0.002 && dUV.x < -1e-6) f = min(f, (0.002 - prevUV.x) / dUV.x);
+            if (uv.x > 0.998 && dUV.x >  1e-6) f = min(f, (0.998 - prevUV.x) / dUV.x);
+            if (uv.y < 0.002 && dUV.y < -1e-6) f = min(f, (0.002 - prevUV.y) / dUV.y);
+            if (uv.y > 0.998 && dUV.y >  1e-6) f = min(f, (0.998 - prevUV.y) / dUV.y);
+            f = saturate(f);
+            uv = clamp(prevUV + dUV * f, 0.003, 0.997);
+            dist = lerp(lastT, dist, f);
+            w = start.w + along.w * dist;
+            if (w <= nearZ) break;
+        }
 
         // Use coarser depth mips at range for better L1 texture cache locality; keep mip 0 for close contact & refinement.
         float sampleMip = dist > 22.0 ? 2.0 : (dist > 5.0 ? 1.0 : 0.0);
@@ -233,7 +317,7 @@ float4 TraceReflection(float3 surface, float3 floorNormal, float3 direction)
             }
             float error = abs(gap);
             float confidence = 1.0 - smoothstep(thickness, 2.0 * thickness, error);
-            float edge = saturate(min(min(hitUV.x, 1.0 - hitUV.x), min(hitUV.y, 1.0 - hitUV.y)) * 14.0);
+            float edge = saturate(min(min(hitUV.x, 1.0 - hitUV.x), min(hitUV.y, 1.0 - hitUV.y)) * 10.0);
             float3 fromCamera = origin - cameraPosition + direction * hitT;
             float3 visibleOffset = (origin - surface) + direction * hitT - fromCamera * (gap * rcp(hitW));
             float heightAboveRoad = dot(visibleOffset, floorNormal);
@@ -250,6 +334,8 @@ float4 TraceReflection(float3 surface, float3 floorNormal, float3 direction)
             if (influence > 0.001)
                 return float4(worldColor.SampleLevel(linearSampler, hitUV, 0).rgb, influence);
         }
+        if (outOfBounds) break;
+        prevUV = uv;
         lastDelta = delta;
         lastT = dist;
     }
@@ -291,45 +377,77 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
         float3 view = normalize(cameraPosition - world);
         float3 ray = reflect(-view, normal);
         float grazing = 1.0 - saturate(dot(view, normal));
-        float g2 = grazing * grazing;
-        float fresnel = 0.025 + 0.975 * (g2 * g2 * grazing);
+        // Physical dielectric water Fresnel: transparent dark rainwater looking straight down,
+        // vivid mirror reflections at grazing & mid camera angles.
+        float fresnel = 0.04 + 0.96 * pow(grazing, 3.2);
         float3 floorNormal = normalize(surfaceNormal) * sign(surfaceNormal.z);
         float4 actor = (distance < 32.0) ? PlayerSample(world, ray) : float4(0, 0, 0, 0);
         float4 hit = 0;
-        // Full raymarch within 52 m; beyond 52 m blend seamlessly to sky + classicReflection with 0 raymarch cost.
+        // Full raymarch within 52 m; beyond 52 m blend seamlessly to planar + 360 env probe + sky.
         float traceFade = 1.0 - smoothstep(42.0, 52.0, distance);
         if (actor.a < 0.995 && traceFade > 0.001) {
             hit = TraceReflection(world, floorNormal, ray);
             hit.a *= traceFade;
         }
-        float elevation = saturate(ray.z * 1.6);
-        float3 sky = lerp(skyBottom, skyTop, elevation);
-        float3 reflectedSky = max(sky, float3(0.25, 0.265, 0.285)) * lerp(1.08, 0.94, elevation);
-        // Only sample screen-space sky when reflection ray did not fully hit geometry or player!
-        if (hit.a < 0.995 && actor.a < 0.995) {
+
+        // True 3D GPU Planar World Reflection (renders mirrored 3D geometry above Z = groundZ):
+        float4 planar = 0;
+        if (planarParams.y > 0.5 && hit.a < 0.995 && actor.a < 0.995) {
+            float heightMatch = 1.0 - smoothstep(0.50, 2.40, abs(world.z - planarParams.x));
+            if (heightMatch > 0.001) {
+                float2 distOff = slope * (0.35 + 0.85 * saturate(distance * 0.04));
+                float2 pUV = clamp(uv + distOff, 0.002, 0.998);
+                float4 p0 = planarReflection.SampleLevel(linearSampler, pUV, 0);
+                float blurR = lerp(0.0007, 0.0018, saturate(distance * 0.035));
+                float4 p1 = planarReflection.SampleLevel(linearSampler, clamp(pUV + float2( blurR,  blurR * 0.6), 0.002, 0.998), 0);
+                float4 p2 = planarReflection.SampleLevel(linearSampler, clamp(pUV + float2(-blurR, -blurR * 0.6), 0.002, 0.998), 0);
+                float4 pSum = p0 * 0.52 + (p1 + p2) * 0.24;
+                if (pSum.a > 0.01) {
+                    planar.rgb = pSum.rgb * rcp(pSum.a);
+                    planar.a   = saturate(pSum.a) * heightMatch;
+                }
+            }
+        }
+
+        // 360-degree Temporal World Environment Probe: preserves buildings, windows, neon signs & streetlamps
+        // even when camera pitches steep down (35..89 deg) and surrounding architecture leaves screen frustum!
+        float4 env = (hit.a < 0.995 && planar.a < 0.995 && actor.a < 0.995) ? SampleEnvProbe(ray) : float4(0, 0, 0, 0);
+
+        // Real volumetric BC5 cloud sky matching WorldLighting overhead
+        float3 reflectedSky = SampleReflectedSky(ray);
+        if (hit.a < 0.995 && planar.a < 0.995 && env.a < 0.995 && actor.a < 0.995) {
             float4 farClip = mul(float4(ray, 0), viewProj);
             if (farClip.w > 0.001) {
                 float2 farUV = farClip.xy * rcp(farClip.w) * float2(0.5, -0.5) + 0.5;
                 float border = saturate(min(min(farUV.x, farUV.y), min(1.0 - farUV.x, 1.0 - farUV.y)) * 18.0);
                 if (border > 0.001) {
-                    float skyWeight = border * smoothstep(farZ * 0.8, farZ * 0.98, linearDepth.SampleLevel(pointSampler, farUV, 1));
-                    if (skyWeight > 0.001)
-                        reflectedSky = lerp(reflectedSky, worldColor.SampleLevel(linearSampler, farUV, 0).rgb, skyWeight);
+                    float skyWeightScr = border * smoothstep(farZ * 0.8, farZ * 0.98, linearDepth.SampleLevel(pointSampler, farUV, 1));
+                    if (skyWeightScr > 0.001)
+                        reflectedSky = lerp(reflectedSky, worldColor.SampleLevel(linearSampler, farUV, 0).rgb, skyWeightScr);
                 }
             }
         }
-        float skyLuma = dot(reflectedSky, float3(0.2126, 0.7152, 0.0722));
-        reflectedSky = lerp(reflectedSky, skyLuma.xxx, 0.30 * wetness);
-        float3 farRefl = lerp(reflectedSky, classic.rgb, classic.a * 0.65);
-        float3 reflected = lerp(farRefl, hit.rgb, hit.a);
+
+        // Seamless 4-layer stack: Sky+Clouds -> 360 EnvProbe -> True 3D Planar -> Full-Res Lit SSR -> Player Mirror
+        float3 baseRefl = (planarParams.y > 0.5 || planarParams.z > 0.5)
+                        ? reflectedSky
+                        : lerp(reflectedSky, classic.rgb, classic.a * 0.55);
+        float3 envRefl   = lerp(baseRefl, env.rgb, env.a);
+        float3 worldRefl = lerp(envRefl, planar.rgb, planar.a);
+        float3 reflected = lerp(worldRefl, hit.rgb, hit.a);
         reflected = lerp(reflected, actor.rgb, actor.a);
+
         float waterDepth = smoothstep(0.0, 0.095, depth);
-        float3 bed = lerp(wetAsphalt, asphalt * float3(0.63, 0.66, 0.68), waterDepth);
-        float reflectionWeight = lerp(0.28 + 0.30 * waterDepth, 0.96, fresnel);
-        // Opaque body details should survive the asphalt showing through shallower water.
-        reflectionWeight = lerp(reflectionWeight, max(reflectionWeight, 0.80), actor.a * waterDepth);
+        float3 bed = lerp(wetAsphalt, asphalt * float3(0.52, 0.55, 0.60), waterDepth);
+        float geomPresent = max(max(hit.a, planar.a), max(actor.a, env.a * 0.88));
+        // Steep downward angles stay transparent over dark wet asphalt (no milky blue gouache!),
+        // while real buildings, lights, cars and player remain vivid from any camera angle.
+        float skyWeight  = lerp(0.10 + 0.09 * waterDepth, 0.90, fresnel);
+        float geomWeight = lerp(0.44 + 0.26 * waterDepth, 0.96, fresnel);
+        float reflectionWeight = lerp(skyWeight, max(skyWeight, geomWeight), geomPresent);
+        reflectionWeight = lerp(reflectionWeight, max(reflectionWeight, 0.84), actor.a * waterDepth);
         float3 puddle = sqrt(lerp(bed * bed, reflected * reflected, reflectionWeight));
-        puddle += reflectedSky * ripple.z * (0.08 + 0.11 * fresnel);
+        puddle += max(reflectedSky, float3(0.08, 0.10, 0.13)) * ripple.z * (0.09 + 0.11 * fresnel);
         result = lerp(result, puddle, coverage);
     }
 

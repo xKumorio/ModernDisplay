@@ -5,6 +5,7 @@
 #include "hud_restore_bc.h"
 #include "hud_coverage_bc.h"
 #include "road_puddles_bc.h"
+#include "env_probe_ps_bc.h"
 #include "ao_reuse_bc.h"
 #include "depth_pyramid_cs_bc.h"
 #include "hiz_cull_cs_bc.h"
@@ -108,8 +109,23 @@ struct SsrCBData {
 	float    roadGridSpacing;
 	float    unknownMaterialOffset;
 	float    actorCrop[4], actorGround[4];
+	float    planarParams[4]; // x = planarGroundZ, y = hasPlanar, z = hasEnvProbe, w = hasSkyLayers
+	float    skyEnvParams[4]; // x = cloudTurn, y = stormAmt, z = daylight, w = clockHours
+	float    sunDirSky[4];    // xyz = sunDirWorld, w = skyCloudStr
 };
-static_assert(sizeof(SsrCBData) == 240, "SsrCBData must match SsrParams cbuffer");
+static_assert(sizeof(SsrCBData) == 288, "SsrCBData must match SsrParams cbuffer");
+
+struct EnvProbeCBData {
+	float    viewProj[16];
+	float    invViewProj[16];
+	float    camPosW[3];
+	float    nearZ;
+	float    farZ;
+	float    groundZ;
+	float    moveDecay;
+	uint32_t hasHistory;
+};
+static_assert(sizeof(EnvProbeCBData) == 160, "EnvProbeCBData must match EnvProbeParams cbuffer");
 
 struct WorldLightCBData {
 	float    invViewProj[16];
@@ -646,6 +662,15 @@ void D3D11Presenter::Shutdown()
 	SafeRelease(m_roadGridSrv);
 	SafeRelease(m_roadGridTexture);
 	m_uploadedRoadGridRev = 0;
+	for (int i = 0; i < 2; ++i) {
+		SafeRelease(m_envSrv[i]);
+		SafeRelease(m_envRtv[i]);
+		SafeRelease(m_envTex[i]);
+	}
+	SafeRelease(m_envProbeCB);
+	SafeRelease(m_envProbePS);
+	m_envHasHist = false;
+	m_envIdx = 0;
 	SafeRelease(m_ssrPS);
 	SafeRelease(m_smaaCB);
 	SafeRelease(m_smaaWeightPS);
@@ -688,6 +713,7 @@ void D3D11Presenter::Shutdown()
 	SafeRelease(m_bsOpaque);
 	SafeRelease(m_rsNoCull);
 	SafeRelease(m_smpPointMipLin);
+	SafeRelease(m_smpEnvWrapU);
 	SafeRelease(m_smpShadowCmp);
 	SafeRelease(m_smpPoint);
 	SafeRelease(m_smpLinear);
@@ -744,6 +770,15 @@ bool D3D11Presenter::CreatePostPipeline()
 	scd.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
 	scd.MaxLOD = D3D11_FLOAT32_MAX;
 	m_dev->CreateSamplerState(&scd, &m_smpShadowCmp);
+
+	D3D11_SAMPLER_DESC ewd = {};
+	ewd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+	ewd.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
+	ewd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+	ewd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+	ewd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+	ewd.MaxLOD = D3D11_FLOAT32_MAX;
+	m_dev->CreateSamplerState(&ewd, &m_smpEnvWrapU);
 
 	D3D11_RASTERIZER_DESC rd = {};
 	rd.FillMode = D3D11_FILL_SOLID;
@@ -1496,6 +1531,37 @@ bool D3D11Presenter::CreateSsrPipeline()
 	cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 	cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 	if (FAILED(m_dev->CreateBuffer(&cbd, nullptr, &m_ssrCB))) return false;
+
+	// 360-degree Upper-Hemisphere Temporal World Environment Probe (512x256 ping-pong)
+	if (SUCCEEDED(m_dev->CreatePixelShader(kEnvProbePS, sizeof(kEnvProbePS), nullptr, &m_envProbePS)) && m_envProbePS) {
+		D3D11_BUFFER_DESC ebd = {};
+		ebd.ByteWidth = sizeof(EnvProbeCBData);
+		ebd.Usage = D3D11_USAGE_DYNAMIC;
+		ebd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		ebd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		D3D11_TEXTURE2D_DESC etd = {};
+		etd.Width = 512u;
+		etd.Height = 256u;
+		etd.MipLevels = 1;
+		etd.ArraySize = 1;
+		etd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		etd.SampleDesc.Count = 1;
+		etd.Usage = D3D11_USAGE_DEFAULT;
+		etd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+		bool envOk = SUCCEEDED(m_dev->CreateBuffer(&ebd, nullptr, &m_envProbeCB)) && m_envProbeCB;
+		for (int i = 0; i < 2 && envOk; ++i) {
+			envOk = SUCCEEDED(m_dev->CreateTexture2D(&etd, nullptr, &m_envTex[i])) && m_envTex[i] &&
+			        SUCCEEDED(m_dev->CreateRenderTargetView(m_envTex[i], nullptr, &m_envRtv[i])) && m_envRtv[i] &&
+			        SUCCEEDED(m_dev->CreateShaderResourceView(m_envTex[i], nullptr, &m_envSrv[i])) && m_envSrv[i];
+		}
+		if (!envOk) {
+			for (int i = 0; i < 2; ++i) {
+				SafeRelease(m_envSrv[i]); SafeRelease(m_envRtv[i]); SafeRelease(m_envTex[i]);
+			}
+			SafeRelease(m_envProbeCB);
+			SafeRelease(m_envProbePS);
+		}
+	}
 	return true;
 }
 
@@ -1570,7 +1636,8 @@ bool D3D11Presenter::EnsurePuddleTarget()
 }
 
 ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool use3dTex, bool rainFx, const FrameCameraParams &cam,
-                                                    const double *sharedInvVpD, const float *sharedCamPosW)
+                                                    const double *sharedInvVpD, const float *sharedCamPosW,
+                                                    ID3D11ShaderResourceView *planarSrv, float planarGroundZ, bool planarValid)
 {
 	if (!use3dTex || !m_activeRaw3dSrv || !m_ssrPS || !m_ssrCB || !m_aoDepthSrv || !cam.hasViewProj || cam.inInterior || m_gameW == 0 || m_gameH == 0)
 		return nullptr;
@@ -1610,6 +1677,63 @@ ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool 
 	                         m_roadPuddlesPS && m_roadGridSrv && m_activeDepthSrv;
 	const auto &roadGrid = m_roadGrids[slot];
 
+	// Update 360-degree Upper-Hemisphere Temporal World Environment Probe before puddles sample it
+	ID3D11ShaderResourceView *activeEnvSrv = nullptr;
+	if (roadPuddles && m_envProbePS && m_envProbeCB && m_envRtv[0] && m_envRtv[1] && m_envSrv[0] && m_envSrv[1]) {
+		const float dx = camPosPtr[0] - m_envLastCam[0];
+		const float dy = camPosPtr[1] - m_envLastCam[1];
+		const float dz = camPosPtr[2] - m_envLastCam[2];
+		const float moveDist = sqrtf(dx * dx + dy * dy + dz * dz);
+		const bool keepHist = m_envHasHist && (moveDist < 120.0f);
+		const float moveDecay = keepHist ? expf(-moveDist * 0.014f) : 0.0f;
+		m_envLastCam[0] = camPosPtr[0];
+		m_envLastCam[1] = camPosPtr[1];
+		m_envLastCam[2] = camPosPtr[2];
+
+		const int readIdx  = m_envIdx;
+		const int writeIdx = m_envIdx ^ 1;
+		D3D11_MAPPED_SUBRESOURCE ems = {};
+		if (SUCCEEDED(m_ctx->Map(m_envProbeCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ems))) {
+			auto *ecb = reinterpret_cast<EnvProbeCBData *>(ems.pData);
+			for (int k = 0; k < 16; ++k) {
+				ecb->viewProj[k]    = cam.viewProj[k];
+				ecb->invViewProj[k] = (float)invVpPtr[k];
+			}
+			ecb->camPosW[0] = camPosPtr[0];
+			ecb->camPosW[1] = camPosPtr[1];
+			ecb->camPosW[2] = camPosPtr[2];
+			ecb->nearZ      = cam.nearZ;
+			ecb->farZ       = cam.farZ;
+			ecb->groundZ    = planarValid ? planarGroundZ : (camPosPtr[2] - 1.5f);
+			ecb->moveDecay  = moveDecay;
+			ecb->hasHistory = keepHist ? 1u : 0u;
+			m_ctx->Unmap(m_envProbeCB, 0);
+
+			D3D11_VIEWPORT evp = { 0.0f, 0.0f, 512.0f, 256.0f, 0.0f, 1.0f };
+			ID3D11SamplerState *esmps[2] = { m_smpPoint, m_smpLinear };
+			ID3D11ShaderResourceView *esrvs[4] = { m_envSrv[readIdx], colSrv, m_aoDepthSrv, m_activeDepthSrv };
+			ID3D11ShaderResourceView *enull[4] = {};
+			m_ctx->RSSetViewports(1, &evp);
+			m_ctx->RSSetState(m_rsNoCull);
+			m_ctx->OMSetBlendState(m_bsOpaque, nullptr, 0xFFFFFFFF);
+			m_ctx->OMSetDepthStencilState(m_dsOff, 0);
+			m_ctx->IASetInputLayout(nullptr);
+			m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			m_ctx->VSSetShader(m_blitVS, nullptr, 0);
+			m_ctx->OMSetRenderTargets(1, &m_envRtv[writeIdx], nullptr);
+			m_ctx->PSSetShader(m_envProbePS, nullptr, 0);
+			m_ctx->PSSetConstantBuffers(0, 1, &m_envProbeCB);
+			m_ctx->PSSetSamplers(0, 2, esmps);
+			m_ctx->PSSetShaderResources(0, 4, esrvs);
+			m_ctx->Draw(3, 0);
+			m_ctx->PSSetShaderResources(0, 4, enull);
+
+			m_envIdx = writeIdx;
+			m_envHasHist = true;
+			activeEnvSrv = m_envSrv[writeIdx];
+		}
+	}
+
 	D3D11_MAPPED_SUBRESOURCE ms = {};
 	if (SUCCEEDED(m_ctx->Map(m_ssrCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
 		auto *cb = (SsrCBData *)ms.pData;
@@ -1636,6 +1760,28 @@ ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool 
 		memcpy(cb->actorCrop, cam.actorCrop, sizeof(cb->actorCrop));
 		memcpy(cb->actorGround, cam.actorGround, sizeof(cb->actorGround));
 		if (!m_actorSrv[slot]) cb->actorCrop[2] = 0;
+		const bool hasSky = (m_skyLayersSrv != nullptr);
+		cb->planarParams[0] = planarGroundZ;
+		cb->planarParams[1] = (planarValid && planarSrv) ? 1.0f : 0.0f;
+		cb->planarParams[2] = activeEnvSrv ? 1.0f : 0.0f;
+		cb->planarParams[3] = hasSky ? 1.0f : 0.0f;
+
+		const float cloudTurn = float(GetTickCount64() % 14400000ull) / 14400000.0f;
+		float stormAmt = (cam.rain > cam.cloudCoverage * 0.64f ? cam.rain : cam.cloudCoverage * 0.64f) + cam.weatherFog * 0.26f;
+		if (stormAmt > 1.0f) stormAmt = 1.0f;
+		float dayT = (cam.clockHours - 5.2f) / (7.5f - 5.2f);
+		if (dayT < 0.0f) dayT = 0.0f; else if (dayT > 1.0f) dayT = 1.0f;
+		float nightT = (cam.clockHours - 18.2f) / (20.4f - 18.2f);
+		if (nightT < 0.0f) nightT = 0.0f; else if (nightT > 1.0f) nightT = 1.0f;
+		const float daylight = dayT * (1.0f - nightT);
+		cb->skyEnvParams[0] = cloudTurn;
+		cb->skyEnvParams[1] = stormAmt;
+		cb->skyEnvParams[2] = daylight;
+		cb->skyEnvParams[3] = cam.clockHours;
+		cb->sunDirSky[0]    = cam.sunDirWorld[0];
+		cb->sunDirSky[1]    = cam.sunDirWorld[1];
+		cb->sunDirSky[2]    = cam.sunDirWorld[2];
+		cb->sunDirSky[3]    = hasSky ? (g_cfg.skyClouds > 0.05f ? g_cfg.skyClouds : 0.75f) : 0.0f;
 		m_ctx->Unmap(m_ssrCB, 0);
 	} else return nullptr;
 
@@ -1709,8 +1855,12 @@ ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool 
 			m_ctx->UpdateSubresource(m_roadGridTexture, 0, nullptr, roadGrid.heights, kRoadGridSize * sizeof(float), 0);
 			m_uploadedRoadGridRev = roadGrid.revision;
 		}
+		ID3D11SamplerState *roadSmps[3] = { m_smpPoint, m_smpLinear, m_smpEnvWrapU ? m_smpEnvWrapU : m_smpLinear };
 		ID3D11ShaderResourceView *roadSrvs[] = {
-			colSrv, m_aoDepthSrv, m_activeDepthSrv, m_roadGridSrv, m_ssrSrv, m_actorSrv[slot]
+			colSrv, m_aoDepthSrv, m_activeDepthSrv, m_roadGridSrv, m_ssrSrv, m_actorSrv[slot],
+			(planarValid && planarSrv) ? planarSrv : nullptr,
+			activeEnvSrv,
+			m_skyLayersSrv
 		};
 		if (native) {
 			vp.Width = (float)m_gameW;
@@ -1720,6 +1870,7 @@ ID3D11ShaderResourceView *D3D11Presenter::RenderSsr(int slot, int quality, bool 
 		m_ctx->OMSetRenderTargets(1, native ? &m_puddleRtv : &m_ssrTmpRtv, nullptr);
 		m_ctx->PSSetShader(m_roadPuddlesPS, nullptr, 0);
 		m_ctx->PSSetConstantBuffers(0, 1, &m_ssrCB);
+		m_ctx->PSSetSamplers(0, ARRAYSIZE(roadSmps), roadSmps);
 		m_ctx->PSSetShaderResources(0, ARRAYSIZE(roadSrvs), roadSrvs);
 		m_ctx->Draw(3, 0);
 		ID3D11ShaderResourceView *nullRoadSrvs[ARRAYSIZE(roadSrvs)] = {};
@@ -3293,7 +3444,8 @@ void D3D11Presenter::SubmitFrame(int slot, uint64_t frameId, bool async, bool is
                                  int64_t inputSampleQpc, bool has3dMask, bool hasDepth,
                                  const FrameCameraParams *cam, bool frontEnd,
                                  PrePresentFn prePresent, void *prePresentUser,
-                                 bool needGpuSlotFence)
+                                 bool needGpuSlotFence,
+                                 double targetFps, int64_t targetPresentQpc)
 {
 	if (!m_swapChain || slot < 0 || slot >= kNumSlots || !m_sharedTex[slot])
 		return;
@@ -3312,6 +3464,8 @@ void D3D11Presenter::SubmitFrame(int slot, uint64_t frameId, bool async, bool is
 	qf.slot             = slot;
 	qf.frameId          = frameId;
 	qf.inputQpc         = inputSampleQpc;
+	qf.targetFps        = targetFps;
+	qf.targetPresentQpc = targetPresentQpc;
 	qf.has3dMask        = has3dMask;
 	qf.hasDepth         = hasDepth;
 	qf.skipPresent      = skipPresent;
@@ -3789,7 +3943,9 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	bool hasAo = wantAo && depthPyrReady && (m_aoOutputSrv != nullptr);
 
 	ID3D11ShaderResourceView *ssrOutput = (wantSsr && depthPyrReady && validCurrVP) ?
-		RenderSsr(slot, ssrQuality, has3dMask, rainFx, qf.cam, invCurrVP, camPosW) : nullptr;
+		RenderSsr(slot, ssrQuality, has3dMask, rainFx, qf.cam, invCurrVP, camPosW,
+		          pre.planarSrv, pre.planarGroundZ, pre.planarValid) : nullptr;
+	if (!ssrOutput) m_envHasHist = false;
 	bool hasSsr = ssrOutput != nullptr;
 
 	if (wantSsgi && depthPyrReady)
@@ -4024,9 +4180,17 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	m_reflex.EndGpuWork();
 	m_reflex.MarkFrame(qf.frameId, RM_RENDERSUBMIT_END);
 
+	// Stage-2 Present Pacing: absorb game + render-thread wakeup/execution variance and release
+	// IDXGISwapChain::Present() on the exact monotonic deadline tick for rock-solid 1% lows.
+	const int64_t tPostEnd = prof ? ProfQpcNow() : 0;
+	if (qf.targetPresentQpc > 0 && qf.targetFps > 0.5)
+		m_pacer.PacePresent(qf.targetPresentQpc, qf.inputQpc, qf.targetFps);
+	const int64_t tPres0 = prof ? ProfQpcNow() : 0;
+	if (prof && tPres0 > tPostEnd)
+		ProfSlot(slot).paceMs += ProfTicksToMs(tPres0 - tPostEnd);
+
 	const UINT syncInterval = g_cfg.vsync ? 1u : 0u;
 	UINT flags = !syncInterval && m_tearingSupported ? DXGI_PRESENT_ALLOW_TEARING : 0u;
-	const int64_t tPres0 = prof ? ProfQpcNow() : 0;
 	m_reflex.MarkFrame(qf.frameId, RM_PRESENT_START);
 	HRESULT hr = m_swapChain->Present(syncInterval, flags);
 	if (hr == DXGI_ERROR_INVALID_CALL && flags != 0) {
@@ -4034,11 +4198,13 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		hr = m_swapChain->Present(0, 0);
 	}
 	m_reflex.MarkFrame(qf.frameId, RM_PRESENT_END);
+	LARGE_INTEGER nowQpc = {};
+	QueryPerformanceCounter(&nowQpc);
+	const int64_t tPres1 = prof ? nowQpc.QuadPart : 0;
 	// Clear all D3D11 pipeline bindings after Present so third-party DXGI overlays
 	// (NVIDIA App/ShadowPlay recording toasts, Discord, Steam, RTSS) can never leak
 	// dirty GS/HS/DS/CS/SO/SRV/RTV state into the next frame's command stream replay.
 	m_ctx->ClearState();
-	const int64_t tPres1 = prof ? ProfQpcNow() : 0;
 	if (hr == S_OK && m_lastSyncInterval != syncInterval) {
 		m_lastSyncInterval = syncInterval;
 		Log("DXGI: Present sync interval=%u tearing=%d", syncInterval, flags != 0 ? 1 : 0);
@@ -4068,8 +4234,6 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		    (g_cfg.asyncPresent && m_thread) ? 1 : 0, m_reflex.BackendName());
 	}
 
-	LARGE_INTEGER nowQpc = {};
-	QueryPerformanceCounter(&nowQpc);
 	float lastDtMs = 0.0f;
 	if (m_lastPresentQpc.QuadPart > 0 && m_qpcFreq.QuadPart > 0) {
 		float dtMs = (float)((double)(nowQpc.QuadPart - m_lastPresentQpc.QuadPart) * 1000.0 / (double)m_qpcFreq.QuadPart);
@@ -4086,7 +4250,7 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	m_lastPresentQpc = nowQpc;
 	if (prof) {
 		auto &ps = ProfSlot(slot);
-		ps.postMs = ProfTicksToMs(tPres0 - tPostStart);
+		ps.postMs = ProfTicksToMs(tPostEnd - tPostStart);
 		ps.presMs = ProfTicksToMs(tPres1 - tPres0);
 		ReflexStats rs = m_reflex.GetStats();
 		ps.gpuMs   = rs.gpuMs;

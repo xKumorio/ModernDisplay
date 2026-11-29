@@ -392,7 +392,12 @@ struct CsmCameraInput {
 	float viewMat[16]    = {};
 	float viewProj[16]   = {};
 	float sunDirWorld[3] = {};
+	float skyBot[3]      = {};
 	float rain           = 0.0f;
+	float fogStart       = 10.0f;
+	float farZ           = 1000.0f;
+	float planarGroundZ  = 0.0f;
+	bool  planarEnabled  = false;
 	bool  hasViewProj    = false;
 	bool  inInterior     = false;
 	int   quality        = 0; // 0=off, 1=1024, 2=2048
@@ -415,6 +420,9 @@ struct ExecuteResult {
 	float csmInvRes         = 0.0f;
 	float csmSplitDist[2]   = { 26.0f, 128.0f };
 	bool  csmValid          = false;
+	ID3D11ShaderResourceView *planarSrv = nullptr;
+	float planarGroundZ     = 0.0f;
+	bool  planarValid       = false;
 };
 
 // D3D11 Render-Thread Executor: Two-Phase CB1-Ring + Front-to-Back Opaque/Cutout Sorting + Auto GPU Instancing +
@@ -719,6 +727,10 @@ private:
 		ID3D11ShaderResourceView *srv0 = nullptr;
 		ID3D11SamplerState       *smp0 = nullptr;
 		uint32_t                  alphaRefBits = 0;
+		uint32_t                  planarFlags = 0;
+		float                     matDiff[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		float                     matEmis[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		float                     matAmb[4]  = { 0.0f, 0.0f, 0.0f, 0.0f };
 		bool                      isCutout = false;
 		bool                      isSkinned = false;
 		ID3D11VertexShader       *skinVS = nullptr;
@@ -731,6 +743,10 @@ private:
 	void ReleaseCsmTargets();
 	void RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1,
 	                         const CsmCameraInput &cam, ExecuteResult &outRes);
+	bool EnsurePlanarTargets(UINT w, UINT h);
+	void ReleasePlanarTargets();
+	void RenderPlanarReflection(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1,
+	                            const CsmCameraInput &cam, ExecuteResult &outRes);
 
 	ID3D11Device *m_dev = nullptr;
 	bool          m_hasCbOffsetting = false;
@@ -1034,11 +1050,29 @@ private:
 	ID3D11ShaderResourceView *m_csmSrv = nullptr;
 	UINT                      m_csmRes = 0;
 	bool                      m_csmRecording = false;
+	bool                      m_planarRecording = false;
+	bool                      m_worldRecActive = false;
 	int                       m_csmSlot = -1;
 	std::vector<CsmDrawItem>  m_csmDraws;
 	std::vector<float>        m_csmWorlds;     // 16 floats per instance world matrix
 	std::vector<float>        m_csmSkinConsts; // 4 floats per D3D9 VS const register
 	std::vector<uint8_t>      m_csmDrawCbStaging;
+
+	// Render-Thread True 3D Planar World Reflection pass (half-res color+depth, hardware SV_ClipDistance0)
+	ID3D11VertexShader       *m_planarVS = nullptr;
+	ID3D11PixelShader        *m_planarPS = nullptr;
+	ID3D11PixelShader        *m_planarSkinPS = nullptr;
+	ID3D11RasterizerState    *m_planarRast = nullptr;
+	ID3D11Buffer             *m_planarFrameCB = nullptr;
+	ID3D11Buffer             *m_planarDrawCB = nullptr;
+	ID3D11Texture2D          *m_planarTex = nullptr;
+	ID3D11RenderTargetView   *m_planarRtv = nullptr;
+	ID3D11ShaderResourceView *m_planarSrv = nullptr;
+	ID3D11Texture2D          *m_planarDepthTex = nullptr;
+	ID3D11DepthStencilView   *m_planarDsv = nullptr;
+	UINT                      m_planarW = 0;
+	UINT                      m_planarH = 0;
+	std::vector<uint8_t>      m_planarDrawCbStaging;
 };
 
 } // namespace d11
