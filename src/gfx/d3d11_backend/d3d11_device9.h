@@ -163,7 +163,11 @@ public:
 	void RecordUploadTex2D(D11Surface9 *owner, ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv,
 	                       uint32_t subres, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
 	                       const void *data, uint32_t rowPitch, bool genMips, bool fullSubres = false,
-	                       bool isBlockCompressed = false);
+	                       bool isBlockCompressed = false, bool flushUp = true);
+	void QueueDeferredTexUpload(D11Surface9 *surf, const RECT &rc, bool genMips);
+	inline void FlushDeferredTexUploads() { if (!m_deferredTexUploads.empty()) FlushDeferredTexUploadsSlow(); }
+	void FlushDeferredTexUploadsSlow();
+	void DiscardDeferredTexUploads();
 	void RecordGenerateMips(D11Texture9 *owner, ID3D11ShaderResourceView *srv);
 	bool ReadbackSurfaceToCpu(D11Surface9 *surf);
 	bool ReadbackBufferToCpu(ID3D11Buffer *buf, uint8_t *dst, UINT bytes);
@@ -252,7 +256,17 @@ private:
 	double ComputeTargetFps() const;
 	bool CreateGameTargets(UINT w, UINT h);
 	void ReleaseGameTargets();
-	void FlushUpBatch();
+	inline void FlushUpBatch() { if (m_upPrimCount) FlushUpBatchSlow(); }
+	void FlushUpBatchSlow();
+	void RetainBoundTextures(FrameCmdBuffer &cb);
+	struct BoundTexPin {
+		D3D11Device9 *dev = nullptr;
+		uint16_t      mask = 0;
+		explicit BoundTexPin(D3D11Device9 *d);
+		~BoundTexPin();
+		BoundTexPin(const BoundTexPin &) = delete;
+		BoundTexPin &operator=(const BoundTexPin &) = delete;
+	};
 	bool TryPromoteDynamicDraw(D3DPRIMITIVETYPE type, UINT startVertex, UINT primCount);
 	bool TryPromoteDynamicDrawIndexed(D3DPRIMITIVETYPE type, INT baseVertex, UINT startIndex, UINT primCount);
 	void SyncVertexStreams(int64_t first, UINT count);
@@ -326,6 +340,7 @@ private:
 	IDirect3DBaseTexture9    *m_tex[16] = {};
 	D11Texture9              *m_texNative2D[16] = {};
 	D11CubeTexture9          *m_texNativeCube[16] = {};
+	uint16_t                  m_boundTexMask = 0;
 	D3DMATRIX                 m_transforms[7] = {}; // 0=View,1=Proj,2..5=Tex0..3,6=World
 	D3DMATERIAL9              m_mat = {};
 	D3DLIGHT9                 m_lights[8] = {};
@@ -528,6 +543,9 @@ private:
 	static constexpr size_t kTexScratchMaxBytes = 32u * 1024u * 1024u;
 	TexLockScratchSlot      m_texScratch[kTexScratchSlots];
 	uint32_t                m_texScratchSeq = 0;
+
+	// Coalesced deferred uploads for resident <=2 MB surfaces (collapses 40+ ID3DXFont glyph unlocks into 1 upload)
+	std::vector<D11Surface9 *> m_deferredTexUploads;
 
 	// Pooled staging textures for fast zero-allocation ReadbackSurfaceToCpu (owned/used strictly on Render Thread)
 	struct PooledStagingTex {

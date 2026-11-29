@@ -137,11 +137,18 @@ public:
 	std::vector<uint8_t>     &CpuBuf() { return m_cpuBuf; }
 	int                       CpuPitch() const { return m_cpuPitch; }
 	void                      EnsureCpuBuf();
+	void                      FlushDeferredUpload();
+	bool                      HasDeferredUpload() const { return m_deferredUpload; }
+	void                      ClearDeferredUploadFlag() { m_deferredUpload = false; }
+	bool                      MergeDeferredUploadRect(const RECT &rc, bool autogenMips);
 	uint32_t                  m_lastRetainFrame = 0;
 	inline static const void *s_vtbl = nullptr;
 
 private:
 	uint32_t                  m_dirtyCmdSeq = 0;
+	bool                      m_deferredUpload = false;
+	bool                      m_deferredAutogenMips = false;
+	RECT                      m_deferredRect = {};
 	D3D11Device9             *m_dev;
 	IUnknown                 *m_owner; // non-null if owned by Texture/CubeTexture (delegates AddRef/Release)
 	D11Texture9              *m_ownerTex = nullptr;

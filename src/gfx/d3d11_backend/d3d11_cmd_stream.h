@@ -61,7 +61,9 @@ class FrameCmdBuffer {
 public:
 	FrameCmdBuffer()
 	{
-		m_cmds.reserve(512 * 1024);
+		m_cmdCap = 512u * 1024u;
+		m_cmdData = (uint8_t *)malloc(m_cmdCap);
+		if (!m_cmdData) m_cmdCap = 0;
 		m_arenaCap = 4u * 1024u * 1024u;
 		m_arena = (uint8_t *)malloc(m_arenaCap);
 		if (!m_arena) m_arenaCap = 0;
@@ -71,6 +73,9 @@ public:
 	~FrameCmdBuffer()
 	{
 		ReleaseRetained();
+		if (m_cmdData) { free(m_cmdData); m_cmdData = nullptr; }
+		m_cmdBytes = 0;
+		m_cmdCap = 0;
 		if (m_arena) { free(m_arena); m_arena = nullptr; }
 		m_arenaBytes = 0;
 		m_arenaCap = 0;
@@ -99,9 +104,11 @@ public:
 				m_arenaIdleFrames = 0;
 			}
 		}
-		if (m_cmds.capacity() > 8u * 1024u * 1024u) {
-			std::vector<uint8_t>().swap(m_cmds);
-			m_cmds.reserve(512u * 1024u);
+		if (m_cmdCap > 8u * 1024u * 1024u) {
+			free(m_cmdData);
+			m_cmdCap = 512u * 1024u;
+			m_cmdData = (uint8_t *)malloc(m_cmdCap);
+			if (!m_cmdData) m_cmdCap = 0;
 		}
 		m_frameSeq = newSeq;
 	}
@@ -187,6 +194,18 @@ public:
 		return nullptr;
 	}
 
+	void GrowCmds(size_t needBytes)
+	{
+		if (needBytes <= m_cmdCap) return;
+		size_t newCap = m_cmdCap ? m_cmdCap : (512u * 1024u);
+		while (newCap < needBytes) newCap *= 2u;
+		uint8_t *p = (uint8_t *)realloc(m_cmdData, newCap);
+		if (p) {
+			m_cmdData = p;
+			m_cmdCap = newCap;
+		}
+	}
+
 	template <typename T>
 	void Emit(CmdOp op, const T &payload)
 	{
@@ -194,15 +213,17 @@ public:
 		const size_t off = m_cmdBytes;
 		const uint16_t total = (uint16_t)(sizeof(CmdHeader) + sizeof(T));
 		const size_t end = off + total;
-		// Both copies overwrite the entire record. Reuse storage from this slot's previous frame.
-		if (end > m_cmds.size()) m_cmds.resize(end);
-		CmdHeader hdr = { op, 0, total };
-		memcpy(m_cmds.data() + off, &hdr, sizeof(hdr));
-		memcpy(m_cmds.data() + off + sizeof(hdr), &payload, sizeof(T));
-		m_cmdBytes = end;
+		if (end > m_cmdCap) GrowCmds(end);
+		if (end <= m_cmdCap) {
+			uint8_t *dst = m_cmdData + off;
+			CmdHeader hdr = { op, 0, total };
+			memcpy(dst, &hdr, sizeof(hdr));
+			memcpy(dst + sizeof(hdr), &payload, sizeof(T));
+			m_cmdBytes = end;
+		}
 	}
 
-	const uint8_t *CmdData() const { return m_cmds.data(); }
+	const uint8_t *CmdData() const { return m_cmdData; }
 	size_t         CmdSize() const { return m_cmdBytes; }
 	const uint8_t *ArenaData() const { return m_arena; }
 	uint8_t       *ArenaMut(uint32_t off) { return m_arena ? (m_arena + off) : nullptr; }
@@ -210,8 +231,9 @@ public:
 	bool           Empty() const { return m_cmdBytes == 0; }
 
 private:
-	std::vector<uint8_t>     m_cmds;
+	uint8_t                 *m_cmdData = nullptr;
 	size_t                   m_cmdBytes = 0;
+	size_t                   m_cmdCap = 0;
 	uint8_t                 *m_arena = nullptr;
 	size_t                   m_arenaBytes = 0;
 	size_t                   m_arenaCap = 0;

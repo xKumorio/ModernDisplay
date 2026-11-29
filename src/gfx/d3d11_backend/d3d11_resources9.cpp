@@ -748,6 +748,17 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 	}
 
 	const FormatInfo fi = GetFormatInfo(m_desc.Format, (m_desc.Usage & D3DUSAGE_RENDERTARGET) != 0, m_desc.Width, m_desc.Height);
+	const size_t keepLimit = fi.isBlockCompressed ? 262144u : (2u * 1024u * 1024u);
+
+	// Coalesce repeated LockRect/UnlockRect updates to resident uncompressed surfaces (e.g. d3dx9_25
+	// ID3DXFont locking a 256 KB glyph atlas 20-45 times in one frame for each new character) into
+	// a single GPU upload right before the next draw/copy/flush (turns 11 MB bursts into 256 KB).
+	if (!borrowed && !fi.isBlockCompressed && !m_cpuBuf.empty() && m_cpuBuf.size() <= keepLimit) {
+		m_dev->QueueDeferredTexUpload(this, rc, m_autogenMips && m_subresource == 0);
+		m_uploadedOnce = true;
+		m_gpuWritten = false;
+		return S_OK;
+	}
 
 	if (m_needsCpuConv) {
 		// Convert full or sub-rect to BGRA8
@@ -831,13 +842,76 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 	// (saves ~1-2 GB of 32-bit virtual address space in modded GTA:SA / modloader packs).
 	// Keep uncompressed surfaces <=2 MB resident (ID3DXFont glyph atlases, SA-MP material texts, UI)
 	// to eliminate synchronous GPU readback stalls (sync=rbSurf) when re-locked later.
-	const size_t keepLimit = fi.isBlockCompressed ? 262144u : (2u * 1024u * 1024u);
 	if (!m_keepCpuShadow && !m_hasLockRect && !m_dc && m_cpuBuf.size() > keepLimit &&
 	    !(m_desc.Usage & D3DUSAGE_DYNAMIC) && !(m_desc.Usage & D3DUSAGE_RENDERTARGET) &&
 	    !(m_needsCpuConv && fi.isBlockCompressed)) {
 		std::vector<uint8_t>().swap(m_cpuBuf);
 	}
 	return S_OK;
+}
+
+bool D11Surface9::MergeDeferredUploadRect(const RECT &rc, bool autogenMips)
+{
+	if (!m_deferredUpload) {
+		m_deferredUpload = true;
+		m_deferredRect = rc;
+		m_deferredAutogenMips = autogenMips;
+		return true; // newly queued
+	}
+	if (rc.left   < m_deferredRect.left)   m_deferredRect.left   = rc.left;
+	if (rc.top    < m_deferredRect.top)    m_deferredRect.top    = rc.top;
+	if (rc.right  > m_deferredRect.right)  m_deferredRect.right  = rc.right;
+	if (rc.bottom > m_deferredRect.bottom) m_deferredRect.bottom = rc.bottom;
+	m_deferredAutogenMips |= autogenMips;
+	return false;
+}
+
+void D11Surface9::FlushDeferredUpload()
+{
+	if (!m_deferredUpload) return;
+	m_deferredUpload = false;
+	if (!m_dev || !m_tex || m_cpuBuf.empty()) return;
+
+	RECT rc = m_deferredRect;
+	if (rc.left < 0) rc.left = 0;
+	if (rc.top < 0) rc.top = 0;
+	if (rc.right > (LONG)m_desc.Width) rc.right = (LONG)m_desc.Width;
+	if (rc.bottom > (LONG)m_desc.Height) rc.bottom = (LONG)m_desc.Height;
+	if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+
+	const FormatInfo fi = GetFormatInfo(m_desc.Format, (m_desc.Usage & D3DUSAGE_RENDERTARGET) != 0, m_desc.Width, m_desc.Height);
+	const uint8_t *srcMem = m_cpuBuf.data();
+	const UINT rw = (UINT)(rc.right - rc.left);
+	const UINT rh = (UINT)(rc.bottom - rc.top);
+	const bool fullSub = (rc.left == 0 && rc.top == 0 && rw == m_desc.Width && rh == m_desc.Height);
+	const bool genMips = m_deferredAutogenMips;
+
+	if (m_needsCpuConv) {
+		uint8_t *conv = GetUnlockScratch((size_t)rw * rh * 4u);
+		if (conv) {
+			const uint8_t *srcBase = srcMem + (size_t)rc.top * (size_t)m_cpuPitch + (size_t)rc.left * fi.bytesPerPixel;
+			ConvertSurfaceRectToBgra8(m_desc.Format, srcBase, m_cpuPitch, conv, (int)(rw * 4u), rw, rh);
+			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, (UINT)rc.left, (UINT)rc.top, rw, rh,
+			                         conv, rw * 4u, genMips, fullSub, false, false);
+		}
+	} else {
+		const UINT subPitch = rw * fi.bytesPerPixel;
+		if (rc.left == 0 && rw == m_desc.Width && (UINT)m_cpuPitch == subPitch) {
+			const uint8_t *srcBase = srcMem + (size_t)rc.top * (size_t)m_cpuPitch;
+			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, 0, (UINT)rc.top, rw, rh,
+			                         srcBase, subPitch, genMips, fullSub, false, false);
+		} else {
+			uint8_t *packed = GetUnlockScratch((size_t)subPitch * rh);
+			if (packed) {
+				for (UINT y = 0; y < rh; ++y) {
+					const uint8_t *srcRow = srcMem + (size_t)(rc.top + (LONG)y) * (size_t)m_cpuPitch + (size_t)rc.left * fi.bytesPerPixel;
+					memcpy(packed + (size_t)y * subPitch, srcRow, subPitch);
+				}
+				m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, (UINT)rc.left, (UINT)rc.top, rw, rh,
+				                         packed, subPitch, genMips, fullSub, false, false);
+			}
+		}
+	}
 }
 
 HRESULT STDMETHODCALLTYPE D11Surface9::GetDC(HDC *phdc)
@@ -887,9 +961,10 @@ HRESULT STDMETHODCALLTYPE D11Surface9::ReleaseDC(HDC hdc)
 		EnsureCpuBuf();
 		memcpy(m_cpuBuf.data(), m_dcBits, std::min(m_cpuBuf.size(), (size_t)m_desc.Width * m_desc.Height * 4u));
 		if (m_dev && m_tex && m_desc.Pool != D3DPOOL_SYSTEMMEM) {
-			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, 0, 0, m_desc.Width, m_desc.Height,
-			                         m_cpuBuf.data(), m_desc.Width * 4u, m_autogenMips && m_subresource == 0, true);
+			RECT fullRc = { 0, 0, (LONG)m_desc.Width, (LONG)m_desc.Height };
+			m_dev->QueueDeferredTexUpload(this, fullRc, m_autogenMips && m_subresource == 0);
 			m_uploadedOnce = true;
+			m_gpuWritten = false;
 		}
 	}
 	return S_OK;

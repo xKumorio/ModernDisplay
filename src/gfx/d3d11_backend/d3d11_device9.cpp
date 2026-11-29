@@ -527,25 +527,37 @@ public:
 private:
 	void AddRefObjects()
 	{
-		for (int i = 0; i < 16; ++i)
-			if ((m_snap.texMask & (1u << i)) && m_snap.tex[i]) PrivAddRef(m_snap.tex[i]);
+		uint32_t tm = m_snap.texMask;
+		while (tm) {
+			unsigned long i = 0; _BitScanForward(&i, tm); tm &= tm - 1u;
+			if (m_snap.tex[i]) PrivAddRef(m_snap.tex[i]);
+		}
 		if (m_snap.hasVS && m_snap.vs) PrivAddRef(m_snap.vs);
 		if (m_snap.hasPS && m_snap.ps) PrivAddRef(m_snap.ps);
 		if (m_snap.hasVDecl && m_snap.vdecl) PrivAddRef(m_snap.vdecl);
 		if (m_snap.hasIB && m_snap.ib) PrivAddRef(m_snap.ib);
-		for (int i = 0; i < 16; ++i)
-			if ((m_snap.streamMask & (1u << i)) && m_snap.streams[i].vb) PrivAddRef(m_snap.streams[i].vb);
+		uint32_t sm = m_snap.streamMask;
+		while (sm) {
+			unsigned long i = 0; _BitScanForward(&i, sm); sm &= sm - 1u;
+			if (m_snap.streams[i].vb) PrivAddRef(m_snap.streams[i].vb);
+		}
 	}
 	void ReleaseObjects()
 	{
-		for (int i = 0; i < 16; ++i)
-			if ((m_snap.texMask & (1u << i)) && m_snap.tex[i]) SafePrivRel(m_snap.tex[i]);
+		uint32_t tm = m_snap.texMask;
+		while (tm) {
+			unsigned long i = 0; _BitScanForward(&i, tm); tm &= tm - 1u;
+			if (m_snap.tex[i]) SafePrivRel(m_snap.tex[i]);
+		}
 		if (m_snap.hasVS && m_snap.vs) SafePrivRel(m_snap.vs);
 		if (m_snap.hasPS && m_snap.ps) SafePrivRel(m_snap.ps);
 		if (m_snap.hasVDecl && m_snap.vdecl) SafePrivRel(m_snap.vdecl);
 		if (m_snap.hasIB && m_snap.ib) SafePrivRel(m_snap.ib);
-		for (int i = 0; i < 16; ++i)
-			if ((m_snap.streamMask & (1u << i)) && m_snap.streams[i].vb) SafePrivRel(m_snap.streams[i].vb);
+		uint32_t sm = m_snap.streamMask;
+		while (sm) {
+			unsigned long i = 0; _BitScanForward(&i, sm); sm &= sm - 1u;
+			if (m_snap.streams[i].vb) SafePrivRel(m_snap.streams[i].vb);
+		}
 	}
 
 	D3D11Device9 *m_dev;
@@ -580,6 +592,7 @@ D3D11Device9::~D3D11Device9()
 	if (g_activeD11 == this) g_activeD11 = nullptr;
 
 	m_presenter.DrainAsync();
+	DiscardDeferredTexUploads();
 	m_cmdBuf[0].Reset(0);
 	m_cmdBuf[1].Reset(0);
 
@@ -587,14 +600,15 @@ D3D11Device9::~D3D11Device9()
 	for (int i = 0; i < 4; ++i) SafePrivRel(m_curRT[i]);
 	SafePrivRel(m_curDS);
 	for (int i = 0; i < 16; ++i) {
-		if (m_texNative2D[i]) { m_texNative2D[i]->ReleasePrivate(); m_texNative2D[i] = nullptr; }
-		else if (m_texNativeCube[i]) { m_texNativeCube[i]->ReleasePrivate(); m_texNativeCube[i] = nullptr; }
-		else if (m_tex[i]) m_tex[i]->Release();
+		if (!m_texNative2D[i] && !m_texNativeCube[i] && m_tex[i]) m_tex[i]->Release();
+		m_texNative2D[i] = nullptr;
+		m_texNativeCube[i] = nullptr;
 		m_tex[i] = nullptr;
 		if (m_streams[i].native) { m_streams[i].native->ReleasePrivate(); m_streams[i].native = nullptr; }
 		else if (m_streams[i].vb) m_streams[i].vb->Release();
 		m_streams[i].vb = nullptr;
 	}
+	m_boundTexMask = 0;
 	if (m_vsNative) { m_vsNative->ReleasePrivate(); m_vsNative = nullptr; }
 	else if (m_vs) m_vs->Release();
 	m_vs = nullptr;
@@ -1740,10 +1754,10 @@ void D3D11Device9::RecordUploadBuffer(D11IndexBuffer9 *owner, ID3D11Buffer *buf,
 void D3D11Device9::RecordUploadTex2D(D11Surface9 *owner, ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv,
                                      uint32_t subres, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                      const void *data, uint32_t rowPitch, bool genMips, bool fullSubres,
-                                     bool isBlockCompressed)
+                                     bool isBlockCompressed, bool flushUp)
 {
 	if (!tex || !data || w == 0 || h == 0 || rowPitch == 0) return;
-	FlushUpBatch();
+	if (flushUp) FlushUpBatch();
 	const uint32_t rows = isBlockCompressed ? ((h + 3u) / 4u) : h;
 	const uint32_t totalBytes = rowPitch * rows;
 	EnsureArenaRoom(totalBytes, false);
@@ -1756,10 +1770,48 @@ void D3D11Device9::RecordUploadTex2D(D11Surface9 *owner, ID3D11Texture2D *tex, I
 	cb.Emit(CmdOp::UploadTex2D, p);
 }
 
+void D3D11Device9::QueueDeferredTexUpload(D11Surface9 *surf, const RECT &rc, bool genMips)
+{
+	if (!surf) return;
+	if (!surf->HasDeferredUpload()) {
+		// Flush any previously batched UP quads BEFORE dirtying this surface so they sample old contents
+		FlushUpBatch();
+	}
+	if (surf->MergeDeferredUploadRect(rc, genMips)) {
+		surf->AddRefPrivate();
+		m_deferredTexUploads.push_back(surf);
+	}
+}
+
+void D3D11Device9::FlushDeferredTexUploadsSlow()
+{
+	if (m_deferredTexUploads.empty()) return;
+	std::vector<D11Surface9 *> pending;
+	pending.swap(m_deferredTexUploads);
+	for (D11Surface9 *surf : pending) {
+		if (!surf) continue;
+		surf->FlushDeferredUpload();
+		surf->ReleasePrivate();
+	}
+}
+
+void D3D11Device9::DiscardDeferredTexUploads()
+{
+	if (m_deferredTexUploads.empty()) return;
+	std::vector<D11Surface9 *> pending;
+	pending.swap(m_deferredTexUploads);
+	for (D11Surface9 *surf : pending) {
+		if (!surf) continue;
+		surf->ClearDeferredUploadFlag();
+		surf->ReleasePrivate();
+	}
+}
+
 void D3D11Device9::RecordGenerateMips(D11Texture9 *owner, ID3D11ShaderResourceView *srv)
 {
 	if (!srv) return;
 	FlushUpBatch();
+	FlushDeferredTexUploads();
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
 	cb.Retain(owner);
 	PayGenerateMips p = { srv };
@@ -1769,8 +1821,10 @@ void D3D11Device9::RecordGenerateMips(D11Texture9 *owner, ID3D11ShaderResourceVi
 void D3D11Device9::FlushPendingCmdsSync(bool flushUp)
 {
 	if (flushUp) FlushUpBatch();
+	FlushDeferredTexUploads();
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
 	if (cb.Empty()) return;
+	BoundTexPin pin(this);
 	struct FlushCtx { D3D11Executor *exec; FrameCmdBuffer *cb; uint32_t nextSeq; };
 	FlushCtx fc = { &m_executor, &cb, ++m_frameSeq };
 	m_presenter.RunOnRenderThread([](void *u, ID3D11DeviceContext *ctx) {
@@ -1800,8 +1854,10 @@ bool D3D11Device9::ReadbackSurfaceToCpu(D11Surface9 *surf)
 	// and combine any needed flush + staging copy + map into a single Render Thread round-trip.
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
 	FlushUpBatch();
+	FlushDeferredTexUploads();
 	const bool needFlush = (surf->DirtyCmdSeq() == m_frameSeq) && !cb.Empty();
 	const uint32_t nextSeq = needFlush ? ++m_frameSeq : m_frameSeq;
+	BoundTexPin pin(needFlush ? this : nullptr);
 	surf->EnsureCpuBuf();
 
 	struct ReadCtx {
@@ -1935,6 +1991,7 @@ bool D3D11Device9::ReadbackBufferToCpu(ID3D11Buffer *buf, uint8_t *dst, UINT byt
 HRESULT STDMETHODCALLTYPE D3D11Device9::UpdateSurface(IDirect3DSurface9 *pSrc, CONST RECT *pSrcRect,
                                                       IDirect3DSurface9 *pDst, CONST POINT *pDstPt)
 {
+	FlushDeferredTexUploads();
 	D11Surface9 *s = AsD11Surface(pSrc);
 	D11Surface9 *d = AsD11Surface(pDst);
 	if (!s || !d) return D3DERR_INVALIDCALL;
@@ -2151,6 +2208,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::StretchRect(IDirect3DSurface9 *pSrc, CON
                                                     D3DTEXTUREFILTERTYPE Filter)
 {
 	FlushUpBatch();
+	FlushDeferredTexUploads();
 	D11Surface9 *s = AsD11Surface(pSrc);
 	D11Surface9 *d = AsD11Surface(pDst);
 	if (!s || !d || !s->D3DTex() || !d->D3DTex()) {
@@ -2317,6 +2375,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::EndScene()
 HRESULT STDMETHODCALLTYPE D3D11Device9::Clear(DWORD Count, CONST D3DRECT *pRects, DWORD Flags, D3DCOLOR Color, float Z, DWORD Stencil)
 {
 	FlushUpBatch();
+	FlushDeferredTexUploads();
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
 
 	// Commit pending target/viewport/scissor changes before clearing
@@ -2611,6 +2670,39 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::GetRenderState(D3DRENDERSTATETYPE State,
 	return S_OK;
 }
 
+void D3D11Device9::RetainBoundTextures(FrameCmdBuffer &cb)
+{
+	uint32_t m = m_boundTexMask;
+	while (m) {
+		unsigned long s = 0; _BitScanForward(&s, m); m &= m - 1u;
+		if (m_texNative2D[s])        cb.Retain(m_texNative2D[s]);
+		else if (m_texNativeCube[s]) cb.Retain(m_texNativeCube[s]);
+	}
+}
+
+D3D11Device9::BoundTexPin::BoundTexPin(D3D11Device9 *d)
+	: dev(d), mask(d ? d->m_boundTexMask : 0)
+{
+	uint32_t m = mask;
+	while (m) {
+		unsigned long s = 0; _BitScanForward(&s, m); m &= m - 1u;
+		if (dev->m_texNative2D[s])        dev->m_texNative2D[s]->AddRefPrivate();
+		else if (dev->m_texNativeCube[s]) dev->m_texNativeCube[s]->AddRefPrivate();
+	}
+}
+
+D3D11Device9::BoundTexPin::~BoundTexPin()
+{
+	if (!dev) return;
+	dev->RetainBoundTextures(dev->m_cmdBuf[dev->m_writeSlot]);
+	uint32_t m = mask;
+	while (m) {
+		unsigned long s = 0; _BitScanForward(&s, m); m &= m - 1u;
+		if (dev->m_texNative2D[s])        dev->m_texNative2D[s]->ReleasePrivate();
+		else if (dev->m_texNativeCube[s]) dev->m_texNativeCube[s]->ReleasePrivate();
+	}
+}
+
 HRESULT STDMETHODCALLTYPE D3D11Device9::SetTexture(DWORD Stage, IDirect3DBaseTexture9 *pTexture)
 {
 	if (Stage >= 16) return S_OK;
@@ -2624,22 +2716,35 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::SetTexture(DWORD Stage, IDirect3DBaseTex
 	}
 	if (m_tex[Stage] == pTexture) return S_OK;
 	FlushUpBatch();
+	// Native D11Texture9 / D11CubeTexture9 lifetimes are retained once per frame in m_cmdBuf[m_writeSlot]
+	// (zero atomic LOCK XADD on repeated binds/unbinds; carried across Present/Flush via RetainBoundTextures/BoundTexPin).
+	if (!m_texNative2D[Stage] && !m_texNativeCube[Stage] && m_tex[Stage])
+		m_tex[Stage]->Release();
 	D11Texture9 *new2D = nullptr;
 	D11CubeTexture9 *newCube = nullptr;
+	const uint16_t bit = (uint16_t)(1u << Stage);
 	if (pTexture) {
-		new2D = AcquireD11Texture(pTexture);
-		if (!new2D) {
-			newCube = AcquireD11Cube(pTexture);
-			if (!newCube) pTexture->AddRef();
+		new2D = AsD11Texture(pTexture);
+		if (new2D) {
+			m_cmdBuf[m_writeSlot].Retain(new2D);
+			m_boundTexMask |= bit;
+		} else {
+			newCube = AsD11Cube(pTexture);
+			if (newCube) {
+				m_cmdBuf[m_writeSlot].Retain(newCube);
+				m_boundTexMask |= bit;
+			} else {
+				pTexture->AddRef();
+				m_boundTexMask &= (uint16_t)~bit;
+			}
 		}
+	} else {
+		m_boundTexMask &= (uint16_t)~bit;
 	}
-	if (m_texNative2D[Stage])        m_texNative2D[Stage]->ReleasePrivate();
-	else if (m_texNativeCube[Stage]) m_texNativeCube[Stage]->ReleasePrivate();
-	else if (m_tex[Stage])           m_tex[Stage]->Release();
 	m_tex[Stage] = pTexture;
 	m_texNative2D[Stage] = new2D;
 	m_texNativeCube[Stage] = newCube;
-	m_dirtyTex |= (uint16_t)(1u << Stage);
+	m_dirtyTex |= bit;
 	m_dirtyAny |= kDirtyTex;
 	return S_OK;
 }
@@ -3155,17 +3260,63 @@ void D3D11Device9::CaptureStateBlock(StateSnapshot &sb, bool fullCapture)
 		sb.lightRecorded = 0xFFu;
 		sb.lightOnRecorded = 0xFFu;
 		sb.streamMask = 0xFFFFu;
+
+		memcpy(sb.rsVal, m_rs, sizeof(m_rs));
+		memcpy(sb.tssVal, m_tss, sizeof(m_tss));
+		memcpy(sb.ssVal, m_ss, sizeof(m_ss));
+		memcpy(sb.tex, m_tex, sizeof(m_tex));
+		memcpy(sb.transforms, m_transforms, sizeof(m_transforms));
+		memcpy(sb.lights, m_lights, sizeof(m_lights));
+		sb.mat = m_mat;
+		sb.vp = m_curVp;
+		sb.scissor = m_curScissor;
+		sb.vs = m_vs;
+		sb.ps = m_ps;
+		sb.fvf = m_fvf;
+		sb.vdecl = m_vdecl;
+		sb.useFvf = m_useFvf;
+		sb.ib = m_ib;
+		for (int i = 0; i < 16; ++i)
+			sb.streams[i] = { m_streams[i].vb, m_streams[i].offset, m_streams[i].stride };
+		uint8_t lm = 0;
+		for (int i = 0; i < 8; ++i)
+			if (m_lightOn[i]) lm |= (uint8_t)(1u << i);
+		sb.lightOnMask = lm;
+		return;
 	}
-	for (int s = 0; s < 256; ++s)
-		if (sb.rsMask[s >> 6] & (1ULL << (s & 63))) sb.rsVal[s] = m_rs[s];
-	for (int st = 0; st < 8; ++st)
-		for (int t = 0; t < 36; ++t) if (sb.tssMask[st] & (1ULL << t)) sb.tssVal[st][t] = m_tss[st][t];
-	for (int st = 0; st < 16; ++st)
-		for (int t = 0; t < 16; ++t) if (sb.ssMask[st] & (1u << t)) sb.ssVal[st][t] = m_ss[st][t];
-	for (int i = 0; i < 16; ++i)
-		if (sb.texMask & (1u << i)) sb.tex[i] = m_tex[i];
-	for (int i = 0; i < 7; ++i)
-		if (sb.transformMask & (1u << i)) sb.transforms[i] = m_transforms[i];
+
+	for (int g = 0; g < 4; ++g) {
+		uint64_t m = sb.rsMask[g];
+		while (m) {
+			unsigned long bit = BitScan64(m); m &= m - 1ULL;
+			const UINT s = (UINT)(g * 64 + bit);
+			sb.rsVal[s] = m_rs[s];
+		}
+	}
+	for (int st = 0; st < 8; ++st) {
+		uint64_t tm = sb.tssMask[st];
+		while (tm) {
+			unsigned long bit = BitScan64(tm); tm &= tm - 1ULL;
+			if (bit < 36) sb.tssVal[st][bit] = m_tss[st][bit];
+		}
+	}
+	for (int st = 0; st < 16; ++st) {
+		uint32_t sm = sb.ssMask[st];
+		while (sm) {
+			unsigned long bit = 0; _BitScanForward(&bit, sm); sm &= sm - 1u;
+			if (bit < 16) sb.ssVal[st][bit] = m_ss[st][bit];
+		}
+	}
+	uint32_t tm = sb.texMask;
+	while (tm) {
+		unsigned long i = 0; _BitScanForward(&i, tm); tm &= tm - 1u;
+		sb.tex[i] = m_tex[i];
+	}
+	uint32_t tfm = sb.transformMask;
+	while (tfm) {
+		unsigned long i = 0; _BitScanForward(&i, tfm); tfm &= tfm - 1u;
+		sb.transforms[i] = m_transforms[i];
+	}
 	if (sb.hasMat) sb.mat = m_mat;
 	if (sb.hasVp) sb.vp = m_curVp;
 	if (sb.hasScissor) sb.scissor = m_curScissor;
@@ -3175,15 +3326,22 @@ void D3D11Device9::CaptureStateBlock(StateSnapshot &sb, bool fullCapture)
 	if (sb.hasVDecl) sb.vdecl = m_vdecl;
 	if (sb.hasFVF || sb.hasVDecl) sb.useFvf = m_useFvf;
 	if (sb.hasIB) sb.ib = m_ib;
-	for (int i = 0; i < 16; ++i)
-		if (sb.streamMask & (1u << i)) sb.streams[i] = { m_streams[i].vb, m_streams[i].offset, m_streams[i].stride };
-	for (int i = 0; i < 8; ++i)
-		if (sb.lightRecorded & (1u << i)) sb.lights[i] = m_lights[i];
+	uint32_t sm = sb.streamMask;
+	while (sm) {
+		unsigned long i = 0; _BitScanForward(&i, sm); sm &= sm - 1u;
+		sb.streams[i] = { m_streams[i].vb, m_streams[i].offset, m_streams[i].stride };
+	}
+	uint32_t lmMask = sb.lightRecorded;
+	while (lmMask) {
+		unsigned long i = 0; _BitScanForward(&i, lmMask); lmMask &= lmMask - 1u;
+		sb.lights[i] = m_lights[i];
+	}
 	if (sb.hasLightOn) {
 		uint8_t lm = sb.lightOnMask;
 		uint8_t mask = sb.lightOnRecorded ? sb.lightOnRecorded : 0xFFu;
-		for (int i = 0; i < 8; ++i) {
-			if (!(mask & (1u << i))) continue;
+		uint32_t rem = mask;
+		while (rem) {
+			unsigned long i = 0; _BitScanForward(&i, rem); rem &= rem - 1u;
 			if (m_lightOn[i]) lm |= (uint8_t)(1u << i);
 			else              lm &= (uint8_t)~(1u << i);
 		}
@@ -3231,13 +3389,19 @@ void D3D11Device9::ApplyStateBlock(const StateSnapshot &sb)
 			}
 		}
 	}
-	for (int i = 0; i < 16; ++i)
-		if (sb.texMask & (1u << i)) SetTexture((DWORD)i, sb.tex[i]);
+	uint32_t texM = sb.texMask;
+	while (texM) {
+		unsigned long i = 0; _BitScanForward(&i, texM); texM &= texM - 1u;
+		SetTexture((DWORD)i, sb.tex[i]);
+	}
 	static const D3DTRANSFORMSTATETYPE kTfSlots[7] = {
 		D3DTS_VIEW, D3DTS_PROJECTION, D3DTS_TEXTURE0, D3DTS_TEXTURE1, D3DTS_TEXTURE2, D3DTS_TEXTURE3, D3DTS_WORLD
 	};
-	for (int i = 0; i < 7; ++i)
-		if (sb.transformMask & (1u << i)) SetTransform(kTfSlots[i], &sb.transforms[i]);
+	uint32_t tfM = sb.transformMask;
+	while (tfM) {
+		unsigned long i = 0; _BitScanForward(&i, tfM); tfM &= tfM - 1u;
+		SetTransform(kTfSlots[i], &sb.transforms[i]);
+	}
 	if (sb.hasMat) SetMaterial(&sb.mat);
 	if (sb.hasVp) SetViewport(&sb.vp);
 	if (sb.hasScissor) SetScissorRect(&sb.scissor);
@@ -3252,14 +3416,22 @@ void D3D11Device9::ApplyStateBlock(const StateSnapshot &sb)
 		SetFVF(sb.fvf);
 	}
 	if (sb.hasIB) SetIndices(sb.ib);
-	for (int i = 0; i < 16; ++i)
-		if (sb.streamMask & (1u << i)) SetStreamSource((UINT)i, sb.streams[i].vb, sb.streams[i].off, sb.streams[i].stride);
-	for (DWORD i = 0; i < 8; ++i)
-		if (sb.lightRecorded & (1u << i)) SetLight(i, &sb.lights[i]);
+	uint32_t stM = sb.streamMask;
+	while (stM) {
+		unsigned long i = 0; _BitScanForward(&i, stM); stM &= stM - 1u;
+		SetStreamSource((UINT)i, sb.streams[i].vb, sb.streams[i].off, sb.streams[i].stride);
+	}
+	uint32_t ltM = sb.lightRecorded;
+	while (ltM) {
+		unsigned long i = 0; _BitScanForward(&i, ltM); ltM &= ltM - 1u;
+		SetLight((DWORD)i, &sb.lights[i]);
+	}
 	if (sb.hasLightOn) {
-		uint8_t mask = sb.lightOnRecorded ? sb.lightOnRecorded : 0xFFu;
-		for (DWORD i = 0; i < 8; ++i)
-			if (mask & (1u << i)) LightEnable(i, (sb.lightOnMask & (1u << i)) ? TRUE : FALSE);
+		uint32_t mask = sb.lightOnRecorded ? sb.lightOnRecorded : 0xFFu;
+		while (mask) {
+			unsigned long i = 0; _BitScanForward(&i, mask); mask &= mask - 1u;
+			LightEnable((DWORD)i, (sb.lightOnMask & (1u << i)) ? TRUE : FALSE);
+		}
 	}
 }
 
@@ -3362,6 +3534,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::EndStateBlock(IDirect3DStateBlock9 **ppS
 
 void D3D11Device9::CommitDirtyStateBeforeDraw(bool isUpDraw)
 {
+	FlushDeferredTexUploads();
 	if (!m_rt0IsBackBuffer || m_curRT[1] || m_curRT[2] || m_curRT[3]) {
 		for (int i = 0; i < 4; ++i) {
 			if (m_curRT[i] && m_curRT[i] != m_mainBBSurf) {
@@ -3587,7 +3760,7 @@ void D3D11Device9::CommitDirtyStateBeforeDraw(bool isUpDraw)
 	}
 }
 
-void D3D11Device9::FlushUpBatch()
+void D3D11Device9::FlushUpBatchSlow()
 {
 	if (m_upPrimCount == 0) return;
 	EnsureArenaRoom(m_upVertBytes + m_upIdxCount * 2u + 64u, false);
@@ -4255,6 +4428,7 @@ HRESULT D3D11Device9::FinishPresent()
 	const int64_t tPresStart = prof ? ProfQpcNow() : 0;
 	if (prof) ProfStackFrameEnd();
 	FlushUpBatch();
+	FlushDeferredTexUploads();
 
 	DWORD nowTick = GetTickCount();
 	if (m_startupFrames < 30 || (nowTick - m_lastWinSyncTick) >= 250) {
@@ -4417,6 +4591,7 @@ HRESULT D3D11Device9::FinishPresent()
 	}
 
 	if (rebuiltTargets) {
+		BoundTexPin pin(this);
 		m_cmdBuf[0].Reset(++m_frameSeq);
 		m_cmdBuf[1].Reset(++m_frameSeq);
 		m_writeSlot = 0;
@@ -4437,6 +4612,7 @@ HRESULT D3D11Device9::FinishPresent()
 		if (prof) ProfResetSlotMain(nextSlot);
 		m_writeSlot = nextSlot;
 		m_cmdBuf[nextSlot].Reset(++m_frameSeq);
+		RetainBoundTextures(m_cmdBuf[nextSlot]);
 
 		if (m_mainBBSurf) m_mainBBSurf->UpdateMainTargets(m_colorTex[nextSlot], m_colorRtv[nextSlot], nullptr, m_colorSrv[nextSlot], m_pp.BackBufferWidth, m_pp.BackBufferHeight);
 		if (m_mainDSSurf) m_mainDSSurf->UpdateMainTargets(m_depthTex[nextSlot], nullptr, m_depthDsv[nextSlot], nullptr, m_pp.BackBufferWidth, m_pp.BackBufferHeight);
@@ -4489,6 +4665,13 @@ HRESULT D3D11Device9::ResetInternal(D3DPRESENT_PARAMETERS *pPP)
 	// Commit any pending D3DPOOL_MANAGED texture / buffer uploads (e.g. GTA:SA fonts.txd, hud.txd,
 	// loaded before Present() and before SA-MP's startup Reset()) to VRAM before resetting command buffers!
 	FlushPendingCmdsSync(false);
+	for (int i = 0; i < 16; ++i) {
+		if (!m_texNative2D[i] && !m_texNativeCube[i] && m_tex[i]) m_tex[i]->Release();
+		m_texNative2D[i] = nullptr;
+		m_texNativeCube[i] = nullptr;
+		m_tex[i] = nullptr;
+	}
+	m_boundTexMask = 0;
 	m_cmdBuf[0].Reset(++m_frameSeq);
 	m_cmdBuf[1].Reset(++m_frameSeq);
 
@@ -4587,14 +4770,15 @@ HRESULT D3D11Device9::ResetInternal(D3DPRESENT_PARAMETERS *pPP)
 	for (int i = 0; i < 4; ++i) SafePrivRel(m_curRT[i]);
 	SafePrivRel(m_curDS);
 	for (int i = 0; i < 16; ++i) {
-		if (m_texNative2D[i]) { m_texNative2D[i]->ReleasePrivate(); m_texNative2D[i] = nullptr; }
-		else if (m_texNativeCube[i]) { m_texNativeCube[i]->ReleasePrivate(); m_texNativeCube[i] = nullptr; }
-		else if (m_tex[i]) m_tex[i]->Release();
+		if (!m_texNative2D[i] && !m_texNativeCube[i] && m_tex[i]) m_tex[i]->Release();
+		m_texNative2D[i] = nullptr;
+		m_texNativeCube[i] = nullptr;
 		m_tex[i] = nullptr;
 		if (m_streams[i].native) { m_streams[i].native->ReleasePrivate(); m_streams[i].native = nullptr; }
 		else if (m_streams[i].vb) m_streams[i].vb->Release();
 		m_streams[i] = {};
 	}
+	m_boundTexMask = 0;
 	m_deferredStreams = 0;
 	if (m_vsNative) { m_vsNative->ReleasePrivate(); m_vsNative = nullptr; }
 	else if (m_vs) m_vs->Release();
@@ -4999,6 +5183,7 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 					self->m_pp.BackBufferWidth = gw; self->m_pp.BackBufferHeight = gh;
 					self->m_presenter.ResizeSwapChain(self->m_cachedClientW, self->m_cachedClientH);
 					if (self->CreateGameTargets(gw, gh)) {
+						BoundTexPin pin(self);
 						self->m_cmdBuf[0].Reset(++self->m_frameSeq);
 						self->m_cmdBuf[1].Reset(++self->m_frameSeq);
 						self->m_writeSlot = 0; self->m_frontSlot = 0;
@@ -5018,6 +5203,7 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 						self->m_pp.BackBufferWidth = gw; self->m_pp.BackBufferHeight = gh;
 						self->m_presenter.ResizeSwapChain(cw, ch);
 						if (self->CreateGameTargets(gw, gh)) {
+							BoundTexPin pin(self);
 							self->m_cmdBuf[0].Reset(++self->m_frameSeq);
 							self->m_cmdBuf[1].Reset(++self->m_frameSeq);
 							self->m_writeSlot = 0; self->m_frontSlot = 0;
