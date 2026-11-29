@@ -367,6 +367,16 @@ static bool IsSceneProjection(const D3DMATRIX &p)
 	       fabsf(p._11) > 0.30f && fabsf(p._22) > 0.30f && p._33 > 0.99f && p._33 < 1.15f;
 }
 
+static bool IsRigidSceneView(const D3DMATRIX &m)
+{
+	const float r0 = m._11 * m._11 + m._12 * m._12 + m._13 * m._13;
+	const float r1 = m._21 * m._21 + m._22 * m._22 + m._23 * m._23;
+	const float r2 = m._31 * m._31 + m._32 * m._32 + m._33 * m._33;
+	return fabsf(r0 - 1.0f) < 0.05f && fabsf(r1 - 1.0f) < 0.05f && fabsf(r2 - 1.0f) < 0.05f &&
+	       fabsf(m._44 - 1.0f) < 0.02f &&
+	       (fabsf(m._41) + fabsf(m._42) + fabsf(m._43) > 0.05f);
+}
+
 static int MapTransformSlot(D3DTRANSFORMSTATETYPE st)
 {
 	if (st == D3DTS_VIEW) return 0;
@@ -677,7 +687,10 @@ void D3D11Device9::InitDefaultState()
 	m_rs[D3DRS_SPECULARMATERIALSOURCE] = D3DMCS_COLOR2;
 	m_rs[D3DRS_AMBIENTMATERIALSOURCE] = D3DMCS_MATERIAL;
 	m_rs[D3DRS_EMISSIVEMATERIALSOURCE] = D3DMCS_MATERIAL;
-	m_rs[D3DRS_COLORWRITEENABLE] = 0x0Fu;
+	m_rs[D3DRS_COLORWRITEENABLE]  = 0x0Fu;
+	m_rs[D3DRS_COLORWRITEENABLE1] = 0x0Fu;
+	m_rs[D3DRS_COLORWRITEENABLE2] = 0x0Fu;
+	m_rs[D3DRS_COLORWRITEENABLE3] = 0x0Fu;
 	m_rs[D3DRS_BLENDOP] = D3DBLENDOP_ADD;
 	m_rs[D3DRS_BLENDFACTOR] = 0xFFFFFFFFu;
 	m_rs[D3DRS_SRCBLENDALPHA] = D3DBLEND_ONE;
@@ -2753,32 +2766,42 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::SetTransform(D3DTRANSFORMSTATETYPE State
 		return S_OK;
 	}
 	if (slot == 0) {
-		if (!m_captured3dThisFrame && m_rt0IsBackBuffer &&
-		    (fabsf(pMatrix->_41) + fabsf(pMatrix->_42) + fabsf(pMatrix->_43) > 0.25f)) {
-			if (!m_hizBegunThisFrame) {
+		if (!m_captured3dThisFrame && m_rt0IsBackBuffer && IsRigidSceneView(*pMatrix)) {
+			if (!m_hasSceneViewThisFrame) {
 				m_sceneViewMat = *pMatrix;
 				m_hasSceneViewThisFrame = true;
-				if (m_hasSceneMats && g_cfg.hizCull) {
-					m_hizBegunThisFrame = true;
-					bool inInt = false;
-					if (IsGtaSaUs10()) { __try { inInt = (*(const int *)0x00B72914 != 0); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
-					HiZBeginFrame(m_curFrameId, &m_sceneViewMat._11, &m_sceneProjMat._11, inInt, m_frontEndFrame);
+				if (!m_hasSceneProjThisFrame && IsSceneProjection(m_transforms[1])) {
+					m_sceneProjMat = m_transforms[1];
+					m_hasSceneProjThisFrame = true;
 				}
-			} else if (fabsf(pMatrix->_41 - m_sceneViewMat._41) + fabsf(pMatrix->_42 - m_sceneViewMat._42) +
-			           fabsf(pMatrix->_43 - m_sceneViewMat._43) < 0.1f) {
-				m_sceneViewMat = *pMatrix;
+				if (m_hasSceneProjThisFrame || IsSceneProjection(m_sceneProjMat)) {
+					m_hasSceneMats = true;
+					if (g_cfg.hizCull && !m_hizBegunThisFrame) {
+						m_hizBegunThisFrame = true;
+						bool inInt = false;
+						if (IsGtaSaUs10()) { __try { inInt = (*(const int *)0x00B72914 != 0); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+						HiZBeginFrame(m_curFrameId, &m_sceneViewMat._11, &m_sceneProjMat._11, inInt, m_frontEndFrame);
+					}
+				}
 			}
 		}
 	} else if (slot == 1) {
 		if (!m_captured3dThisFrame && m_rt0IsBackBuffer && IsSceneProjection(*pMatrix)) {
-			if (!m_hizBegunThisFrame) {
+			if (!m_hasSceneProjThisFrame) {
 				m_sceneProjMat = *pMatrix;
-				m_hasSceneMats = true;
-				if (m_hasSceneViewThisFrame && g_cfg.hizCull) {
-					m_hizBegunThisFrame = true;
-					bool inInt = false;
-					if (IsGtaSaUs10()) { __try { inInt = (*(const int *)0x00B72914 != 0); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
-					HiZBeginFrame(m_curFrameId, &m_sceneViewMat._11, &m_sceneProjMat._11, inInt, m_frontEndFrame);
+				m_hasSceneProjThisFrame = true;
+				if (!m_hasSceneViewThisFrame && IsRigidSceneView(m_transforms[0])) {
+					m_sceneViewMat = m_transforms[0];
+					m_hasSceneViewThisFrame = true;
+				}
+				if (m_hasSceneViewThisFrame) {
+					m_hasSceneMats = true;
+					if (g_cfg.hizCull && !m_hizBegunThisFrame) {
+						m_hizBegunThisFrame = true;
+						bool inInt = false;
+						if (IsGtaSaUs10()) { __try { inInt = (*(const int *)0x00B72914 != 0); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+						HiZBeginFrame(m_curFrameId, &m_sceneViewMat._11, &m_sceneProjMat._11, inInt, m_frontEndFrame);
+					}
 				}
 			}
 		}
@@ -2788,7 +2811,8 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::SetTransform(D3DTRANSFORMSTATETYPE State
 		const D3DMATRIX &pm = (slot == 1) ? *pMatrix : m_transforms[1];
 		const bool viewOk = (fabsf(vm._41 - m_sceneViewMat._41) + fabsf(vm._42 - m_sceneViewMat._42) +
 		                     fabsf(vm._43 - m_sceneViewMat._43) < 0.1f) &&
-		                    (fabsf(vm._33 - m_sceneViewMat._33) < 0.02f);
+		                    (fabsf(vm._33 - m_sceneViewMat._33) < 0.02f) &&
+		                    (fabsf(vm._11 - m_sceneViewMat._11) < 0.02f);
 		const bool projOk = IsSceneProjection(pm) &&
 		                    (fabsf(pm._11 - m_sceneProjMat._11) < 0.02f) &&
 		                    (fabsf(pm._22 - m_sceneProjMat._22) < 0.02f);
@@ -2866,49 +2890,62 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::GetMaterial(D3DMATERIAL9 *pMat)
 
 HRESULT STDMETHODCALLTYPE D3D11Device9::SetLight(DWORD Index, CONST D3DLIGHT9 *pLight)
 {
-	if (!pLight || Index >= 8) return S_OK;
+	if (!pLight || Index >= 32) return S_OK;
 	if (m_recordingSB) {
-		m_recSnap.lightRecorded |= (uint8_t)(1u << Index);
+		m_recSnap.lightRecorded |= (1u << Index);
 		m_recSnap.lights[Index] = *pLight;
 		return S_OK;
 	}
-	if (memcmp(&m_lights[Index], pLight, sizeof(D3DLIGHT9)) == 0) return S_OK;
+	const bool wasInit = (m_lightInitMask & (1u << Index)) != 0u;
+	if (wasInit && memcmp(&m_lights[Index], pLight, sizeof(D3DLIGHT9)) == 0) return S_OK;
 	FlushUpBatch();
 	m_lights[Index] = *pLight;
-	m_dirtyLight |= (uint8_t)(1u << Index);
+	m_lightInitMask |= (1u << Index);
+	m_dirtyLight |= (1u << Index);
 	m_dirtyAny |= kDirtyLight;
 	return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE D3D11Device9::GetLight(DWORD Index, D3DLIGHT9 *pLight)
 {
-	if (!pLight || Index >= 8) return D3DERR_INVALIDCALL;
+	if (!pLight || Index >= 32) return D3DERR_INVALIDCALL;
 	*pLight = m_lights[Index];
 	return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE D3D11Device9::LightEnable(DWORD Index, BOOL Enable)
 {
-	if (Index >= 8) return S_OK;
+	if (Index >= 32) return S_OK;
 	bool en = (Enable != FALSE);
 	if (m_recordingSB) {
 		m_recSnap.hasLightOn = true;
-		m_recSnap.lightOnRecorded |= (uint8_t)(1u << Index);
-		if (en) m_recSnap.lightOnMask |= (uint8_t)(1u << Index);
-		else    m_recSnap.lightOnMask &= (uint8_t)~(1u << Index);
+		m_recSnap.lightOnRecorded |= (1u << Index);
+		if (en) m_recSnap.lightOnMask |= (1u << Index);
+		else    m_recSnap.lightOnMask &= ~(1u << Index);
 		return S_OK;
+	}
+	if (en && !(m_lightInitMask & (1u << Index))) {
+		// Per D3D9 spec: enabling an uninitialized light creates default white directional light (0, 0, 1)
+		D3DLIGHT9 def = {};
+		def.Type = D3DLIGHT_DIRECTIONAL;
+		def.Diffuse = { 1.0f, 1.0f, 1.0f, 0.0f };
+		def.Direction = { 0.0f, 0.0f, 1.0f };
+		m_lights[Index] = def;
+		m_lightInitMask |= (1u << Index);
+		m_dirtyLight |= (1u << Index);
+		m_dirtyAny |= kDirtyLight;
 	}
 	if (m_lightOn[Index] == en) return S_OK;
 	FlushUpBatch();
 	m_lightOn[Index] = en;
-	m_dirtyLightEn |= (uint8_t)(1u << Index);
+	m_dirtyLightEn |= (1u << Index);
 	m_dirtyAny |= kDirtyLightEn;
 	return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE D3D11Device9::GetLightEnable(DWORD Index, BOOL *pEnable)
 {
-	if (!pEnable || Index >= 8) return D3DERR_INVALIDCALL;
+	if (!pEnable || Index >= 32) return D3DERR_INVALIDCALL;
 	*pEnable = m_lightOn[Index] ? TRUE : FALSE;
 	return S_OK;
 }
@@ -3542,8 +3579,8 @@ void D3D11Device9::CaptureStateBlock(StateSnapshot &sb, bool fullCapture)
 		sb.texMask = 0xFFFFu;
 		sb.transformMask = 0x7Fu;
 		sb.hasMat = sb.hasVp = sb.hasScissor = sb.hasVS = sb.hasPS = sb.hasFVF = sb.hasVDecl = sb.hasIB = sb.hasLightOn = true;
-		sb.lightRecorded = 0xFFu;
-		sb.lightOnRecorded = 0xFFu;
+		sb.lightRecorded = 0xFFFFFFFFu;
+		sb.lightOnRecorded = 0xFFFFFFFFu;
 		sb.streamMask = 0xFFFFu;
 
 		memcpy(sb.rsVal, m_rs, sizeof(m_rs));
@@ -3563,9 +3600,9 @@ void D3D11Device9::CaptureStateBlock(StateSnapshot &sb, bool fullCapture)
 		sb.ib = m_ib;
 		for (int i = 0; i < 16; ++i)
 			sb.streams[i] = { m_streams[i].vb, m_streams[i].offset, m_streams[i].stride };
-		uint8_t lm = 0;
-		for (int i = 0; i < 8; ++i)
-			if (m_lightOn[i]) lm |= (uint8_t)(1u << i);
+		uint32_t lm = 0;
+		for (int i = 0; i < 32; ++i)
+			if (m_lightOn[i]) lm |= (1u << i);
 		sb.lightOnMask = lm;
 		return;
 	}
@@ -3607,9 +3644,11 @@ void D3D11Device9::CaptureStateBlock(StateSnapshot &sb, bool fullCapture)
 	if (sb.hasScissor) sb.scissor = m_curScissor;
 	if (sb.hasVS) sb.vs = m_vs;
 	if (sb.hasPS) sb.ps = m_ps;
-	if (sb.hasFVF) sb.fvf = m_fvf;
-	if (sb.hasVDecl) sb.vdecl = m_vdecl;
-	if (sb.hasFVF || sb.hasVDecl) sb.useFvf = m_useFvf;
+	if (sb.hasFVF || sb.hasVDecl) {
+		sb.fvf = m_fvf;
+		sb.vdecl = m_vdecl;
+		sb.useFvf = m_useFvf;
+	}
 	if (sb.hasIB) sb.ib = m_ib;
 	uint32_t sm = sb.streamMask;
 	while (sm) {
@@ -3622,13 +3661,13 @@ void D3D11Device9::CaptureStateBlock(StateSnapshot &sb, bool fullCapture)
 		sb.lights[i] = m_lights[i];
 	}
 	if (sb.hasLightOn) {
-		uint8_t lm = sb.lightOnMask;
-		uint8_t mask = sb.lightOnRecorded ? sb.lightOnRecorded : 0xFFu;
+		uint32_t lm = sb.lightOnMask;
+		uint32_t mask = sb.lightOnRecorded ? sb.lightOnRecorded : 0xFFFFFFFFu;
 		uint32_t rem = mask;
 		while (rem) {
 			unsigned long i = 0; _BitScanForward(&i, rem); rem &= rem - 1u;
-			if (m_lightOn[i]) lm |= (uint8_t)(1u << i);
-			else              lm &= (uint8_t)~(1u << i);
+			if (m_lightOn[i]) lm |= (1u << i);
+			else              lm &= ~(1u << i);
 		}
 		sb.lightOnMask = lm;
 		sb.lightOnRecorded = mask;
@@ -3692,13 +3731,12 @@ void D3D11Device9::ApplyStateBlock(const StateSnapshot &sb)
 	if (sb.hasScissor) SetScissorRect(&sb.scissor);
 	if (sb.hasVS) SetVertexShader(sb.vs);
 	if (sb.hasPS) SetPixelShader(sb.ps);
-	if (sb.hasVDecl && sb.hasFVF) {
-		if (sb.useFvf && sb.fvf != 0) SetFVF(sb.fvf);
-		else                          SetVertexDeclaration(sb.vdecl);
-	} else if (sb.hasVDecl) {
-		SetVertexDeclaration(sb.vdecl);
-	} else if (sb.hasFVF && sb.useFvf && sb.fvf != 0) {
-		SetFVF(sb.fvf);
+	if (sb.hasVDecl || sb.hasFVF) {
+		if (sb.useFvf) {
+			if (sb.fvf != 0) SetFVF(sb.fvf);
+		} else {
+			SetVertexDeclaration(sb.vdecl);
+		}
 	}
 	if (sb.hasIB) SetIndices(sb.ib);
 	uint32_t stM = sb.streamMask;
@@ -3712,7 +3750,7 @@ void D3D11Device9::ApplyStateBlock(const StateSnapshot &sb)
 		SetLight((DWORD)i, &sb.lights[i]);
 	}
 	if (sb.hasLightOn) {
-		uint32_t mask = sb.lightOnRecorded ? sb.lightOnRecorded : 0xFFu;
+		uint32_t mask = sb.lightOnRecorded ? sb.lightOnRecorded : 0xFFFFFFFFu;
 		while (mask) {
 			unsigned long i = 0; _BitScanForward(&i, mask); mask &= mask - 1u;
 			LightEnable((DWORD)i, (sb.lightOnMask & (1u << i)) ? TRUE : FALSE);
@@ -3752,8 +3790,8 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::CreateStateBlock(D3DSTATEBLOCKTYPE Type,
 		for (auto rs : kPixelRS) setRs(rs);
 	} else if (Type == D3DSBT_VERTEXSTATE) {
 		snap.hasVS = snap.hasFVF = snap.hasVDecl = snap.hasLightOn = true;
-		snap.lightRecorded = 0xFFu;
-		snap.lightOnRecorded = 0xFFu;
+		snap.lightRecorded = 0xFFFFFFFFu;
+		snap.lightOnRecorded = 0xFFFFFFFFu;
 		for (int s = 0; s < 8; ++s)
 			snap.tssMask[s] = (1ULL << D3DTSS_TEXCOORDINDEX) | (1ULL << D3DTSS_TEXTURETRANSFORMFLAGS);
 		static const D3DRENDERSTATETYPE kVertexRS[] = {
@@ -4610,10 +4648,12 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 			}
 		}
 
-		if (g_cfg.dynLights > 0.001f && m_hasSceneMats) {
-			uint32_t numLights = *(const uint32_t *)0x00C3F0D0;
-			if (numLights > 32u) numLights = 32u;
-			if (numLights > 0u) {
+		uint32_t rawNumLights = *(const uint32_t *)0x00C3F0D0;
+		if (rawNumLights > 32u) rawNumLights = 32u;
+		out.rawPointLightCount = rawNumLights;
+		if (g_cfg.dynLights > 0.001f && m_hasSceneMats && rawNumLights > 0u) {
+			uint32_t numLights = rawNumLights;
+			{
 				auto isFinF = [](float v) { uint32_t b = 0; memcpy(&b, &v, 4); return (b & 0x7F800000u) != 0x7F800000u; };
 				const float *vm = &m_sceneViewMat._11;
 				const float *vp = out.viewProj;
@@ -4639,20 +4679,31 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 					float d2 = dx * dx + dy * dy + dz * dz;
 					float md = range + 140.0f;
 					if (d2 > md * md) continue;
-					// Exact bounding-sphere frustum cull: skip lights completely behind or outside camera frustum!
+					// Conservative bounding-sphere frustum cull with smooth edge fade (zero hard snapping at screen borders!)
 					const float cw = lx * vp[3] + ly * vp[7] + lz * vp[11] + vp[15];
-					if (cw < -range) continue;
+					const float padR = range * 1.15f + 2.0f;
+					if (cw < -padR) continue;
+					float edgeFade = 1.0f;
 					if (cw > 0.0f) {
-						const float cx = lx * vp[0] + ly * vp[4] + lz * vp[8] + vp[12];
-						if (fabsf(cx) > cw + range * kFrustX) continue;
-						const float cy = lx * vp[1] + ly * vp[5] + lz * vp[9] + vp[13];
-						if (fabsf(cy) > cw + range * kFrustY) continue;
+						const float cx = fabsf(lx * vp[0] + ly * vp[4] + lz * vp[8] + vp[12]);
+						const float limX = cw + padR * kFrustX;
+						if (cx > limX) continue;
+						const float cy = fabsf(lx * vp[1] + ly * vp[5] + lz * vp[9] + vp[13]);
+						const float limY = cw + padR * kFrustY;
+						if (cy > limY) continue;
+						const float fx = std::clamp((limX - cx) / (range * 0.25f * kFrustX + 0.5f), 0.0f, 1.0f);
+						const float fy = std::clamp((limY - cy) / (range * 0.25f * kFrustY + 0.5f), 0.0f, 1.0f);
+						edgeFade = std::min(fx, fy);
 					}
+					// Favor true omnidirectional streetlamps/world lights (lt==0) over directional headlight markers (lt==1)
+					const float typeWeight = (lt == 0u) ? 1.0f : 0.45f;
 					LC &c = cands[candN++];
-					c.score = (maxC * range * range) / (d2 + 16.0f);
+					c.score = (maxC * range * range * typeWeight) / (d2 + 16.0f);
 					c.l.posRad[0] = lx; c.l.posRad[1] = ly; c.l.posRad[2] = lz; c.l.posRad[3] = range;
-					c.l.colInt[0] = std::clamp(cr, 0.f, 4.f); c.l.colInt[1] = std::clamp(cg, 0.f, 4.f);
-					c.l.colInt[2] = std::clamp(cbv, 0.f, 4.f); c.l.colInt[3] = (lt == 1u) ? 1.0f : 0.0f;
+					c.l.colInt[0] = std::clamp(cr, 0.f, 4.f) * edgeFade;
+					c.l.colInt[1] = std::clamp(cg, 0.f, 4.f) * edgeFade;
+					c.l.colInt[2] = std::clamp(cbv, 0.f, 4.f) * edgeFade;
+					c.l.colInt[3] = (lt == 1u) ? 1.0f : 0.0f;
 				}
 				uint32_t take = std::min(candN, 16u);
 				for (uint32_t a = 0; a < take; ++a) {
@@ -4707,6 +4758,17 @@ void D3D11Device9::OnBefore2dStuff()
 		if (IsGtaSaUs10())
 			SampleGtaScenePools(ProfSlot(m_writeSlot));
 	}
+	if (!m_hasSceneViewThisFrame && IsRigidSceneView(m_transforms[0])) {
+		m_sceneViewMat = m_transforms[0];
+		m_hasSceneViewThisFrame = true;
+	}
+	if (!m_hasSceneProjThisFrame && IsSceneProjection(m_transforms[1])) {
+		m_sceneProjMat = m_transforms[1];
+		m_hasSceneProjThisFrame = true;
+	}
+	if (!m_hasSceneMats && m_hasSceneViewThisFrame && (m_hasSceneProjThisFrame || IsSceneProjection(m_sceneProjMat))) {
+		m_hasSceneMats = true;
+	}
 	ReadGtaCameraParams(m_curCamParams);
 	if (g_cfg.aaQuality > 0 && g_cfg.depthCas)
 		ReadRadarBounds(m_pp.BackBufferWidth, m_pp.BackBufferHeight, m_curCamParams.radarBounds);
@@ -4715,6 +4777,8 @@ void D3D11Device9::OnBefore2dStuff()
 	const bool wantFxDepth = g_cfg.aoQuality > 0 || g_cfg.ssrQuality > 0 || g_cfg.giStrength > 0.001f ||
 	                         g_cfg.fogStrength > 0.001f || g_cfg.aaQuality >= 3 ||
 	                         g_cfg.csmQuality > 0 || g_cfg.sunShadows > 0.001f || g_cfg.pbrRelief > 0.001f ||
+	                         g_cfg.carPbr > 0.001f || g_cfg.winRefl > 0.001f ||
+	                         g_cfg.sunShafts > 0.001f || g_cfg.neonGlow > 0.001f ||
 	                         g_cfg.skyClouds > 0.001f || g_cfg.dynLights > 0.001f;
 	const bool wantDepth = wantFxDepth || g_cfg.hizCull;
 	const bool want3d = g_cfg.brightness != 100 || g_cfg.ssrQuality > 0 || (g_cfg.depthCas && (wantFxDepth ||
@@ -5037,6 +5101,7 @@ HRESULT D3D11Device9::FinishPresent()
 	m_hasCameraParamsThisFrame = false;
 	m_hasSceneMats = false;
 	m_hasSceneViewThisFrame = false;
+	m_hasSceneProjThisFrame = false;
 	m_hizBegunThisFrame = false;
 	HiZEndFrame();
 	m_curInputQpc = 0;
@@ -5231,12 +5296,16 @@ HRESULT D3D11Device9::ResetInternal(D3DPRESENT_PARAMETERS *pPP)
 	m_dirtyTssMask = 0xFFu;
 	m_dirtySsMask = 0xFFFFu;
 	m_dirtyTex = 0xFFFFu; m_dirtyTransform = 0x7Fu;
-	m_dirtyLight = 0xFFu; m_dirtyLightEn = 0xFFu;
+	m_dirtyLight = 0xFFFFFFFFu; m_dirtyLightEn = 0xFFFFFFFFu;
 	m_dirtyMat = m_dirtyVS = m_dirtyPS = m_dirtyVDecl = m_dirtyIB = m_dirtyTargets = m_dirtyVp = m_dirtyScissor = true;
 	m_dirtyStream = 0xFFFFu;
 	m_dirtyAny |= kDirtyTargets | kDirtyVp | kDirtyScissor | kDirtyRS | kDirtyTSS | kDirtySS |
 	              kDirtyTex | kDirtyTransform | kDirtyMat | kDirtyLight | kDirtyLightEn |
 	              kDirtyVS | kDirtyPS | kDirtyVDecl | kDirtyStream | kDirtyIB;
+	m_hasSceneMats = false;
+	m_hasSceneViewThisFrame = false;
+	m_hasSceneProjThisFrame = false;
+	memset(&m_sceneProjMat, 0, sizeof(m_sceneProjMat));
 	m_d3dCursorVisible = false;
 	ApplyD3DCursor(false);
 	Log("D3D11Backend: Reset (%ux%u game -> %ux%u swap, borderless=%d)", gameW, gameH, swapW, swapH, m_borderless ? 1 : 0);

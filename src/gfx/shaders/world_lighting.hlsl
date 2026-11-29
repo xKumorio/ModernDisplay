@@ -154,13 +154,21 @@ float3 SpecularGGX(float3 N, float3 V, float3 L, float roughness, float3 F0)
 }
 
 // 12-tap rotated Vogel-disk Hardware PCF evaluation on a single CSM cascade
-float SampleCsmCascade(uint cascadeIdx, float3 wp, float3 N_geo, float3 shadowSunDir, float2 pixelPos, float extraBias)
+float SampleCsmCascade(uint cascadeIdx, float3 wp, float3 N_geo, float3 shadowSunDir, float2 pixelPos, bool isPed)
 {
 	float texelW = (cascadeIdx == 0u) ? csmTexelWorld.x : csmTexelWorld.y;
-	float ndl = saturate(dot(N_geo, shadowSunDir));
-	// Normal-offset bias proportional to texel size & grazing angle (eliminates acne without peter-panning!)
-	float normBias = texelW * (1.25 + 2.2 * (1.0 - ndl)) + extraBias;
-	float3 biasedWp = wp + N_geo * normBias + shadowSunDir * (texelW * 0.65 + extraBias * 0.5);
+	float3 biasedWp;
+	if (isPed) {
+		// Low-poly skinned peds are rasterized into CSM with CULL_NONE so they cast shadows on the ground/world.
+		// Bias past ped torso/arm thickness (+0.65m along sunDir) so peds NEVER self-shadow their own flat
+		// low-poly triangles while still cleanly receiving smooth cast shadows from roofs, buildings, and trees.
+		biasedWp = wp + shadowSunDir * (texelW * 2.5 + 0.65);
+	} else {
+		float ndl = saturate(dot(N_geo, shadowSunDir));
+		// Normal-offset bias proportional to texel size & grazing angle (eliminates acne without peter-panning!)
+		float normBias = texelW * (1.25 + 2.2 * (1.0 - ndl));
+		biasedWp = wp + N_geo * normBias + shadowSunDir * (texelW * 0.65);
+	}
 
 	float4 clipL = mul(float4(biasedWp, 1.0), csmLightVP[cascadeIdx]);
 	float2 uvL = float2(clipL.x * 0.5 + 0.5, 0.5 - clipL.y * 0.5);
@@ -169,7 +177,7 @@ float SampleCsmCascade(uint cascadeIdx, float3 wp, float3 N_geo, float3 shadowSu
 		return 1.0;
 
 	float angle = InterleavedGradientNoise(pixelPos) * (2.0 * PI);
-	float filterRad = ((cascadeIdx == 0u) ? 1.65 : 2.15) * csmParams.y;
+	float filterRad = ((cascadeIdx == 0u) ? (isPed ? 2.20 : 1.65) : (isPed ? 2.65 : 2.15)) * csmParams.y;
 
 	float vis = 0.0;
 	static const int kTaps = 12;
@@ -191,10 +199,8 @@ float ComputeCsmShadow(float3 wp, float3 N_geo, float3 N_shade, float linZ, floa
 	if (linZ >= split1) return 1.0;
 
 	float3 shadowSunDir = normalize(float3(sunDir.x, sunDir.y, max(sunDir.z, 0.16)));
-	float ndlFade = smoothstep(-0.04, 0.14, dot(N_shade, shadowSunDir));
+	float ndlFade = isPed ? 1.0 : smoothstep(-0.04, 0.14, dot(N_shade, shadowSunDir));
 	if (ndlFade <= 0.001) return 1.0;
-
-	float extraBias = isPed ? 0.045 : 0.0;
 
 	// Check if point lies safely inside Cascade 0
 	float4 c0Clip = mul(float4(wp, 1.0), csmLightVP[0]);
@@ -204,16 +210,16 @@ float ComputeCsmShadow(float3 wp, float3 N_geo, float3 N_shade, float linZ, floa
 
 	float vis = 1.0;
 	if (inC0) {
-		float v0 = SampleCsmCascade(0u, wp, N_geo, shadowSunDir, pixelPos, extraBias);
+		float v0 = SampleCsmCascade(0u, wp, N_geo, shadowSunDir, pixelPos, isPed);
 		float blend = max(smoothstep(split0 - 4.5, split0, linZ), 1.0 - smoothstep(0.025, 0.08, c0Edge));
 		if (blend > 0.005) {
-			float v1 = SampleCsmCascade(1u, wp, N_geo, shadowSunDir, pixelPos, extraBias);
+			float v1 = SampleCsmCascade(1u, wp, N_geo, shadowSunDir, pixelPos, isPed);
 			vis = lerp(v0, v1, blend);
 		} else {
 			vis = v0;
 		}
 	} else {
-		vis = SampleCsmCascade(1u, wp, N_geo, shadowSunDir, pixelPos, extraBias);
+		vis = SampleCsmCascade(1u, wp, N_geo, shadowSunDir, pixelPos, isPed);
 	}
 
 	float farFade = 1.0 - smoothstep(split1 - 18.0, split1, linZ);
@@ -594,7 +600,7 @@ PSOut main(float4 pos : SV_Position, float2 uv : TEXCOORD0)
 	// --- 2. CASCADED SUN SHADOW MAPS (CSM) + SCREEN-SPACE CONTACT SHADOWS (SSS) ---
 	float sunVis = 1.0;
 	if ((needCsm || needSss) && sunActive > 0.01) {
-		float3 N_csmShade = (isVeh && hasSmoothN) ? N_vtx : N_geo;
+		float3 N_csmShade = hasSmoothN ? N_vtx : N_geo;
 		float csmVis = needCsm ? ComputeCsmShadow(wp, N_geo, N_csmShade, linZ, pos.xy, sunDir, isPed) : 1.0;
 		float sssVis = needSss ? ComputeScreenSpaceSunShadow(wp, N_geo, linZ, uv, pos.xy, sunDir, needCsm) : 1.0;
 
@@ -603,7 +609,7 @@ PSOut main(float4 pos : SV_Position, float2 uv : TEXCOORD0)
 		float combinedOcc = max(csmOcc, sssOcc);
 		sunVis = saturate(1.0 - combinedOcc);
 
-		float shadowAmt = combinedOcc * sunActive * (isPed ? 0.50 : 0.74);
+		float shadowAmt = combinedOcc * sunActive * (isPed ? 0.44 : 0.74);
 		// Deep cool sky-tinted sunlight shadow (readable and grounded, never muddy or crushed)
 		float3 coolAmb = float3(0.18, 0.22, 0.30) + saturate(sTopLin) * 0.14;
 		float3 shadowTint = lerp(float3(1.0, 1.0, 1.0), coolAmb, shadowAmt);
@@ -741,8 +747,14 @@ PSOut main(float4 pos : SV_Position, float2 uv : TEXCOORD0)
 			float att = (win * win) / (distSq * 0.14 + 1.0);
 
 			float3 lCol = lightColInt[i].rgb;
-			float3 N_dyn = (isVeh && hasSmoothN) ? N_car : N_pbr;
-			float  wrapNdotL = saturate((dot(N_dyn, L) + 0.25) / 1.25);
+			float wrapNdotL;
+			if (isPed && !hasSmoothN) {
+				// Avoid flat depth-reconstructed triangle facets on low-poly skinned peds near lamps/headlights
+				wrapNdotL = saturate(0.68 + 0.24 * dot(V, L));
+			} else {
+				float3 N_dyn = (isVeh && hasSmoothN) ? N_car : N_pbr;
+				wrapNdotL = saturate((dot(N_dyn, L) + 0.25) / 1.25);
+			}
 			dynDiff += lCol * (wrapNdotL * att);
 
 			if (pbrFade > 0.01 && !isVeh && !isPed) {

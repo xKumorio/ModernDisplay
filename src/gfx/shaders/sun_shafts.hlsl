@@ -229,16 +229,22 @@ float4 ps_neon_extract(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Tar
 	if (neonStr <= 0.001 || nightF <= 0.02)
 		return float4(0.0, 0.0, 0.0, 0.0);
 
-	// 2x2 tap downscale from 3D-only buffer (strictly skips sky pixels and 0% HUD!)
-	float2 h = invRes * 0.5;
+	// Full 4x4 full-res box coverage via 4 hardware bilinear taps at +-1.0 full-res px
+	// (eliminates 75% blind-hole pixel skipping that caused small streetlamps & colored lights to strobe on/off!)
+	float2 h = invRes * 1.0;
 	float2 offs[4] = { float2(-h.x, -h.y), float2(h.x, -h.y), float2(-h.x, h.y), float2(h.x, h.y) };
-	float3 accum = 0.0;
+	float  rz0 = rawDepthTex.SampleLevel(smpPoint, uv + offs[0], 0).r;
+	float  rz1 = rawDepthTex.SampleLevel(smpPoint, uv + offs[1], 0).r;
+	float  rz2 = rawDepthTex.SampleLevel(smpPoint, uv + offs[2], 0).r;
+	float  rz3 = rawDepthTex.SampleLevel(smpPoint, uv + offs[3], 0).r;
+	// Reject pure sky cells only when ALL 4 corners are sky (prevents lamp bulbs silhouetted against sky from strobing)
+	if (min(min(rz0, rz1), min(rz2, rz3)) >= 0.99985)
+		return float4(0.0, 0.0, 0.0, 0.0);
 
+	float3 accum = 0.0;
 	[unroll]
 	for (int i = 0; i < 4; ++i) {
 		float2 suv = uv + offs[i];
-		float rz = rawDepthTex.SampleLevel(smpPoint, suv, 0).r;
-		if (rz >= 0.99985) continue; // never extract night sky/moon as ground neon
 		// Never extract white-clothed pedestrians as glowing lamps!
 		float mCode = matMaskTex.SampleLevel(smpPoint, suv, 0).a;
 		if (mCode > 0.38) continue;
@@ -249,16 +255,13 @@ float4 ps_neon_extract(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Tar
 		float  chroma = mx - mn;
 		float  luma   = Luma(c);
 
-		// Two physical night emissive classes:
-		// 1) Vivid colored neon signs / palm spiral lights / taillights / traffic signals (high chroma + medium-high brightness)
-		float neonMask = smoothstep(0.22, 0.50, chroma) * smoothstep(0.28, 0.62, mx);
-		// 2) True bright streetlamps / headlights / lit signs (very high luma)
-		float lampMask = smoothstep(0.88, 0.99, luma);
+		// Two physical night emissive classes (smooth thresholds to avoid binary flicker):
+		float neonMask = smoothstep(0.20, 0.52, chroma) * smoothstep(0.26, 0.62, mx);
+		float lampMask = smoothstep(0.84, 0.98, luma);
 
 		float emissiveW = max(neonMask * 1.25, lampMask * 0.62);
 		if (emissiveW > 0.005) {
 			float3 lin = ToLinear(c);
-			// Preserve & slightly enrich neon hue so magenta/cyan/gold stay electric!
 			float linLuma = Luma(lin);
 			float3 vivid = max(lerp(linLuma.xxx, lin, 1.32), 0.0);
 			accum += vivid * emissiveW;

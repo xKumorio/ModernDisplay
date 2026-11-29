@@ -51,6 +51,7 @@ struct FrameCameraParams {
 	float actorCrop[4] = {}; // screen UV origin and extent of reflected player
 	float actorGround[4] = {}; // player XYZ and reflecting plane Z
 	float radarBounds[4] = {};
+	uint32_t        rawPointLightCount = 0; // Live GTA CPointLights::NumLights (0..32)
 	uint32_t        pointLightCount = 0;
 	WorldPointLight pointLights[16] = {};
 };
@@ -310,6 +311,7 @@ private:
 	ID3D11PixelShader        *m_aoDenoise2dPS = nullptr;
 	ID3D11PixelShader        *m_aoBlurPS = nullptr;
 	ID3D11PixelShader        *m_aoTemporalPS = nullptr;
+	ID3D11PixelShader        *m_aoPedFilterPS = nullptr;
 	ID3D11Buffer             *m_aoDepthCB = nullptr;
 	ID3D11Buffer             *m_aoDepthMipCB[kAoDepthMips - 1] = {};
 	float                     m_lastDepthLinParams[4] = {};
@@ -403,6 +405,7 @@ private:
 	ID3D11PixelShader        *m_ssgiPS = nullptr;
 	ID3D11PixelShader        *m_ssgiBlurPS = nullptr;
 	ID3D11PixelShader        *m_ssgiTemporalPS = nullptr;
+	ID3D11PixelShader        *m_ssgiPedFilterPS = nullptr;
 	ID3D11Buffer             *m_ssgiBlurHCB = nullptr;
 	ID3D11Buffer             *m_ssgiBlurVCB = nullptr;
 	float                     m_ssgiBlurDepthMip = -1.0f;

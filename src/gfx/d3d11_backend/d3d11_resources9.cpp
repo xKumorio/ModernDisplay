@@ -642,6 +642,10 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 	}
 
 	uint8_t *basePtr = nullptr;
+	// Flush any buffered UP draws before overwriting a deferred-upload texture in place
+	if (m_dev && !(Flags & D3DLOCK_READONLY) && m_deferredUpload)
+		m_dev->FlushUpBatch();
+
 	if (canBorrowScratch) {
 		m_borrowedBuf = m_dev->BorrowTexLockScratch(bytes);
 		if (m_borrowedBuf) {

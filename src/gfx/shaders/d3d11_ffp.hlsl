@@ -54,7 +54,7 @@ cbuffer FfpVsFrameCB : register(b0) {
 
 cbuffer FfpVsDrawCB : register(b1) {
 	row_major float4x4 mWorld;
-	row_major float4x4 mWVP;
+	row_major float4x4 mWV;
 	float4 mWorldInvT0;   // row 0 xyz
 	float4 mWorldInvT1;   // row 1 xyz
 	float4 mWorldInvT2;   // row 2 xyz
@@ -71,7 +71,7 @@ cbuffer FfpVsTexCB : register(b2) {
 
 struct FfpInstanceData {
 	row_major float4x4 mWorld;
-	row_major float4x4 mWVP;
+	row_major float4x4 mWV;
 	float4 mWorldInvT0;
 	float4 mWorldInvT1;
 	float4 mWorldInvT2;
@@ -147,14 +147,18 @@ float4 EvalTexStageCoord(uint stage, FfpVsIn inp, float3 posV, float3 normV)
 	return tc;
 }
 
-VsToPs EvalFfp3d(FfpVsIn inp, row_major float4x4 worldM, row_major float4x4 wvpM,
+VsToPs EvalFfp3d(FfpVsIn inp, row_major float4x4 worldM, row_major float4x4 wvM,
                  float3 invT0, float3 invT1, float3 invT2)
 {
 	VsToPs o;
 	float4 posLocal = float4(inp.pos.xyz, 1.0f);
 	float4 posW4 = mul(posLocal, worldM);
-	float4 posV4 = mul(posW4, mView);
-	o.pos = mul(posLocal, wvpM);
+	// Transform to camera-relative view space via double-precision CPU World*View first,
+	// then project with mProj. Pre-multiplying World*(View*Proj) in float32 causes 2-6mm
+	// catastrophic depth cancellation at large GTA:SA world coordinates (~2000m from origin),
+	// producing severe Z-fighting on wall-mounted maps, screens, and graffiti decals.
+	float4 posV4 = mul(posLocal, wvM);
+	o.pos = mul(posV4, mProj);
 	// Direct3D 9 -> Direct3D 11 half-pixel center adjustment (+0.5px X, +0.5px Y in screen space).
 	// Critical for ID3DXSprite / ID3DXFont (SA-MP chat, nametags, dialogs) which bake D3D9's -0.5px
 	// offset into D3DTS_PROJECTION; without this, 1:1 bitmap text samples halfway between texels!
@@ -225,7 +229,7 @@ VsToPs EvalFfp3d(FfpVsIn inp, row_major float4x4 worldM, row_major float4x4 wvpM
 				if (d >= lt.dirRange.w) continue;
 				L = (d > 1e-5f) ? (toL / d) : float3(0.0f, 0.0f, 1.0f);
 				float denom = lt.attenSpot.x + lt.attenSpot.y * d + lt.attenSpot.z * d * d;
-				att = (denom > 1e-5f) ? rcp(denom) : 1.0f;
+				att = (denom > 1e-5f) ? rcp(denom) : 0.0f;
 				if (ltType > 1.5f) {
 					// Spot light cone
 					float cosAlpha = dot(-L, lt.dirRange.xyz);
@@ -289,14 +293,14 @@ VsToPs EvalFfp3d(FfpVsIn inp, row_major float4x4 worldM, row_major float4x4 wvpM
 
 VsToPs vs_ffp_3d(FfpVsIn inp)
 {
-	return EvalFfp3d(inp, mWorld, mWVP, mWorldInvT0.xyz, mWorldInvT1.xyz, mWorldInvT2.xyz);
+	return EvalFfp3d(inp, mWorld, mWV, mWorldInvT0.xyz, mWorldInvT1.xyz, mWorldInvT2.xyz);
 }
 
 VsToPs vs_ffp_3d_inst(FfpVsIn inp, uint instId : SV_InstanceID)
 {
 	uint baseInst = asuint(mWorldInvT0.w);
 	FfpInstanceData inst = g_instances[baseInst + instId];
-	return EvalFfp3d(inp, inst.mWorld, inst.mWVP, inst.mWorldInvT0.xyz, inst.mWorldInvT1.xyz, inst.mWorldInvT2.xyz);
+	return EvalFfp3d(inp, inst.mWorld, inst.mWV, inst.mWorldInvT0.xyz, inst.mWorldInvT1.xyz, inst.mWorldInvT2.xyz);
 }
 
 VsToPs vs_ffp_2d(FfpVsIn inp)
@@ -542,10 +546,10 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 		if (aOp <= 1u) alphaActive = false;
 
 		bool hasTex = ((boundM & (1u << s)) != 0u);
-		bool needTexColor = ((cA1 & 0xFu) == 2u) || ((cA2 & 0xFu) == 2u && cOp != 2u) ||
+		bool needTexColor = ((cA1 & 0xFu) == 2u && cOp != 3u) || ((cA2 & 0xFu) == 2u && cOp != 2u) ||
 		                    ((cA0 & 0xFu) == 2u && (cOp == 25u || cOp == 26u)) ||
 		                    cOp == 13u || cOp == 15u;
-		bool needTexAlpha = alphaActive && (((aA1 & 0xFu) == 2u) || ((aA2 & 0xFu) == 2u && aOp != 2u) ||
+		bool needTexAlpha = alphaActive && (((aA1 & 0xFu) == 2u && aOp != 3u) || ((aA2 & 0xFu) == 2u && aOp != 2u) ||
 		                    ((aA0 & 0xFu) == 2u && (aOp == 25u || aOp == 26u)) ||
 		                    aOp == 13u || aOp == 15u);
 		float4 texCol = float4(1.0f, 1.0f, 1.0f, 1.0f);

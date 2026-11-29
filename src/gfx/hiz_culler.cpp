@@ -497,9 +497,20 @@ static bool ShouldCullEntity(const void *entity)
 	    !IsFiniteFloat(minZ) || !IsFiniteFloat(maxZ))
 		return false;
 
+	// Never cull multi-atomic RpClump objects (e.g. custom SA-MP mapped shells/interiors) whose visual
+	// extent may exceed CColModel, and apply CObject::m_fScale (+0x15C) for scaled SA-MP objects.
+	if (rwObj[0] != 1u /* rpATOMIC */) return false;
+	if (type == 4u /* ENTITY_TYPE_OBJECT */) {
+		const float objScale = *reinterpret_cast<const float *>(e + 0x15C);
+		if (IsFiniteFloat(objScale) && objScale > 1.001f && objScale < 100.0f) {
+			minX *= objScale; minY *= objScale; minZ *= objScale;
+			maxX *= objScale; maxY *= objScale; maxZ *= objScale;
+		}
+	}
+
 	// Union with visual RpAtomic::boundingSphere (+0x1C: center.xyz, +0x28: radius) when valid,
 	// so tree crowns, overhanging signs, and meshes extending past their collision box are never clipped.
-	if (rwObj[0] == 1u /* rpATOMIC */ && (rwObj[0x4C] & 2u) == 0u) {
+	if ((rwObj[0x4C] & 2u) == 0u) {
 		const float sx = *reinterpret_cast<const float *>(rwObj + 0x1C);
 		const float sy = *reinterpret_cast<const float *>(rwObj + 0x20);
 		const float sz = *reinterpret_cast<const float *>(rwObj + 0x24);
@@ -514,12 +525,12 @@ static bool ShouldCullEntity(const void *entity)
 		}
 	}
 
-	// Skip empty/degenerate bounding boxes and giant landmarks / bridges / mega-LODs
+	// Skip empty/degenerate bounding boxes, thin planar wall decals/graffiti/paintings, and giant landmarks
 	const float extX = maxX - minX;
 	const float extY = maxY - minY;
 	const float extZ = maxZ - minZ;
-	if ((extX < 0.05f && extY < 0.05f && extZ < 0.05f) ||
-	    extX > 220.0f || extY > 220.0f || extZ > 220.0f)
+	const float minExt = (extX < extY) ? ((extX < extZ) ? extX : extZ) : ((extY < extZ) ? extY : extZ);
+	if (minExt < 0.08f || extX > 220.0f || extY > 220.0f || extZ > 220.0f)
 		return false;
 
 	// Conservative world-space padding (covers SA-MP ped accessories, vehicle motion, and 2-frame latency)
@@ -1050,7 +1061,9 @@ void HiZBeginFrame(uint64_t curFrameId, const float curViewMat[16], const float 
 		return;
 	}
 
-	g_frameExtraPad = sqrtf(moveDistSq) * 0.65f;
+	// Add both translation AND rotational parallax padding (pure camera rotation shifts 3rd-person orbit parallax)
+	const float rotPad = (cosAng < 0.9999f) ? sqrtf(1.0f - cosAng * cosAng) * 4.0f : 0.0f;
+	g_frameExtraPad = sqrtf(moveDistSq) * 0.65f + rotPad;
 
 	// Compute exact per-edge reprojection coverage of the current frustum (z >= 4.5m) inside the Hi-Z viewport.
 	// Any edge along which the current frustum did not expand past Hi-Z [0,1] can be safely clamped with 0% pop-in.

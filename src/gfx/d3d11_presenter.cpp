@@ -7,6 +7,8 @@
 #include "road_puddles_bc.h"
 #include "env_probe_ps_bc.h"
 #include "ao_reuse_bc.h"
+#include "ao_ped_filter_bc.h"
+#include "ssgi_ped_filter_bc.h"
 #include "depth_pyramid_cs_bc.h"
 #include "hiz_cull_cs_bc.h"
 #include "world_lighting_bc.h"
@@ -653,6 +655,7 @@ void D3D11Presenter::Shutdown()
 	SafeRelease(m_bloomUpPS);
 	SafeRelease(m_bloomDownPS);
 	SafeRelease(m_bloomPrePS);
+	SafeRelease(m_ssgiPedFilterPS);
 	SafeRelease(m_ssgiTemporalPS);
 	SafeRelease(m_ssgiBlurPS);
 	SafeRelease(m_ssgiPS);
@@ -681,6 +684,7 @@ void D3D11Presenter::Shutdown()
 	SafeRelease(m_aoDepthCB);
 	SafeRelease(m_depthPyrCsCB);
 	SafeRelease(m_depthPyrCS);
+	SafeRelease(m_aoPedFilterPS);
 	SafeRelease(m_aoTemporalPS);
 	SafeRelease(m_aoBlurPS);
 	SafeRelease(m_aoDenoise2dPS);
@@ -986,6 +990,7 @@ bool D3D11Presenter::CreateAoPipeline()
 	if (FAILED(m_dev->CreatePixelShader(kAoDenoise2dPS, sizeof(kAoDenoise2dPS), nullptr, &m_aoDenoise2dPS))) return false;
 	if (FAILED(m_dev->CreatePixelShader(kAoBlurPS, sizeof(kAoBlurPS), nullptr, &m_aoBlurPS))) return false;
 	if (FAILED(m_dev->CreatePixelShader(kAoTemporalPS, sizeof(kAoTemporalPS), nullptr, &m_aoTemporalPS))) return false;
+	m_dev->CreatePixelShader(kAoPedFilterPS, sizeof(kAoPedFilterPS), nullptr, &m_aoPedFilterPS);
 
 	D3D11_BUFFER_DESC cbd = {};
 	cbd.ByteWidth = sizeof(AoDepthCBData);
@@ -1466,8 +1471,21 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 	m_ctx->Draw(3, 0);
 	m_ctx->PSSetShaderResources(0, 2, nullSrvs);
 
+	// Filter flat depth-normal ped AO facets BEFORE temporal accumulation so history never stores faceted ped AO
+	ID3D11ShaderResourceView *aoSpatialSrv = m_aoFinalSrv;
+	if (m_aoPedFilterPS && m_activeMatMaskSrv && m_aoTmpRtv && m_aoTmpSrv && aoSpatialSrv) {
+		ID3D11ShaderResourceView *pSrvs[2] = { aoSpatialSrv, m_activeMatMaskSrv };
+		m_ctx->OMSetRenderTargets(1, &m_aoTmpRtv, nullptr);
+		m_ctx->PSSetShader(m_aoPedFilterPS, nullptr, 0);
+		m_ctx->PSSetSamplers(0, 2, blurSmps);
+		m_ctx->PSSetShaderResources(0, 2, pSrvs);
+		m_ctx->Draw(3, 0);
+		m_ctx->PSSetShaderResources(0, 2, nullSrvs);
+		aoSpatialSrv = m_aoTmpSrv;
+	}
+
 	// Stage 3: Camera-Reprojected Temporal Accumulation (TAA-AO)
-	m_aoOutputSrv = m_aoFinalSrv;
+	m_aoOutputSrv = aoSpatialSrv;
 	if (canTemporal) {
 		const int readIdx  = m_aoHistIdx;
 		const int writeIdx = m_aoHistIdx ^ 1;
@@ -1485,7 +1503,7 @@ void D3D11Presenter::RenderXeGtao(int slot, int quality, float strength, const f
 			m_ctx->Unmap(m_aoTemporalCB, 0);
 		}
 		ID3D11ShaderResourceView *tSrvs[5] = {
-			m_aoFinalSrv,
+			aoSpatialSrv,
 			m_aoHistSrv[readIdx],
 			m_activeDepthSrv,
 			m_aoDepthSrv,
@@ -1885,6 +1903,7 @@ bool D3D11Presenter::CreateSsgiPipeline()
 	if (FAILED(m_dev->CreatePixelShader(kSsgiPS, sizeof(kSsgiPS), nullptr, &m_ssgiPS))) return false;
 	if (FAILED(m_dev->CreatePixelShader(kSsgiBlurPS, sizeof(kSsgiBlurPS), nullptr, &m_ssgiBlurPS))) return false;
 	if (FAILED(m_dev->CreatePixelShader(kSsgiTemporalPS, sizeof(kSsgiTemporalPS), nullptr, &m_ssgiTemporalPS))) return false;
+	m_dev->CreatePixelShader(kSsgiPedFilterPS, sizeof(kSsgiPedFilterPS), nullptr, &m_ssgiPedFilterPS);
 	return true;
 }
 
@@ -2062,8 +2081,21 @@ void D3D11Presenter::RenderSsgi(int slot, bool use3dTex, const float reProj[16],
 	m_ctx->Draw(3, 0);
 	m_ctx->PSSetShaderResources(0, 2, null5);
 
+	// Filter flat depth-normal ped SSGI facets BEFORE temporal accumulation so history stays 100% facet-free
+	ID3D11ShaderResourceView *ssgiSpatialSrv = m_ssgiRawSrv;
+	if (m_ssgiPedFilterPS && m_activeMatMaskSrv && m_ssgiTmpRtv && m_ssgiTmpSrv && ssgiSpatialSrv) {
+		ID3D11ShaderResourceView *pSrvs[2] = { ssgiSpatialSrv, m_activeMatMaskSrv };
+		m_ctx->OMSetRenderTargets(1, &m_ssgiTmpRtv, nullptr);
+		m_ctx->PSSetShader(m_ssgiPedFilterPS, nullptr, 0);
+		m_ctx->PSSetSamplers(0, 2, blSmps);
+		m_ctx->PSSetShaderResources(0, 2, pSrvs);
+		m_ctx->Draw(3, 0);
+		m_ctx->PSSetShaderResources(0, 2, null5);
+		ssgiSpatialSrv = m_ssgiTmpSrv;
+	}
+
 	// Stage 3: Camera-reprojected temporal accumulation (100% smooth & flicker-free)
-	m_ssgiOutputSrv = m_ssgiRawSrv;
+	m_ssgiOutputSrv = ssgiSpatialSrv;
 	if (m_ssgiTemporalPS && m_aoTemporalCB && m_aoPrevDepthSrv && m_activeDepthSrv && cam.hasViewProj) {
 		const int readIdx  = m_ssgiHistIdx;
 		const int writeIdx = m_ssgiHistIdx ^ 1;
@@ -2081,7 +2113,7 @@ void D3D11Presenter::RenderSsgi(int slot, bool use3dTex, const float reProj[16],
 			m_ctx->Unmap(m_aoTemporalCB, 0);
 		}
 		ID3D11ShaderResourceView *ts[5] = {
-			m_ssgiRawSrv,
+			ssgiSpatialSrv,
 			m_ssgiHistSrv[readIdx],
 			m_activeDepthSrv,
 			m_aoDepthSrv,
@@ -4252,6 +4284,34 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		auto &ps = ProfSlot(slot);
 		ps.postMs = ProfTicksToMs(tPostEnd - tPostStart);
 		ps.presMs = ProfTicksToMs(tPres1 - tPres0);
+		uint32_t fm = ps.fxMask;
+		if (hasWorldLight)              fm |= kProfFxWorldLight;
+		if (hasCsm)                     fm |= kProfFxCsm;
+		if (m_activeMatMaskSrv)         fm |= kProfFxMatMask;
+		if (hasAo)                      fm |= kProfFxAo;
+		if (hasSsr)                     fm |= kProfFxSsr;
+		if (pre.planarValid)            fm |= kProfFxPlanar;
+		if (hasSsgi)                    fm |= kProfFxSsgi;
+		if (hasBloom)                   fm |= kProfFxBloom;
+		if (hasTaa)                     fm |= kProfFxTaa;
+		if (hasTaa && useTempHist)      fm |= kProfFxTaaHist;
+		if (hasSmaa)                    fm |= kProfFxSmaa;
+		if (hasVolNeon && sunShaftsStr > 0.001f) fm |= kProfFxVol;
+		if (hasVolNeon && neonGlowStr > 0.001f)  fm |= kProfFxNeon;
+		if (pre.hudCoverage)            fm |= kProfFxHudCov;
+		if (has3dMask)                  fm |= kProfFxMask3d;
+		if (validCurrVP)                fm |= kProfFxViewProj;
+		if (pre.msaaActive)             fm |= kProfFxMsaa;
+		if (qf.cam.inInterior)          fm |= kProfFxInterior;
+		if (depthPyrReady)              fm |= kProfFxDepthPyr;
+		ps.fxMask          = fm;
+		ps.gtaPointLights  = qf.cam.rawPointLightCount;
+		ps.usedPointLights = qf.cam.pointLightCount;
+		ps.sunDirZ         = qf.cam.sunDirWorld[2];
+		ps.rain            = qf.cam.rain;
+		ps.wetRoads        = qf.cam.wetRoads;
+		ps.nearZ           = qf.cam.nearZ;
+		ps.farZ            = qf.cam.farZ;
 		ReflexStats rs = m_reflex.GetStats();
 		ps.gpuMs   = rs.gpuMs;
 		ps.pcLatMs = rs.pcLatMs;

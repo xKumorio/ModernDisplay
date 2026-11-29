@@ -77,6 +77,11 @@ struct DisplayConfig {
 	// Runtime-only live before/after split-screen wipe (not persisted in INI)
 	int         compareMode     = 0;    // 0 = off, 1 = fixed split, 2 = smooth auto-sweep, 3 = mouse follow
 	float       comparePos      = 0.50f;// 0.05..0.95 split position in fixed mode
+	// Runtime-only live renderer debug toggles (/md debug ...)
+	bool        dbgOpaqueBatch  = true;  // D3D11Executor OpaqueRun batching (0 = strict 1:1 D3D9 draw order)
+	bool        dbgBucketSort   = false; // Default OFF: preserve exact D3D9 draw order for coplanar graffiti/decals/walls under LESSEQUAL
+	bool        dbgInstancing   = true;  // D3D11Executor auto GPU instancing (consecutive identical meshes)
+	bool        dbg2dBatch      = true;  // D3D11Executor multi-texture 2D RHW batcher
 };
 
 struct DisplayTelemetry {

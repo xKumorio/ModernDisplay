@@ -470,8 +470,22 @@ static DWORD g_origRainSplash = 0;
 static inline bool ShouldSuppressVanillaEntityShadows()
 {
 	// Hide GTA:SA's 2004 black circular ped blob and dark rectangular vehicle shadow decal
-	// whenever ModernDisplay's custom GPU shadow pipeline (CSM or Screen-Space Sun Shadows) is enabled.
-	return (g_cfg.backend == RenderBackend::D3D11 && g_cfg.csmQuality > 0) || g_cfg.sunShadows > 0.001f;
+	// ONLY when ModernDisplay's custom GPU shadow pipeline (CSM or Screen-Space Sun Shadows)
+	// is actually active (outdoors, daytime sun above horizon, not in heavy rain).
+	const bool gpuShadowsEnabled = (g_cfg.backend == RenderBackend::D3D11 && g_cfg.csmQuality > 0) || g_cfg.sunShadows > 0.001f;
+	if (!gpuShadowsEnabled) return false;
+	__try {
+		if (*(const int *)0x00B72914 != 0) return false; // interior -> keep vanilla shadows
+		const float rain = *(const float *)0x00C81324;
+		if (rain >= 0.88f) return false;
+		const int sunIdx = *(const int *)0x00B79FD0;
+		if (sunIdx >= 0 && sunIdx < 16) {
+			const float *sv = (const float *)(0x00B7CA50 + (size_t)sunIdx * 12u);
+			const float slen = sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2];
+			if (slen <= 1e-4f || (sv[2] * sv[2] < 0.0009f * slen) || sv[2] <= 0.0f) return false; // night
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {}
+	return true;
 }
 
 static DWORD g_origRtShadowUpdate = 0;

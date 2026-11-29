@@ -181,8 +181,8 @@ void __cdecl CmdModernDisplay(const char *params)
 		return;
 	}
 
-	char cmd[32] = {}, arg[32] = {};
-	sscanf_s(p, "%31s %31s", cmd, (unsigned)sizeof(cmd), arg, (unsigned)sizeof(arg));
+	char cmd[32] = {}, arg[32] = {}, arg2[32] = {};
+	sscanf_s(p, "%31s %31s %31s", cmd, (unsigned)sizeof(cmd), arg, (unsigned)sizeof(arg), arg2, (unsigned)sizeof(arg2));
 
 	auto ParseBoolArg = [](const char *s, bool cur) -> bool {
 		if (!s || !s[0]) return !cur;
@@ -958,9 +958,57 @@ void __cdecl CmdModernDisplay(const char *params)
 		ConfigNotifyChanged();
 		ConfigSave();
 		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Telemetry HUD: {A8FFB0}%s", g_cfg.overlay ? "ON" : "OFF");
+	} else if (_stricmp(cmd, "debug") == 0 || _stricmp(cmd, "dbg") == 0) {
+		if (!arg[0] || _stricmp(arg, "dump") == 0 || _stricmp(arg, "info") == 0) {
+			char c1[220] = {}, c2[220] = {}, c3[220] = {};
+			ProfDumpDebugState(c1, sizeof(c1), c2, sizeof(c2), c3, sizeof(c3));
+			ChatPrintf("{FF6EC7}<" MD_NAME " DBG> {FFFFFF}%s", c1);
+			ChatPrintf("{CCCCCC}%s", c2);
+			ChatPrintf("{CCCCCC}%s", c3);
+			ChatMsg("{CCCCCC}/md debug {FFFFFF}sort <0|1> | inst <0|1> | batch <0|1> | 2d <0|1> | lights <0|1> | reset");
+		} else if (_stricmp(arg, "sort") == 0) {
+			g_cfg.dbgBucketSort = ParseBoolArg(arg2, g_cfg.dbgBucketSort);
+			ConfigNotifyChanged();
+			ChatPrintf("{FF6EC7}<" MD_NAME " DBG> {FFFFFF}BucketSort (Z-order): {A8FFB0}%s", g_cfg.dbgBucketSort ? "ON" : "OFF (exact D3D9 order)");
+		} else if (_stricmp(arg, "inst") == 0 || _stricmp(arg, "instancing") == 0) {
+			g_cfg.dbgInstancing = ParseBoolArg(arg2, g_cfg.dbgInstancing);
+			ConfigNotifyChanged();
+			ChatPrintf("{FF6EC7}<" MD_NAME " DBG> {FFFFFF}GPU Instancing: {A8FFB0}%s", g_cfg.dbgInstancing ? "ON" : "OFF");
+		} else if (_stricmp(arg, "batch") == 0 || _stricmp(arg, "opaque") == 0) {
+			g_cfg.dbgOpaqueBatch = ParseBoolArg(arg2, g_cfg.dbgOpaqueBatch);
+			ConfigNotifyChanged();
+			ChatPrintf("{FF6EC7}<" MD_NAME " DBG> {FFFFFF}OpaqueRun Batching: {A8FFB0}%s", g_cfg.dbgOpaqueBatch ? "ON" : "OFF (1:1 D3D9 replay)");
+		} else if (_stricmp(arg, "2d") == 0 || _stricmp(arg, "2dbatch") == 0) {
+			g_cfg.dbg2dBatch = ParseBoolArg(arg2, g_cfg.dbg2dBatch);
+			ConfigNotifyChanged();
+			ChatPrintf("{FF6EC7}<" MD_NAME " DBG> {FFFFFF}2D RHW Batching: {A8FFB0}%s", g_cfg.dbg2dBatch ? "ON" : "OFF");
+		} else if (_stricmp(arg, "lights") == 0) {
+			if (arg2[0]) {
+				g_cfg.dynLights = ParseBoolArg(arg2, g_cfg.dynLights > 0.01f) ? 0.80f : 0.0f;
+				ConfigNotifyChanged();
+			}
+			int nl = 0;
+			SafeReadInt(reinterpret_cast<const void *>(0x00C3F0D0), &nl);
+			ChatPrintf("{FF6EC7}<" MD_NAME " DBG> {FFFFFF}DynLights: {A8FFB0}%.0f%% {CCCCCC}| GTA CPointLights=%d/32", g_cfg.dynLights * 100.0f, nl);
+		} else if (_stricmp(arg, "reset") == 0) {
+			g_cfg.dbgOpaqueBatch = true;
+			g_cfg.dbgBucketSort  = false;
+			g_cfg.dbgInstancing  = true;
+			g_cfg.dbg2dBatch     = true;
+			ConfigNotifyChanged();
+			ChatMsg("{FF6EC7}<" MD_NAME " DBG> {FFFFFF}All debug toggles reset to defaults (BucketSort=OFF)");
+		} else {
+			ChatMsg("{FF6EC7}<" MD_NAME " DBG> {CCCCCC}/md debug [dump | sort | inst | batch | 2d | lights | reset]");
+		}
 	} else if (_stricmp(cmd, "prof") == 0 || _stricmp(cmd, "profile") == 0 || _stricmp(cmd, "bench") == 0) {
-		if (_stricmp(arg, "off") == 0 || strcmp(arg, "0") == 0 || _stricmp(arg, "stop") == 0 ||
-		    (!arg[0] && ProfIsActive())) {
+		if (_stricmp(arg, "debug") == 0 || _stricmp(arg, "dbg") == 0 || _stricmp(arg, "info") == 0) {
+			char c1[220] = {}, c2[220] = {}, c3[220] = {};
+			ProfDumpDebugState(c1, sizeof(c1), c2, sizeof(c2), c3, sizeof(c3));
+			ChatPrintf("{FF6EC7}<" MD_NAME " DBG> {FFFFFF}%s", c1);
+			ChatPrintf("{CCCCCC}%s", c2);
+			ChatPrintf("{CCCCCC}%s", c3);
+		} else if (_stricmp(arg, "off") == 0 || strcmp(arg, "0") == 0 || _stricmp(arg, "stop") == 0 ||
+		           (!arg[0] && ProfIsActive())) {
 			ProfStopAndFinalize();
 			ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Профайлер остановлен — отчёт сохранён в ModernDisplay.log",
 			             "{FF6EC7}<" MD_NAME "> {FFFFFF}Profiler stopped — report saved to ModernDisplay.log"));
@@ -968,13 +1016,17 @@ void __cdecl CmdModernDisplay(const char *params)
 			int sec = arg[0] ? atoi(arg) : 10;
 			if (sec < 3) sec = 3;
 			if (sec > 60) sec = 60;
+			char c1[220] = {}, c2[220] = {}, c3[220] = {};
+			ProfDumpDebugState(c1, sizeof(c1), c2, sizeof(c2), c3, sizeof(c3));
 			ProfStart(sec);
-			ChatPrintf(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Профайлер запущен на {A8FFB0}%d сек{FFFFFF} — побегай/поезди, итог выведется в чат и ModernDisplay.log",
-			                "{FF6EC7}<" MD_NAME "> {FFFFFF}Profiler running for {A8FFB0}%ds{FFFFFF} — play normally, report prints to chat & ModernDisplay.log"), sec);
+			ChatPrintf(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Профайлер запущен на {A8FFB0}%d сек{FFFFFF} — отчёт + полный дебаг в ModernDisplay.log",
+			                "{FF6EC7}<" MD_NAME "> {FFFFFF}Profiler running for {A8FFB0}%ds{FFFFFF} — report + full debug in ModernDisplay.log"), sec);
+			ChatPrintf("{CCCCCC}%s", c1);
+			ChatPrintf("{CCCCCC}%s", c2);
 		}
 	} else {
-		ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {CCCCCC}Команды: /md on | off | light | native | vsync | fps | bgfps | async | reflex | prof | ao | msaa | aa | ssr | gi | bloom | hud",
-		             "{FF6EC7}<" MD_NAME "> {CCCCCC}Commands: /md on | off | light | native | vsync | fps | bgfps | async | reflex | prof | ao | msaa | aa | ssr | gi | bloom | hud"));
+		ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {CCCCCC}Команды: /md on | off | light | native | vsync | fps | bgfps | async | reflex | prof | debug | ao | msaa | aa | ssr | gi | bloom | hud",
+		             "{FF6EC7}<" MD_NAME "> {CCCCCC}Commands: /md on | off | light | native | vsync | fps | bgfps | async | reflex | prof | debug | ao | msaa | aa | ssr | gi | bloom | hud"));
 	}
 }
 

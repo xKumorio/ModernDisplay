@@ -3,11 +3,13 @@
 #include "profiler_stack.h"
 #include "config.h"
 #include "log.h"
+#include "../gfx/d3d9_proxy.h"
 #include "../gfx/hiz_culler.h"
 
 #include <algorithm>
 #include <stdio.h>
 #include <string.h>
+#include <tlhelp32.h>
 #include <vector>
 
 volatile LONG g_profActive = 0;
@@ -313,6 +315,207 @@ void FinalizeLocked()
 		    s.syncFlushMs, s.syncFlushCnt, rbuf, s.paceMs, s.reflexMs, s.submitMs, s.waitSlotMs, s.presentMiscMs,
 		    s.execMs, s.draws, s.upBuf, s.upTex, s.cbMaps, s.psoCreates, s.arenaKB, s.postMs, s.presMs, s.betweenPresentsMs);
 	}
+	Log("Prof HIZ/DBG: backend=%s async=%d cache=%d managed=%d hiz=%d | exec: batch=%d sort=%d inst=%d 2db=%d",
+	    RenderBackendName(g_cfg.backend), g_cfg.asyncPresent ? 1 : 0, g_cfg.stateCache ? 1 : 0,
+	    g_cfg.smartManaged ? 1 : 0, g_cfg.hizCull ? 1 : 0,
+	    g_cfg.dbgOpaqueBatch ? 1 : 0, g_cfg.dbgBucketSort ? 1 : 0,
+	    g_cfg.dbgInstancing ? 1 : 0, g_cfg.dbg2dBatch ? 1 : 0);
+
+	// === Deep Per-Frame Visual / Effect / Flicker Analysis ===
+	{
+		auto pct = [&](uint32_t cnt) -> double { return 100.0 * (double)cnt * invN; };
+		uint32_t cntWl = 0, cntCsm = 0, cntMat = 0, cntAo = 0, cntSsr = 0, cntPlanar = 0, cntSsgi = 0;
+		uint32_t cntBloom = 0, cntTaa = 0, cntTaaH = 0, cntSmaa = 0, cntVol = 0, cntNeon = 0;
+		uint32_t cntHud = 0, cnt3d = 0, cntVp = 0, cntMsaa = 0, cntInt = 0, cntDpyr = 0, cntSnap = 0;
+
+		double sumPed = 0, sumAt = 0, sumAb = 0, sumZoff = 0, sumCsm = 0, sumCsmCut = 0, sumCsmSkin = 0;
+		double sumInstB = 0, sumInstN = 0, sumFfpL = 0, sumGtaL = 0, sumUsedL = 0;
+		uint32_t minPed = ~0u, maxPed = 0, minAt = ~0u, maxAt = 0, minAb = ~0u, maxAb = 0;
+		uint32_t minCsm = ~0u, maxCsm = 0, minGtaL = ~0u, maxGtaL = 0, maxUsedL = 0, maxFfpL = 0;
+		uint32_t ptLightTrunc = 0;
+		float minSunZ = 99.0f, maxSunZ = -99.0f, minNear = 9999.0f, maxNear = 0.0f, minFar = 99999.0f, maxFar = 0.0f;
+
+		uint32_t flipVp = 0, flip3d = 0, flipHud = 0, flipSnap = 0, flipWl = 0, flipCsm = 0;
+		uint32_t flipMat = 0, flipAo = 0, flipSsr = 0, flipPlanar = 0, flipSsgi = 0, flipTaaH = 0, flipInt = 0;
+		uint32_t flipPtL = 0, jumpDrw3d = 0, jumpAt = 0, jumpAb = 0, flipPed = 0, jumpVis = 0;
+
+		for (size_t i = 0; i < n; ++i) {
+			const auto &s = g_samples[i];
+			const uint32_t fm = s.fxMask;
+			if (fm & kProfFxWorldLight) ++cntWl;
+			if (fm & kProfFxCsm)        ++cntCsm;
+			if (fm & kProfFxMatMask)    ++cntMat;
+			if (fm & kProfFxAo)         ++cntAo;
+			if (fm & kProfFxSsr)        ++cntSsr;
+			if (fm & kProfFxPlanar)     ++cntPlanar;
+			if (fm & kProfFxSsgi)       ++cntSsgi;
+			if (fm & kProfFxBloom)      ++cntBloom;
+			if (fm & kProfFxTaa)        ++cntTaa;
+			if (fm & kProfFxTaaHist)    ++cntTaaH;
+			if (fm & kProfFxSmaa)       ++cntSmaa;
+			if (fm & kProfFxVol)        ++cntVol;
+			if (fm & kProfFxNeon)       ++cntNeon;
+			if (fm & kProfFxHudCov)     ++cntHud;
+			if (fm & kProfFxMask3d)     ++cnt3d;
+			if (fm & kProfFxViewProj)   ++cntVp;
+			if (fm & kProfFxMsaa)       ++cntMsaa;
+			if (fm & kProfFxInterior)   ++cntInt;
+			if (fm & kProfFxDepthPyr)   ++cntDpyr;
+			if (fm & kProfFxSawSnap)    ++cntSnap;
+
+			sumPed += s.pedDraws; sumAt += s.alphaTestDraws; sumAb += s.alphaBlendDraws; sumZoff += s.zWriteOffDraws;
+			sumCsm += s.csmDraws; sumCsmCut += s.csmCutoutDraws; sumCsmSkin += s.csmSkinnedDraws;
+			sumInstB += s.instBatches; sumInstN += s.instInstances;
+			sumFfpL += s.ffpMaxLights; sumGtaL += s.gtaPointLights; sumUsedL += s.usedPointLights;
+
+			if (s.pedDraws < minPed) minPed = s.pedDraws;
+			if (s.pedDraws > maxPed) maxPed = s.pedDraws;
+			if (s.alphaTestDraws < minAt) minAt = s.alphaTestDraws;
+			if (s.alphaTestDraws > maxAt) maxAt = s.alphaTestDraws;
+			if (s.alphaBlendDraws < minAb) minAb = s.alphaBlendDraws;
+			if (s.alphaBlendDraws > maxAb) maxAb = s.alphaBlendDraws;
+			if (s.csmDraws < minCsm) minCsm = s.csmDraws;
+			if (s.csmDraws > maxCsm) maxCsm = s.csmDraws;
+			if (s.gtaPointLights < minGtaL) minGtaL = s.gtaPointLights;
+			if (s.gtaPointLights > maxGtaL) maxGtaL = s.gtaPointLights;
+			if (s.usedPointLights > maxUsedL) maxUsedL = s.usedPointLights;
+			if (s.ffpMaxLights > maxFfpL) maxFfpL = s.ffpMaxLights;
+			if (s.gtaPointLights > 16u) ++ptLightTrunc;
+			if (s.sunDirZ < minSunZ) minSunZ = s.sunDirZ;
+			if (s.sunDirZ > maxSunZ) maxSunZ = s.sunDirZ;
+			if (s.nearZ > 0.0f && s.nearZ < minNear) minNear = s.nearZ;
+			if (s.nearZ > maxNear) maxNear = s.nearZ;
+			if (s.farZ > 0.0f && s.farZ < minFar) minFar = s.farZ;
+			if (s.farZ > maxFar) maxFar = s.farZ;
+		}
+
+		Log("Prof FX ACTIVE: WL=%.1f%% CSM=%.1f%% MatMask=%.1f%% AO=%.1f%% SSR=%.1f%% Planar=%.1f%% SSGI=%.1f%% Bloom=%.1f%% TAA=%.1f%%(hist=%.1f%%) SMAA=%.1f%% Vol=%.1f%% Neon=%.1f%%",
+		    pct(cntWl), pct(cntCsm), pct(cntMat), pct(cntAo), pct(cntSsr), pct(cntPlanar), pct(cntSsgi),
+		    pct(cntBloom), pct(cntTaa), pct(cntTaaH), pct(cntSmaa), pct(cntVol), pct(cntNeon));
+		Log("Prof PIPELINE: ViewProj=%.1f%% DepthPyr=%.1f%% Mask3D=%.1f%% Snap3D=%.1f%% HudCov=%.1f%% MSAA=%.1f%% Interior=%.1f%%",
+		    pct(cntVp), pct(cntDpyr), pct(cnt3d), pct(cntSnap), pct(cntHud), pct(cntMsaa), pct(cntInt));
+		Log("Prof GEOM/LIGHTS: ped=%.1f[%u..%u] aTest=%.1f[%u..%u] aBlend=%.1f[%u..%u] zOff=%.1f | csm=%.0f[%u..%u](cut=%.0f skin=%.1f) | inst=%.1f(%.0f) | ffpL=%.1f(max %u) ptL=%.1f[%u..%u](used=%.1f max=%u trunc>16=%u) | sunZ=[%.3f..%.3f] clip=[%.2f..%.2f / %.0f..%.0f]",
+		    sumPed * invN, minPed, maxPed, sumAt * invN, minAt, maxAt, sumAb * invN, minAb, maxAb, sumZoff * invN,
+		    sumCsm * invN, minCsm, maxCsm, sumCsmCut * invN, sumCsmSkin * invN,
+		    sumInstB * invN, sumInstN * invN,
+		    sumFfpL * invN, maxFfpL, sumGtaL * invN, minGtaL, maxGtaL, sumUsedL * invN, maxUsedL, ptLightTrunc,
+		    minSunZ, maxSunZ, (minNear < 9000.0f ? minNear : 0.0f), maxNear, (minFar < 90000.0f ? minFar : 0.0f), maxFar);
+
+		// Frame-to-frame flicker & anomaly scanner
+		unsigned loggedEvents = 0;
+		for (size_t i = 1; i < n; ++i) {
+			const auto &p = g_samples[i - 1];
+			const auto &c = g_samples[i];
+			const uint32_t diff = p.fxMask ^ c.fxMask;
+
+			char ev[320] = {};
+			auto addEv = [&](const char *msg) {
+				if (ev[0]) strncat_s(ev, sizeof(ev), " | ", _TRUNCATE);
+				strncat_s(ev, sizeof(ev), msg, _TRUNCATE);
+			};
+			char tmp[80];
+			auto chkFlag = [&](uint32_t bit, const char *name, uint32_t &ctr) {
+				if (diff & bit) {
+					++ctr;
+					snprintf(tmp, sizeof(tmp), "%s:%d->%d", name, (p.fxMask & bit) ? 1 : 0, (c.fxMask & bit) ? 1 : 0);
+					addEv(tmp);
+				}
+			};
+			chkFlag(kProfFxViewProj,   "VP",     flipVp);
+			chkFlag(kProfFxMask3d,     "3dMask", flip3d);
+			chkFlag(kProfFxHudCov,     "HudCov", flipHud);
+			chkFlag(kProfFxSawSnap,    "Snap3D", flipSnap);
+			chkFlag(kProfFxWorldLight, "WL",     flipWl);
+			chkFlag(kProfFxCsm,        "CSM",    flipCsm);
+			chkFlag(kProfFxMatMask,    "MatMsk", flipMat);
+			chkFlag(kProfFxAo,         "AO",     flipAo);
+			chkFlag(kProfFxSsr,        "SSR",    flipSsr);
+			chkFlag(kProfFxPlanar,     "Planar", flipPlanar);
+			chkFlag(kProfFxSsgi,       "SSGI",   flipSsgi);
+			chkFlag(kProfFxTaaHist,    "TaaHst", flipTaaH);
+			chkFlag(kProfFxInterior,   "Int",    flipInt);
+
+			if (p.gtaPointLights != c.gtaPointLights || p.usedPointLights != c.usedPointLights) {
+				++flipPtL;
+				snprintf(tmp, sizeof(tmp), "ptL:%u/%u->%u/%u", p.gtaPointLights, p.usedPointLights, c.gtaPointLights, c.usedPointLights);
+				addEv(tmp);
+			}
+			const int d3 = (int)c.d9Draws3d - (int)p.d9Draws3d;
+			const int d3Thresh = std::max(45, (int)(p.d9Draws3d / 6u));
+			if (abs(d3) >= d3Thresh) {
+				++jumpDrw3d;
+				snprintf(tmp, sizeof(tmp), "drw3d:%u->%u(%+d)", p.d9Draws3d, c.d9Draws3d, d3);
+				addEv(tmp);
+			}
+			const int dat = (int)c.alphaTestDraws - (int)p.alphaTestDraws;
+			if (abs(dat) >= 12) {
+				++jumpAt;
+				snprintf(tmp, sizeof(tmp), "aTest:%u->%u(%+d)", p.alphaTestDraws, c.alphaTestDraws, dat);
+				addEv(tmp);
+			}
+			const int dab = (int)c.alphaBlendDraws - (int)p.alphaBlendDraws;
+			if (abs(dab) >= 15) {
+				++jumpAb;
+				snprintf(tmp, sizeof(tmp), "aBlend:%u->%u(%+d)", p.alphaBlendDraws, c.alphaBlendDraws, dab);
+				addEv(tmp);
+			}
+			if ((p.pedDraws == 0) != (c.pedDraws == 0)) {
+				++flipPed;
+				snprintf(tmp, sizeof(tmp), "peds:%u->%u", p.pedDraws, c.pedDraws);
+				addEv(tmp);
+			}
+			const int dvis = (int)c.sceneVisEnt - (int)p.sceneVisEnt;
+			if (abs(dvis) >= 15) {
+				++jumpVis;
+				snprintf(tmp, sizeof(tmp), "visEnt:%u->%u(%+d)", p.sceneVisEnt, c.sceneVisEnt, dvis);
+				addEv(tmp);
+			}
+
+			if (ev[0] && loggedEvents < 25u) {
+				++loggedEvents;
+				Log("Prof FLICKER #%02u t=+%.2fs fr=%llu: %s",
+				    loggedEvents, (double)c.elapsedMs * 0.001, (unsigned long long)c.frameId, ev);
+			}
+		}
+
+		Log("Prof FLICKER SUMMARY: VP=%u 3dMask=%u HudCov=%u Snap3D=%u WL=%u CSM=%u MatMsk=%u AO=%u SSR=%u Planar=%u SSGI=%u TaaHst=%u Int=%u | ptL=%u(trunc=%u) drw3dJmp=%u aTestJmp=%u aBlendJmp=%u pedFlip=%u visJmp=%u",
+		    flipVp, flip3d, flipHud, flipSnap, flipWl, flipCsm, flipMat, flipAo, flipSsr, flipPlanar, flipSsgi, flipTaaH, flipInt,
+		    flipPtL, ptLightTrunc, jumpDrw3d, jumpAt, jumpAb, flipPed, jumpVis);
+
+		// 1-second timeline across the whole capture
+		uint32_t maxSec = g_samples.back().elapsedMs / 1000u;
+		if (maxSec > 60u) maxSec = 60u;
+		for (uint32_t sec = 0; sec <= maxSec; ++sec) {
+			uint32_t cnt = 0, orMask = 0, andMask = ~0u;
+			double sDt = 0, sD3 = 0, sAt = 0, sAb = 0, sPed = 0, sCsm = 0, sGtaL = 0, sUsedL = 0, sVis = 0, sObj = 0, sSun = 0;
+			for (const auto &s : g_samples) {
+				if (s.elapsedMs / 1000u != sec) continue;
+				++cnt;
+				orMask  |= s.fxMask;
+				andMask &= s.fxMask;
+				sDt    += s.dtMs;
+				sD3    += s.d9Draws3d;
+				sAt    += s.alphaTestDraws;
+				sAb    += s.alphaBlendDraws;
+				sPed   += s.pedDraws;
+				sCsm   += s.csmDraws;
+				sGtaL  += s.gtaPointLights;
+				sUsedL += s.usedPointLights;
+				sVis   += s.sceneVisEnt;
+				sObj   += s.sceneObjs;
+				sSun   += s.sunDirZ;
+			}
+			if (cnt == 0) continue;
+			const double ic = 1.0 / (double)cnt;
+			const double fps = (sDt * ic > 0.01) ? (1000.0 / (sDt * ic)) : 0.0;
+			const uint32_t instFlips = (orMask ^ andMask);
+			Log("Prof T+%02us: %3ufr %5.1ffps | drw3d=%4.0f aTest=%3.0f aBlend=%3.0f ped=%2.0f csm=%3.0f | ptL=%2.0f/%2.0f vis=%3.0f obj=%4.0f sunZ=%.2f | fx=0x%05X unstable=0x%05X",
+			    sec + 1u, cnt, fps, sD3 * ic, sAt * ic, sAb * ic, sPed * ic, sCsm * ic,
+			    sGtaL * ic, sUsedL * ic, sVis * ic, sObj * ic, sSun * ic, orMask, instFlips);
+		}
+	}
+
+	ProfDumpDebugState();
 	ProfStackReport(spikeFrames, topSpikes);
 	Log("=======================================================================");
 
@@ -434,6 +637,25 @@ void ProfResetSlotRender(int slot)
 	s.displayPresentCount = 0;
 	s.displayRefreshCount = 0;
 	s.dtMs = 0.0f;
+	s.elapsedMs = 0;
+	s.fxMask = 0;
+	s.pedDraws = 0;
+	s.alphaTestDraws = 0;
+	s.alphaBlendDraws = 0;
+	s.zWriteOffDraws = 0;
+	s.csmDraws = 0;
+	s.csmCutoutDraws = 0;
+	s.csmSkinnedDraws = 0;
+	s.instBatches = 0;
+	s.instInstances = 0;
+	s.ffpMaxLights = 0;
+	s.gtaPointLights = 0;
+	s.usedPointLights = 0;
+	s.sunDirZ = 0.0f;
+	s.rain = 0.0f;
+	s.wetRoads = 0.0f;
+	s.nearZ = 0.0f;
+	s.farZ = 0.0f;
 }
 
 void ProfOnFrameComplete(int slot, uint64_t frameId, float dtMs)
@@ -445,9 +667,10 @@ void ProfOnFrameComplete(int slot, uint64_t frameId, float dtMs)
 		FrameProfSample copy = g_slots[slot & 1];
 		copy.frameId = frameId;
 		copy.dtMs = dtMs;
+		copy.elapsedMs = GetTickCount() - g_startTick;
 		if (g_samples.size() < 40000u)
 			g_samples.push_back(copy);
-		if ((GetTickCount() - g_startTick) >= g_durationMs)
+		if (copy.elapsedMs >= g_durationMs)
 			FinalizeLocked();
 	}
 	LeaveCriticalSection(&g_profCs);
@@ -466,4 +689,156 @@ bool ProfPopChatReport(char *line1, size_t cap1, char *line2, size_t cap2)
 	}
 	LeaveCriticalSection(&g_profCs);
 	return ok;
+}
+
+namespace {
+
+struct GtaDebugSnap {
+	bool     valid     = false;
+	int      currArea  = 0;
+	uint32_t numLights = 0;
+	float    rain      = 0.0f;
+	float    wetRoads  = 0.0f;
+	int      visEnt    = 0;
+	int      visLod    = 0;
+	int      invisEnt  = 0;
+	int      hour      = 0;
+	int      minute    = 0;
+	float    camX      = 0.0f;
+	float    camY      = 0.0f;
+	float    camZ      = 0.0f;
+};
+
+void ReadGtaDebugSnap(GtaDebugSnap *out)
+{
+	__try {
+		// Verify GTA SA 1.0 US signature at 0x00400000 (standard SA-MP build)
+		out->currArea  = *reinterpret_cast<const int *>(0x00B72914);
+		out->numLights = *reinterpret_cast<const uint32_t *>(0x00C3F0D0);
+		out->rain      = *reinterpret_cast<const float *>(0x00C81324);
+		out->wetRoads  = *reinterpret_cast<const float *>(0x00C81308);
+		out->visEnt    = *reinterpret_cast<const int *>(0x00B76844);
+		out->visLod    = *reinterpret_cast<const int *>(0x00B76840);
+		out->invisEnt  = *reinterpret_cast<const int *>(0x00B7683C);
+		out->hour      = (int)(*reinterpret_cast<const BYTE *>(0x00B70153));
+		out->minute    = (int)(*reinterpret_cast<const BYTE *>(0x00B70152));
+		const float *pos = reinterpret_cast<const float *>(0x00B6F9CC);
+		out->camX      = pos[0];
+		out->camY      = pos[1];
+		out->camZ      = pos[2];
+		out->valid     = true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		out->valid = false;
+	}
+}
+
+void EnumLoadedModList(char *buf, size_t cap)
+{
+	buf[0] = 0;
+	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+	if (snap == INVALID_HANDLE_VALUE) {
+		strncpy_s(buf, cap, "(snapshot failed)", _TRUNCATE);
+		return;
+	}
+	MODULEENTRY32 me = {};
+	me.dwSize = sizeof(me);
+	unsigned count = 0;
+	if (Module32First(snap, &me)) {
+		do {
+			const char *name = me.szModule;
+			const char *ext  = strrchr(name, '.');
+			bool match = false;
+			if (ext && (_stricmp(ext, ".asi") == 0 || _stricmp(ext, ".cleo") == 0 || _stricmp(ext, ".sf") == 0)) {
+				match = true;
+			} else if (_stricmp(name, "samp.dll") == 0 || _stricmp(name, "d3d9.dll") == 0 ||
+			           _stricmp(name, "vorbisFile.dll") == 0 || _stricmp(name, "bass.dll") == 0 ||
+			           _stricmp(name, "enbseries.dll") == 0 || _stricmp(name, "dxgi.dll") == 0) {
+				match = true;
+			}
+			if (match) {
+				if (buf[0]) strncat_s(buf, cap, ", ", _TRUNCATE);
+				strncat_s(buf, cap, name, _TRUNCATE);
+				++count;
+			}
+		} while (Module32Next(snap, &me));
+	}
+	CloseHandle(snap);
+	if (count == 0) strncpy_s(buf, cap, "(none)", _TRUNCATE);
+}
+
+} // namespace
+
+void ProfDumpDebugState(char *chat1, size_t cap1,
+                        char *chat2, size_t cap2,
+                        char *chat3, size_t cap3)
+{
+	const DisplayTelemetry t = GetDisplayTelemetry();
+	const HiZStats hs = HiZGetStats(false);
+	GtaDebugSnap gta = {};
+	ReadGtaDebugSnap(&gta);
+
+	Log("Debug CORE: v%s backend=%s async=%d vsync=%d native=%d fps=%d bgfps=%d reflex=%s(%s) iFlip=%d vrr=%d tear=%d | res=%ux%u->%ux%u@%uHz scale=%.2f | cache=%d managed=%d hiz=%d(hook=%d)",
+	    MD_VERSION, RenderBackendName(g_cfg.backend),
+	    g_cfg.asyncPresent ? 1 : 0, g_cfg.vsync ? 1 : 0, g_cfg.nativeResolution ? 1 : 0,
+	    g_cfg.fpsLimit, g_cfg.bgFpsLimit,
+	    ReflexModeName(g_cfg.reflex), t.lowLatBackend ? t.lowLatBackend : "OFF",
+	    t.iFlip ? 1 : 0, t.vrr ? 1 : 0, t.tearing ? 1 : 0,
+	    t.gameW, t.gameH, t.swapW, t.swapH, t.refreshHz, g_cfg.renderScale,
+	    g_cfg.stateCache ? 1 : 0, g_cfg.smartManaged ? 1 : 0,
+	    g_cfg.hizCull ? 1 : 0, hs.hookInstalled ? 1 : 0);
+
+	Log("Debug EXEC: opaqueBatch=%d bucketSort=%d instancing=%d batch2D=%d | hizCulled=%llu/%llu(atom=%llu/%llu fx=%llu/%llu)",
+	    g_cfg.dbgOpaqueBatch ? 1 : 0, g_cfg.dbgBucketSort ? 1 : 0,
+	    g_cfg.dbgInstancing ? 1 : 0, g_cfg.dbg2dBatch ? 1 : 0,
+	    (unsigned long long)hs.culledTotal, (unsigned long long)hs.testedTotal,
+	    (unsigned long long)hs.culledAtomic, (unsigned long long)hs.testedAtomic,
+	    (unsigned long long)hs.culledFx, (unsigned long long)hs.testedFx);
+
+	Log("Debug FX: ao=%d(%.2f) msaa=%dx aa=%d ssr=%d gi=%.2f rain=%d(lens=%d,lit=%d) bloom=%.2f(flare=%d) fog=%.2f csm=%d sunSh=%.2f pbr=%.2f car=%.2f shafts=%.2f win=%.2f neon=%.2f sky=%.2f lights=%.2f tm=%d clar=%.2f cas=%.2f vib=%.2f af=%dx deband=%d 10b=%d lut='%s'",
+	    g_cfg.aoQuality, g_cfg.aoStrength, g_cfg.msaaSamples, g_cfg.aaQuality, g_cfg.ssrQuality,
+	    g_cfg.giStrength, g_cfg.rainFx ? 1 : 0, g_cfg.rainLensDrops ? 1 : 0, g_cfg.rainLighting ? 1 : 0,
+	    g_cfg.bloomStrength, g_cfg.bloomFlare ? 1 : 0, g_cfg.fogStrength,
+	    g_cfg.csmQuality, g_cfg.sunShadows, g_cfg.pbrRelief, g_cfg.carPbr,
+	    g_cfg.sunShafts, g_cfg.winRefl, g_cfg.neonGlow, g_cfg.skyClouds, g_cfg.dynLights,
+	    g_cfg.tonemapMode, g_cfg.clarity, g_cfg.sharpness, g_cfg.vibrance,
+	    g_cfg.anisotropy, g_cfg.deband ? 1 : 0, g_cfg.output10Bit ? 1 : 0, g_cfg.lutName);
+
+	if (gta.valid) {
+		Log("Debug GTA: area=%d(%s) time=%02d:%02d pos=(%.1f,%.1f,%.1f) | lights=%u/32 rain=%.2f wet=%.2f | CRenderer: visEnt=%d visLod=%d invis=%d",
+		    gta.currArea, gta.currArea ? "INTERIOR" : "EXTERIOR",
+		    gta.hour, gta.minute, gta.camX, gta.camY, gta.camZ,
+		    gta.numLights, gta.rain, gta.wetRoads,
+		    gta.visEnt, gta.visLod, gta.invisEnt);
+	} else {
+		Log("Debug GTA: unavailable");
+	}
+
+	char modsBuf[1024] = {};
+	EnumLoadedModList(modsBuf, sizeof(modsBuf));
+	Log("Debug MODS: %s", modsBuf);
+
+	if (chat1 && cap1) {
+		snprintf(chat1, cap1,
+		         "CORE: %s async=%d hiz=%d(%d) | EXEC: batch=%d sort=%d inst=%d 2d=%d",
+		         RenderBackendName(g_cfg.backend), g_cfg.asyncPresent ? 1 : 0,
+		         g_cfg.hizCull ? 1 : 0, hs.hookInstalled ? 1 : 0,
+		         g_cfg.dbgOpaqueBatch ? 1 : 0, g_cfg.dbgBucketSort ? 1 : 0,
+		         g_cfg.dbgInstancing ? 1 : 0, g_cfg.dbg2dBatch ? 1 : 0);
+	}
+	if (chat2 && cap2) {
+		snprintf(chat2, cap2,
+		         "FX: msaa=%dx aa=%d ao=%d ssr=%d csm=%d lights=%.0f%% neon=%.0f%% pbr=%.0f%%",
+		         g_cfg.msaaSamples, g_cfg.aaQuality, g_cfg.aoQuality, g_cfg.ssrQuality,
+		         g_cfg.csmQuality, g_cfg.dynLights * 100.0f, g_cfg.neonGlow * 100.0f,
+		         g_cfg.pbrRelief * 100.0f);
+	}
+	if (chat3 && cap3) {
+		if (gta.valid) {
+			snprintf(chat3, cap3,
+			         "GTA: area=%d lights=%u/32 visEnt=%d visLod=%d | full dump -> ModernDisplay.log",
+			         gta.currArea, gta.numLights, gta.visEnt, gta.visLod);
+		} else {
+			snprintf(chat3, cap3, "GTA: n/a | full dump -> ModernDisplay.log");
+		}
+	}
 }

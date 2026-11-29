@@ -263,21 +263,21 @@ public:
 		IDirect3DIndexBuffer9 *ib = nullptr;
 		uint16_t streamMask = 0;
 		struct SBStream { IDirect3DVertexBuffer9 *vb = nullptr; UINT off = 0, stride = 0; } streams[16] = {};
-		uint8_t  lightRecorded = 0;
-		D3DLIGHT9 lights[8] = {};
+		uint32_t lightRecorded = 0;
+		D3DLIGHT9 lights[32] = {};
 		bool     hasLightOn = false;
-		uint8_t  lightOnRecorded = 0;
-		uint8_t  lightOnMask = 0;
+		uint32_t lightOnRecorded = 0;
+		uint32_t lightOnMask = 0;
 	};
 	void CaptureStateBlock(StateSnapshot &sb, bool fullCapture);
 	void ApplyStateBlock(const StateSnapshot &sb);
+	inline void FlushUpBatch() { if (m_upPrimCount) FlushUpBatchSlow(); }
 
 private:
 	void InitDefaultState();
 	double ComputeTargetFps() const;
 	bool CreateGameTargets(UINT w, UINT h);
 	void ReleaseGameTargets();
-	inline void FlushUpBatch() { if (m_upPrimCount) FlushUpBatchSlow(); }
 	void FlushUpBatchSlow();
 	void RetainBoundTextures(FrameCmdBuffer &cb);
 	struct BoundTexPin {
@@ -380,8 +380,9 @@ private:
 	uint16_t                  m_boundTexMask = 0;
 	D3DMATRIX                 m_transforms[7] = {}; // 0=View,1=Proj,2..5=Tex0..3,6=World
 	D3DMATERIAL9              m_mat = {};
-	D3DLIGHT9                 m_lights[8] = {};
-	bool                      m_lightOn[8] = {};
+	D3DLIGHT9                 m_lights[32] = {};
+	bool                      m_lightOn[32] = {};
+	uint32_t                  m_lightInitMask = 0;
 	float                     m_clipPlanes[6][4] = {};
 	IDirect3DVertexShader9   *m_vs = nullptr;
 	D11VertexShader9         *m_vsNative = nullptr;
@@ -445,8 +446,8 @@ private:
 	uint16_t m_dirtyTex = 0;
 	uint8_t  m_dirtyTransform = 0;
 	bool     m_dirtyMat = true;
-	uint8_t  m_dirtyLight = 0;
-	uint8_t  m_dirtyLightEn = 0;
+	uint32_t m_dirtyLight = 0;
+	uint32_t m_dirtyLightEn = 0;
 	bool     m_dirtyVS = true;
 	bool     m_dirtyPS = true;
 	bool     m_dirtyVDecl = true;
@@ -539,6 +540,7 @@ private:
 	bool             m_hasCameraParamsThisFrame = false;
 	bool             m_hasSceneMats = false;
 	bool             m_hasSceneViewThisFrame = false;
+	bool             m_hasSceneProjThisFrame = false;
 	bool             m_hizBegunThisFrame = false;
 	D3DMATRIX        m_sceneViewMat = {};
 	D3DMATRIX        m_sceneProjMat = {};

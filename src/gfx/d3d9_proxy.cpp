@@ -770,9 +770,11 @@ public:
 			}
 
 			// Live GTA:SA dynamic point lights (CPointLights::NumLights / aLights, stride 0x30)
+			uint32_t rawNumLights = *(const uint32_t *)0x00C3F0D0;
+			if (rawNumLights > 32u) rawNumLights = 32u;
+			out.rawPointLightCount = rawNumLights;
 			if (g_cfg.dynLights > 0.001f && m_hasSceneMats) {
-				uint32_t numLights = *(const uint32_t *)0x00C3F0D0;
-				if (numLights > 32u) numLights = 32u;
+				uint32_t numLights = rawNumLights;
 				if (numLights > 0u) {
 					// Camera world position from inverse rigid view matrix: -R^T * t
 					const float *vm = &m_sceneViewMat._11;

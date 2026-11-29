@@ -478,7 +478,7 @@ private:
 
 	struct FfpVsDrawCBData {
 		float    mWorld[16];
-		float    mWVP[16];
+		float    mWV[16];
 		float    mWorldInvT0[4]; // .w carries asfloat(baseInst) for instanced draws
 		float    mWorldInvT1[4];
 		float    mWorldInvT2[4];
@@ -491,7 +491,7 @@ private:
 
 	struct FfpInstanceData {
 		float mWorld[16];
-		float mWVP[16];
+		float mWV[16];
 		float mWorldInvT0[4];
 		float mWorldInvT1[4];
 		float mWorldInvT2[4];
@@ -908,6 +908,14 @@ private:
 	// Shadowed logical D3D9 state on Render Thread
 	uint32_t     m_profCbMaps = 0;
 	uint32_t     m_profPsoCreates = 0;
+	bool         m_profActive = false;
+	uint32_t     m_profPedDraws = 0;
+	uint32_t     m_profAlphaTestDraws = 0;
+	uint32_t     m_profAlphaBlendDraws = 0;
+	uint32_t     m_profZWriteOffDraws = 0;
+	uint32_t     m_profInstBatches = 0;
+	uint32_t     m_profInstInstances = 0;
+	uint32_t     m_profFfpMaxLights = 0;
 	DWORD        m_rs[256] = {};
 	DWORD        m_tss[8][36] = {};
 	DWORD        m_ss[16][16] = {};
@@ -915,15 +923,13 @@ private:
 	ID3D11ShaderResourceView *m_texSrv[16] = {};
 	float        m_matView[16] = {};
 	float        m_matProj[16] = {};
-	float        m_matVP[16] = {};
-	bool         m_dirtyVpMat = true;
 	float        m_matWorld[16] = {};
 	bool         m_worldIsIdentity = true;
 	float        m_matTex[4][16] = {};
 	D3DMATERIAL9 m_mat = {};
-	D3DLIGHT9    m_lights[8] = {};
-	GpuLightCB   m_gpuLights[8] = {};
-	bool         m_lightOn[8] = {};
+	D3DLIGHT9    m_lights[32] = {};
+	GpuLightCB   m_gpuLights[32] = {};
+	bool         m_lightOn[32] = {};
 	D11VertexShader9 *m_vs = nullptr;
 	D11PixelShader9  *m_ps = nullptr;
 	D11VertexDecl9   *m_vdecl = nullptr;
