@@ -11,6 +11,7 @@
 #include "nvapi_reflex.h"
 #include "road_surface.h"
 #include "hiz_culler.h"
+#include "dlss_bridge.h"
 #include "../core/config.h"
 
 void ComputeDisplayViewport(UINT gameW, UINT gameH, UINT swapW, UINT swapH, ScalingMode mode,
@@ -52,16 +53,30 @@ struct FrameCameraParams {
 	WorldPointLight pointLights[16] = {};
 };
 
+struct CsmShadowData {
+	ID3D11ShaderResourceView *srv = nullptr;
+	float lightVP[2][16] = {};
+	float worldTexel[2]  = {};
+	float invRes         = 0.0f;
+	float splitDist[2]   = { 26.0f, 128.0f };
+	bool  valid          = false;
+};
+
 struct PrePresentResult {
-	bool hudCoverage    = false;
-	bool useDirectDepth = false;
-	bool hasHudDraws    = true;
+	bool          hudCoverage    = false;
+	bool          useDirectDepth = false;
+	bool          hasHudDraws    = true;
+	CsmShadowData csm            = {};
+	// Native NVIDIA DLAA Halton(2,3) jitter inputs
+	float         jitterX        = 0.0f;
+	float         jitterY        = 0.0f;
+	bool          jitterActive   = false;
 };
 
 class D3D11Presenter {
 public:
 	static constexpr int kNumSlots = 2;
-	using PrePresentFn   = PrePresentResult (*)(void *user, int slot, ID3D11DeviceContext *ctx);
+	using PrePresentFn   = PrePresentResult (*)(void *user, int slot, ID3D11DeviceContext *ctx, const FrameCameraParams &cam);
 	using RenderThreadFn = void (*)(void *user, ID3D11DeviceContext *ctx);
 
 	bool Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, bool hasLuid);
@@ -83,7 +98,8 @@ public:
 	                        ID3D11ShaderResourceView *const actorSrv[kNumSlots],
 	                        ID3D11ShaderResourceView *const hudWeightSrv[kNumSlots],
 	                        UINT gameW, UINT gameH,
-	                        ID3D11ShaderResourceView *const depthDirectSrv[kNumSlots] = nullptr);
+	                        ID3D11ShaderResourceView *const depthDirectSrv[kNumSlots] = nullptr,
+	                        ID3D11ShaderResourceView *const matMaskSrv[kNumSlots] = nullptr);
 	void UnbindSharedTextures();
 	bool ResizeSwapChain(UINT swapW, UINT swapH);
 	void UpdateSwapFormatIfChanged();
@@ -108,6 +124,7 @@ public:
 	NvReflex &Reflex() { return m_reflex; }
 	UINT SwapWidth() const { return m_swapW; }
 	UINT SwapHeight() const { return m_swapH; }
+	bool IsDlssUnavailable() const { return m_dlssBridge.IsUnavailable(); }
 
 private:
 	struct QueuedFrame {
@@ -161,9 +178,20 @@ private:
 	bool CreateWorldLightingPipeline();
 	bool EnsureWorldLightingTargets(UINT w, UINT h);
 	void ReleaseWorldLightingTargets();
-	bool RenderWorldLighting(int slot, bool use3dTex, bool skipFullOut, float sunShadowStr, float pbrStr, float skyCloudStr,
-	                         float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam,
-	                         const double *sharedInvVpD, const float *sharedCamPosW);
+	bool RenderWorldLighting(int slot, bool use3dTex, bool skipFullOut, float sunShadowStr, float pbrStr, float carPbrStr,
+	                         float winReflStr, float skyCloudStr, float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam,
+	                         const double *sharedInvVpD, const float *sharedCamPosW, const CsmShadowData *csm = nullptr);
+	bool CreateVolNeonPipeline();
+	bool EnsureVolNeonTargets(UINT w, UINT h);
+	void ReleaseVolNeonTargets();
+	bool RenderVolumetricAndNeon(int slot, float sunShaftsStr, float neonGlowStr, float compareSplitNorm,
+	                             const FrameCameraParams &cam, const double *sharedInvVpD, const float *sharedCamPosW,
+	                             const CsmShadowData *csm = nullptr);
+	bool CreateDlaaPipeline();
+	ID3D11ShaderResourceView *RunDlaa(int slot, float jitterX, float jitterY,
+	                                  bool hasAo, float aoStrength, ID3D11ShaderResourceView *ssrSrv,
+	                                  bool hasSsgi, float giStrength, const float reProj[16], bool useHist,
+	                                  bool resetHistory, float frameDeltaMs, uint64_t frameId);
 	void UpdateLutIfChanged();
 	bool CreateHiZPipeline();
 	void ReleaseHiZPipeline();
@@ -189,6 +217,7 @@ private:
 	ID3D11Texture2D          *m_shared3dTex[kNumSlots] = {};
 	ID3D11ShaderResourceView *m_shared3dSrv[kNumSlots] = {};
 	ID3D11ShaderResourceView *m_hudWeightSrv[kNumSlots] = {};
+	ID3D11ShaderResourceView *m_matMaskSrv[kNumSlots] = {};
 	ID3D11Texture2D          *m_actorTex[kNumSlots] = {};
 	ID3D11ShaderResourceView *m_actorSrv[kNumSlots] = {};
 	ID3D11Texture2D          *m_sharedDepthTex[kNumSlots] = {};
@@ -198,6 +227,16 @@ private:
 	ID3D11ShaderResourceView *m_active3dSrv = nullptr;
 	ID3D11ShaderResourceView *m_activeRaw3dSrv = nullptr;
 	ID3D11ShaderResourceView *m_activeDepthSrv = nullptr;
+	ID3D11ShaderResourceView *m_activeMatMaskSrv = nullptr;
+
+	// Hardware NVIDIA DLAA (100% native resolution Tensor-Core AI AA via x64 sidecar)
+	LUID                      m_adapterLuid = {};
+	DlssBridge                m_dlssBridge;
+	ID3D11PixelShader        *m_dlssPrepPS = nullptr;
+	ID3D11Buffer             *m_dlssPrepCB = nullptr;
+	float                     m_prevCamPosW[3] = {};
+	float                     m_prevCamFwdW[3] = {};
+	bool                      m_hasPrevCamPose = false;
 
 	// World Lighting & Atmosphere pass (Screen-Space Sun Shadows + Procedural PBR + Physical Sky/Clouds + Deferred Point Lights)
 	ID3D11PixelShader        *m_worldLightPS = nullptr;
@@ -212,6 +251,25 @@ private:
 	UINT                      m_litW = 0;
 	UINT                      m_litH = 0;
 
+	// Volumetric Sun Shafts (3D CSM God-Rays) + Night Neon Emissive Glow / Radiance Bounce
+	ID3D11PixelShader        *m_volShaftsPS = nullptr;
+	ID3D11PixelShader        *m_volBlurPS = nullptr;
+	ID3D11PixelShader        *m_neonExtractPS = nullptr;
+	ID3D11PixelShader        *m_neonBlurPS = nullptr;
+	ID3D11PixelShader        *m_volCompositePS = nullptr;
+	ID3D11Buffer             *m_volNeonCB = nullptr;
+	ID3D11Texture2D          *m_volTex[2] = {};
+	ID3D11RenderTargetView   *m_volRtv[2] = {};
+	ID3D11ShaderResourceView *m_volSrv[2] = {};
+	ID3D11Texture2D          *m_neonTex[2] = {};
+	ID3D11RenderTargetView   *m_neonRtv[2] = {};
+	ID3D11ShaderResourceView *m_neonSrv[2] = {};
+	ID3D11Texture2D          *m_volOut3dTex = nullptr;
+	ID3D11RenderTargetView   *m_volOut3dRtv = nullptr;
+	ID3D11ShaderResourceView *m_volOut3dSrv = nullptr;
+	UINT                      m_volW = 0;
+	UINT                      m_volH = 0;
+
 	// Post-processing pipeline (Catmull-Rom SSAA + XeGTAO + 3D-Aware CAS + 3D LUT + Deband + Vibrance + Gamma LUT)
 	ID3D11VertexShader       *m_blitVS = nullptr;
 	ID3D11PixelShader        *m_simpleBlitPS = nullptr;
@@ -224,6 +282,7 @@ private:
 	ID3D11SamplerState       *m_smpLinear = nullptr;
 	ID3D11SamplerState       *m_smpPoint = nullptr;
 	ID3D11SamplerState       *m_smpPointMipLin = nullptr;
+	ID3D11SamplerState       *m_smpShadowCmp = nullptr;
 	ID3D11RasterizerState    *m_rsNoCull = nullptr;
 	ID3D11BlendState         *m_bsOpaque = nullptr;
 	ID3D11BlendState         *m_bsAlpha = nullptr;

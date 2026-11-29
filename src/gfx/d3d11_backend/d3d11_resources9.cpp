@@ -609,6 +609,7 @@ void D11Surface9::EnsureCpuBuf()
 HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CONST RECT *pRect, DWORD Flags)
 {
 	if (!pLockedRect) return D3DERR_INVALIDCALL;
+	D3D11Device9::ApiLockGuard apiLock(m_dev);
 	const bool hadCpuBuf = !m_cpuBuf.empty();
 	// Surfaces updated incrementally (sub-rect locks, D3DLOCK_NO_DIRTY_UPDATE like ID3DXFont glyph atlases,
 	// or any surface re-locked after its initial upload) keep their CPU shadow resident for zero-stall updates.
@@ -701,25 +702,30 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 	return S_OK;
 }
 
-// Reusable uninitialized scratch buffer for UnlockRect packing/conversion on the game thread
-// (avoids per-UnlockRect heap malloc + zero-fill + free spikes during SA-MP font/texture bursts).
+// Reusable per-thread uninitialized scratch buffer for UnlockRect packing/conversion
+// (avoids per-UnlockRect heap malloc + zero-fill + free spikes AND is 100% thread-safe across CEF/loader threads).
 static uint8_t *GetUnlockScratch(size_t needBytes)
 {
-	static uint8_t *s_buf = nullptr;
-	static size_t   s_cap = 0;
-	if (needBytes > s_cap) {
-		size_t newCap = s_cap ? s_cap : (256u * 1024u);
+	struct ThreadUnlockScratch {
+		uint8_t *buf = nullptr;
+		size_t   cap = 0;
+		~ThreadUnlockScratch() { free(buf); }
+	};
+	thread_local ThreadUnlockScratch tl_scratch;
+	if (needBytes > tl_scratch.cap) {
+		size_t newCap = tl_scratch.cap ? tl_scratch.cap : (256u * 1024u);
 		while (newCap < needBytes) newCap *= 2u;
-		uint8_t *p = (uint8_t *)realloc(s_buf, newCap);
+		uint8_t *p = (uint8_t *)realloc(tl_scratch.buf, newCap);
 		if (!p) return nullptr;
-		s_buf = p;
-		s_cap = newCap;
+		tl_scratch.buf = p;
+		tl_scratch.cap = newCap;
 	}
-	return s_buf;
+	return tl_scratch.buf;
 }
 
 HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 {
+	D3D11Device9::ApiLockGuard apiLock(m_dev);
 	if (!m_isLocked) return S_OK;
 	m_isLocked = false;
 	uint8_t *borrowed = m_borrowedBuf;
@@ -1041,6 +1047,8 @@ void STDMETHODCALLTYPE D11Texture9::GenerateMipSubLevels()
 D11Surface9 *D11Texture9::Surface(UINT level)
 {
 	if (level >= m_levels) return nullptr;
+	if (m_surfaces[level]) return m_surfaces[level];
+	D3D11Device9::ApiLockGuard apiLock(m_dev);
 	if (!m_surfaces[level]) {
 		UINT mw = m_w >> level; if (mw == 0) mw = 1;
 		UINT mh = m_h >> level; if (mh == 0) mh = 1;
@@ -1185,6 +1193,7 @@ HRESULT STDMETHODCALLTYPE D11CubeTexture9::GetCubeMapSurface(D3DCUBEMAP_FACES Fa
 	const UINT face = (UINT)FaceType;
 	if (!ppCubeMapSurface || face >= 6 || Level >= m_levels) return D3DERR_INVALIDCALL;
 	const size_t idx = (size_t)face * m_levels + Level;
+	D3D11Device9::ApiLockGuard apiLock(m_dev);
 	if (!m_surfaces[idx]) {
 		UINT e = m_edge >> Level; if (e == 0) e = 1;
 		D3DSURFACE_DESC sd = {};
@@ -1607,6 +1616,7 @@ uint32_t D11VertexDecl9::ComputeUbyte4Mask(const std::vector<D3D9VsInputDecl> &v
 {
 	uint32_t mask = 0;
 	for (const auto &vi : vsInputs) {
+		if (vi.vReg >= 16) continue;
 		for (const auto &e : m_elems) {
 			BYTE u = (e.Usage == D3DDECLUSAGE_POSITIONT) ? D3DDECLUSAGE_POSITION : e.Usage;
 			if (u == vi.usage && e.UsageIndex == vi.usageIndex) {

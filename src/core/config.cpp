@@ -55,6 +55,11 @@ const char *RenderBackendName(RenderBackend b)
 	return (b == RenderBackend::D3D11) ? "d3d11" : "d3d9";
 }
 
+const char *DlssModeName(int m)
+{
+	return (m == 1) ? "dlaa" : "off";
+}
+
 void FormatFpsLimit(int v, char *buf, size_t cap)
 {
 	if (v < 0)      snprintf(buf, cap, "auto");
@@ -290,6 +295,14 @@ void ConfigSave()
 			"; In-game: /md fog <0..100> (or /md fog 0.25)\n"
 			"fog=%.2f\n\n"
 
+			"; Real 2-Cascade Sun Shadow Maps (CSM, rendered on D3D11 Render Thread, 0%% game CPU, auto-off in interiors/night).\n"
+			"; Casts real dynamic shadows from buildings, palm trees, cars, streetlamps, and peds across the world.\n"
+			"; In-game: /md csm <0|1|2|off|med|high>\n"
+			";   0 - off\n"
+			";   1 - Medium (1024x1024 2-cascade CSM)\n"
+			";   2 - High (2048x2048 2-cascade CSM, crispest shadows)\n"
+			"csm_shadows=%d\n\n"
+
 			"; Screen-Space Sun Contact Shadows (~0.12 ms GPU, 0%% CPU, auto-off in interiors/night).\n"
 			"; Casts sharp sun shadows from cars, peds, poles, and buildings using the Z-buffer.\n"
 			"; In-game: /md sss <0..100> (or /md shadows 0.75)\n"
@@ -299,6 +312,23 @@ void ConfigSave()
 			"; Gives asphalt, brick, and vehicles physical sunlight response without replacing textures.\n"
 			"; In-game: /md pbr <0..100> (or /md pbr 0.65)\n"
 			"pbr_relief=%.2f\n\n"
+
+			"; True Dual-Lobe PBR Car Paint Clearcoat + World-Space SSR on vehicle bodies (0%% CPU, pixel-exact vehicle mask).\n"
+			"; Gives hoods, roofs, and doors real sky, building, and headlight clearcoat reflections while leaving tires matte.\n"
+			"; In-game: /md carpbr <0..100> (or /md carpbr 0.85)\n"
+			"car_pbr=%.2f\n\n"
+
+			"; Volumetric Sun Shafts / 3D God-Rays + Atmospheric Haze (CSM-occluded, half-res bilateral, auto-off in interiors/night).\n"
+			"; In-game: /md shafts <0..100> (or /md godrays 0.70)\n"
+			"sun_shafts=%.2f\n\n"
+
+			"; Building Window Glass Reflections (catches real sky, clouds, and sunset gold on skyscraper & shopfront windows).\n"
+			"; In-game: /md windows <0..100> (or /md winrefl 0.70)\n"
+			"window_refl=%.2f\n\n"
+
+			"; Night Neon Emissive Glow & Local Colored Radiance Bounce (3D-only, lights up wet roads, sidewalks, and cars at night).\n"
+			"; In-game: /md neon <0..100> (or /md neon 0.75)\n"
+			"neon_glow=%.2f\n\n"
 
 			"; Photographic cloud layers lit by the time of day and weather (outdoors only).\n"
 			"; Respects live GTA SA timecycle, weather, and night skies.\n"
@@ -368,12 +398,17 @@ void ConfigSave()
 			"; Empty or off - disabled.\n"
 			"lut=%s\n\n"
 
-			"; Internal SSAA supersampling (1.25x-2.0x render + crisp Catmull-Rom downscale on D3D11).\n"
-			"; Cleans up fences, wires, and foliage where MSAA fails, and works alongside XeGTAO.\n"
+			"; Hardware NVIDIA DLAA (100%% native resolution Tensor-Core AI Anti-Aliasing, Preset K Transformer on RTX).\n"
+			"; Smooths ONLY the 3D world while keeping SA-MP chat, nametags, radar, and dialogs at 100%% native resolution.\n"
+			"; In-game: /md dlss <off|dlaa>  (or /md dlaa [on|off])\n"
+			";   off  - disabled (default)\n"
+			";   dlaa - 100%% native resolution Tensor-Core AI Anti-Aliasing (Preset K Transformer)\n"
+			"dlss=%s\n\n"
+
+			"; Internal SSAA supersampling scale (1.00 = native, 1.25..2.00 = SSAA + Catmull-Rom downscale).\n"
 			"; In-game: /md ssaa <1.0-2.0>\n"
-			";   1.00       - native resolution (default, max FPS)\n"
-			";   1.25..1.50 - clarity sweet spot (1440p on a 1080p display)\n"
-			";   2.00       - 4K SSAA (maximum quality)\n"
+			";   1.00       - native resolution (default)\n"
+			";   1.25..2.00 - SSAA supersampling + Catmull-Rom downscale (maximum crispness)\n"
 			"render_scale=%.2f\n\n"
 
 			"; Hardware game brightness LUT (fixes GTA SA's in-game Brightness slider).\n"
@@ -437,8 +472,13 @@ void ConfigSave()
 			g_cfg.bloomStrength,
 			g_cfg.bloomFlare ? 1 : 0,
 			g_cfg.fogStrength,
+			g_cfg.csmQuality,
 			g_cfg.sunShadows,
 			g_cfg.pbrRelief,
+			g_cfg.carPbr,
+			g_cfg.sunShafts,
+			g_cfg.winRefl,
+			g_cfg.neonGlow,
 			g_cfg.skyClouds, g_cfg.brightness,
 			g_cfg.dynLights,
 			g_cfg.tonemapMode,
@@ -450,6 +490,7 @@ void ConfigSave()
 			g_cfg.deband ? 1 : 0,
 			g_cfg.output10Bit ? 1 : 0,
 			g_cfg.lutName[0] ? g_cfg.lutName : "",
+			DlssModeName(g_cfg.dlssMode),
 			g_cfg.renderScale,
 			g_cfg.gammaLut ? 1 : 0,
 			ScalingModeName(g_cfg.scaling),
@@ -612,6 +653,14 @@ void ConfigSave()
 		"; Команда в игре: /md fog <0..100> (или /md fog 0.25)\n"
 		"fog=%.2f\n\n"
 
+		"; Настоящие каскадные тени от солнца CSM (2 каскада на потоке рендера D3D11, 0%% CPU игры, авто-выкл в интерьерах/ночью).\n"
+		"; Отбрасывают реальные тени от зданий, пальм, машин, столбов и персонажей по всему городу.\n"
+		"; Команда в игре: /md csm <0|1|2|off|med|high>\n"
+		";   0 — выключены\n"
+		";   1 — Medium (1024x1024, 2 каскада)\n"
+		";   2 — High (2048x2048, 2 каскада, максимальная чёткость)\n"
+		"csm_shadows=%d\n\n"
+
 		"; Экранные солнечные тени Screen-Space Sun Shadows (~0.12 мс GPU, 0%% CPU, авто-выкл в интерьерах и ночью).\n"
 		"; Рисует чёткие контактные тени от машин, персонажей, столбов и зданий по Z-буферу.\n"
 		"; Команда в игре: /md sss <0..100> (или /md shadows 0.75)\n"
@@ -621,6 +670,23 @@ void ConfigSave()
 		"; Асфальт, кирпич и кузова машин физически реагируют на солнце и фары без замены текстур.\n"
 		"; Команда в игре: /md pbr <0..100> (или /md pbr 0.65)\n"
 		"pbr_relief=%.2f\n\n"
+
+		"; Настоящий двухслойный PBR лак кузовов машин + World-Space SSR отражения на автомобилях (0%% CPU, точная маска кузова).\n"
+		"; Капоты, крыши и двери отражают небо, здания, пальмы и фары, оставляя шины матовыми.\n"
+		"; Команда в игре: /md carpbr <0..100> (или /md carpbr 0.85)\n"
+		"car_pbr=%.2f\n\n"
+
+		"; Объёмные лучи солнца (3D God-Rays по карте теней CSM + атмосферная дымка, авто-выкл в интерьерах/ночью).\n"
+		"; Команда в игре: /md shafts <0..100> (или /md godrays 0.70)\n"
+		"sun_shafts=%.2f\n\n"
+
+		"; Отражения в стёклах окон зданий (небоскрёбы и витрины ловят живое небо, облака и золотой закат).\n"
+		"; Команда в игре: /md windows <0..100> (или /md winrefl 0.70)\n"
+		"window_refl=%.2f\n\n"
+
+		"; Ночное неоновое свечение и локальный цветной отсвет (только 3D: вывески и фонари подсвечивают мокрый асфальт и машины).\n"
+		"; Команда в игре: /md neon <0..100> (или /md neon 0.75)\n"
+		"neon_glow=%.2f\n\n"
 
 		"; Панорамы облаков с освещением по времени суток и погоде (только на улице).\n"
 		"; Подстраивается под живой таймцикл, погоду и ночное небо GTA SA.\n"
@@ -690,12 +756,17 @@ void ConfigSave()
 		"; Пустое значение или off — выключено.\n"
 		"lut=%s\n\n"
 
-		"; Суперсэмплинг SSAA (внутренний рендер 1.25x-2.0x + чёткий Catmull-Rom даунскейл на D3D11).\n"
-		"; Убирает лесенки даже на заборах, проводах и листве (где MSAA бессилен) и работает вместе с XeGTAO.\n"
+		"; Аппаратный NVIDIA DLAA (нейросетевое сглаживание в 100%% родном разрешении на Tensor Cores RTX, Preset K).\n"
+		"; Сглаживает ТОЛЬКО 3D-мир, оставляя чат SA-MP, ники, радар и диалоги в 100%% нативном разрешении.\n"
+		"; Команда в игре: /md dlss <off|dlaa>  (или /md dlaa [on|off])\n"
+		";   off  — выключен (по умолчанию)\n"
+		";   dlaa — 100%% родное разрешение + нейросетевое сглаживание (Preset K Transformer)\n"
+		"dlss=%s\n\n"
+
+		"; Внутренний SSAA суперсэмплинг (1.00 = родное разрешение, 1.25..2.00 = SSAA + Catmull-Rom даунскейл).\n"
 		"; Команда в игре: /md ssaa <1.0-2.0>\n"
-		";   1.00       — родное разрешение (по умолчанию, максимум FPS)\n"
-		";   1.25..1.50 — золотая середина чёткости (1440p на 1080p мониторе)\n"
-		";   2.00       — 4K SSAA (максимальное качество)\n"
+		";   1.00       — родное разрешение (по умолчанию)\n"
+		";   1.25..2.00 — суперсэмплинг SSAA + Catmull-Rom даунскейл (максимум чёткости)\n"
 		"render_scale=%.2f\n\n"
 
 		"; Аппаратный LUT яркости игры (чинит ползунок «Яркость» в настройках GTA SA).\n"
@@ -759,8 +830,13 @@ void ConfigSave()
 		g_cfg.bloomStrength,
 		g_cfg.bloomFlare ? 1 : 0,
 		g_cfg.fogStrength,
+		g_cfg.csmQuality,
 		g_cfg.sunShadows,
 		g_cfg.pbrRelief,
+		g_cfg.carPbr,
+		g_cfg.sunShafts,
+		g_cfg.winRefl,
+		g_cfg.neonGlow,
 		g_cfg.skyClouds, g_cfg.brightness,
 		g_cfg.dynLights,
 		g_cfg.tonemapMode,
@@ -772,6 +848,7 @@ void ConfigSave()
 		g_cfg.deband ? 1 : 0,
 		g_cfg.output10Bit ? 1 : 0,
 		g_cfg.lutName[0] ? g_cfg.lutName : "",
+		DlssModeName(g_cfg.dlssMode),
 		g_cfg.renderScale,
 		g_cfg.gammaLut ? 1 : 0,
 		ScalingModeName(g_cfg.scaling),
@@ -928,6 +1005,11 @@ void ConfigLoad()
 			if (fg > 1.0f) fg *= 0.01f;
 			g_cfg.fogStrength = ClampF(fg, 0.0f, 1.0f);
 			hasFog = true;
+		} else if (_stricmp(k, "csm_shadows") == 0 || _stricmp(k, "csm") == 0) {
+			if (_stricmp(v, "off") == 0) g_cfg.csmQuality = 0;
+			else if (_stricmp(v, "med") == 0 || _stricmp(v, "medium") == 0 || _stricmp(v, "on") == 0) g_cfg.csmQuality = 1;
+			else if (_stricmp(v, "high") == 0 || _stricmp(v, "ultra") == 0) g_cfg.csmQuality = 2;
+			else g_cfg.csmQuality = ClampI(atoi(v), 0, 2);
 		} else if (_stricmp(k, "sun_shadows") == 0 || _stricmp(k, "sss") == 0) {
 			float ss = (float)atof(v);
 			if (ss > 1.0f) ss *= 0.01f;
@@ -938,6 +1020,22 @@ void ConfigLoad()
 			if (pr > 1.0f) pr *= 0.01f;
 			g_cfg.pbrRelief = ClampF(pr, 0.0f, 1.0f);
 			hasPbrRelief = true;
+		} else if (_stricmp(k, "car_pbr") == 0 || _stricmp(k, "carpbr") == 0) {
+			float cp = (float)atof(v);
+			if (cp > 1.0f) cp *= 0.01f;
+			g_cfg.carPbr = ClampF(cp, 0.0f, 1.0f);
+		} else if (_stricmp(k, "sun_shafts") == 0 || _stricmp(k, "shafts") == 0 || _stricmp(k, "godrays") == 0) {
+			float sh = (float)atof(v);
+			if (sh > 1.0f) sh *= 0.01f;
+			g_cfg.sunShafts = ClampF(sh, 0.0f, 1.0f);
+		} else if (_stricmp(k, "window_refl") == 0 || _stricmp(k, "win_refl") == 0 || _stricmp(k, "windows") == 0) {
+			float wr = (float)atof(v);
+			if (wr > 1.0f) wr *= 0.01f;
+			g_cfg.winRefl = ClampF(wr, 0.0f, 1.0f);
+		} else if (_stricmp(k, "neon_glow") == 0 || _stricmp(k, "neon") == 0) {
+			float ng = (float)atof(v);
+			if (ng > 1.0f) ng *= 0.01f;
+			g_cfg.neonGlow = ClampF(ng, 0.0f, 1.0f);
 		} else if (_stricmp(k, "brightness") == 0) {
 			ParseBrightness(v, g_cfg.brightness);
 		} else if (_stricmp(k, "sky_clouds") == 0 || _stricmp(k, "sky") == 0) {
@@ -979,6 +1077,11 @@ void ConfigLoad()
 		} else if (_stricmp(k, "lut") == 0) {
 			if (_stricmp(v, "off") == 0 || strcmp(v, "0") == 0) g_cfg.lutName[0] = 0;
 			else strncpy_s(g_cfg.lutName, v, _TRUNCATE);
+		} else if (_stricmp(k, "dlss") == 0 || _stricmp(k, "dlaa") == 0) {
+			if (_stricmp(v, "dlaa") == 0 || _stricmp(v, "on") == 0 || strcmp(v, "1") == 0) g_cfg.dlssMode = 1;
+			else g_cfg.dlssMode = 0;
+		} else if (_stricmp(k, "upscaler") == 0 || _stricmp(k, "fsr") == 0) {
+			hasLegacyKey = true;
 		} else if (_stricmp(k, "render_scale") == 0 || _stricmp(k, "ssaa") == 0) {
 			g_cfg.renderScale = ClampF((float)atof(v), 1.0f, 2.0f);
 			hasScale = true;
@@ -1032,14 +1135,15 @@ void ConfigLoad()
 	char fpsStr[16];
 	FormatFpsLimit(g_cfg.fpsLimit, fpsStr, sizeof(fpsStr));
 	Log("Config: path='%s'", path);
-	Log("Config: backend=%s, reflex=%s, async=%d, cache=%d, managed=%d, hiz=%d, shot=%d, fps=%s, bgfps=%d, ao=%d(%.2f), aa=%d, ssr=%d, gi=%.2f, rainfx=%d, bloom=%.2f(flare=%d), fog=%.2f, tm=%d, clarity=%.2f, cas=%.2f(3d=%d), af=%dx, vib=%.2f, deband=%d, 10b=%d, lut='%s', ssaa=%.2f, scale=%s, gamma=%d, hud=%d, win=%d",
+	Log("Config: backend=%s, reflex=%s, async=%d, cache=%d, managed=%d, hiz=%d, shot=%d, fps=%s, bgfps=%d, ao=%d(%.2f), aa=%d, ssr=%d, gi=%.2f, rainfx=%d, bloom=%.2f(flare=%d), fog=%.2f, tm=%d, clarity=%.2f, cas=%.2f(3d=%d), af=%dx, vib=%.2f, deband=%d, 10b=%d, lut='%s', dlss=%s, ssaa=%.2f, scale=%s, gamma=%d, hud=%d, win=%d",
 		RenderBackendName(g_cfg.backend), ReflexModeName(g_cfg.reflex), g_cfg.asyncPresent ? 1 : 0, g_cfg.stateCache ? 1 : 0, g_cfg.smartManaged ? 1 : 0, g_cfg.hizCull ? 1 : 0,
 		g_cfg.asyncScreenshot ? 1 : 0, fpsStr, g_cfg.bgFpsLimit,
 		g_cfg.aoQuality, g_cfg.aoStrength, g_cfg.aaQuality, g_cfg.ssrQuality,
 		g_cfg.giStrength, g_cfg.rainFx ? 1 : 0,
 		g_cfg.bloomStrength, g_cfg.bloomFlare ? 1 : 0, g_cfg.fogStrength, g_cfg.tonemapMode, g_cfg.clarity,
 		g_cfg.sharpness, g_cfg.depthCas ? 1 : 0, g_cfg.anisotropy,
-		g_cfg.vibrance, g_cfg.deband ? 1 : 0, g_cfg.output10Bit ? 1 : 0, g_cfg.lutName, g_cfg.renderScale,
+		g_cfg.vibrance, g_cfg.deband ? 1 : 0, g_cfg.output10Bit ? 1 : 0, g_cfg.lutName,
+		DlssModeName(g_cfg.dlssMode), g_cfg.renderScale,
 		ScalingModeName(g_cfg.scaling), g_cfg.gammaLut ? 1 : 0, g_cfg.overlay ? 1 : 0,
 		g_cfg.forceWindowed ? 1 : 0);
 }

@@ -1257,7 +1257,8 @@ public:
 							               | WS_POPUP | WS_VISIBLE | WS_MINIMIZEBOX | WS_SYSMENU;
 						}
 					} else {
-						ss->styleNew |= WS_VISIBLE;
+						if (self->m_hasPresented)
+							ss->styleNew |= WS_VISIBLE;
 						if (self->m_borderless)
 							ss->styleNew |= (WS_MINIMIZEBOX | WS_SYSMENU);
 					}
@@ -1834,8 +1835,27 @@ public:
 				m_borderless = !m_borderless;
 			}
 		} else {
-			m_lastCallerWindowed = callerWin;
-			m_borderless = !callerWin;
+			// Launchers such as Arizona RP implement borderless fullscreen by calling startup Reset()
+			// with Windowed=TRUE at full monitor resolution after CreateDevice used Windowed=FALSE.
+			// Keep borderless fullscreen instead of slapping WS_OVERLAPPEDWINDOW + shrinking the window.
+			const bool startupBorderlessReset = !m_hasPresented && inStartup && wasBorderless && callerWin &&
+			    (reqW == 0 || reqW >= monW) && (reqH == 0 || reqH >= monH);
+			if (startupBorderlessReset) {
+				m_startupBorderlessInvert = true;
+				m_lastCallerWindowed = callerWin;
+				m_borderless = true;
+			} else if (m_startupBorderlessInvert) {
+				if (inStartup) {
+					m_lastCallerWindowed = callerWin;
+					m_borderless = true;
+				} else if (callerWin != m_lastCallerWindowed) {
+					m_lastCallerWindowed = callerWin;
+					m_borderless = !m_borderless;
+				}
+			} else {
+				m_lastCallerWindowed = callerWin;
+				m_borderless = !callerWin;
+			}
 		}
 
 		// Preserve user's borderless/fullscreen resolution across Windowed <-> Borderless Alt+Enter toggles.
@@ -3715,6 +3735,7 @@ private:
 	bool                   m_appliedBorderlessStyle = false;
 	bool                   m_pendingForceWindowed = false;
 	bool                   m_forceWinInverted = false;
+	bool                   m_startupBorderlessInvert = false;
 	bool                   m_lastCallerWindowed = false;
 	RECT                   m_wantWinRect = {};
 	bool                   m_hasWantWinRect = false;

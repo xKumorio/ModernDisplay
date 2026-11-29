@@ -9,6 +9,12 @@
 #include "depth_pyramid_cs_bc.h"
 #include "hiz_cull_cs_bc.h"
 #include "world_lighting_bc.h"
+#include "vol_shafts_bc.h"
+#include "vol_blur_bc.h"
+#include "neon_extract_bc.h"
+#include "neon_blur_bc.h"
+#include "vol_composite_bc.h"
+#include "dlss_prep_bc.h"
 #include "lut_loader.h"
 #include "../core/log.h"
 #include "../core/profiler.h"
@@ -131,8 +137,11 @@ struct WorldLightCBData {
 	float    clockHours;
 	float    lightPosRad[16][4];
 	float    lightColInt[16][4];
+	float    csmLightVP[2][16];
+	float    csmParams[4];     // x = csmStrength, y = invRes, z = split0, w = split1
+	float    csmTexelWorld[4]; // x = worldTexel0, y = worldTexel1, z = 0, w = 0
 };
-static_assert(sizeof(WorldLightCBData) == 768, "WorldLightCBData must match WorldLightParams cbuffer");
+static_assert(sizeof(WorldLightCBData) == 928, "WorldLightCBData must match WorldLightParams cbuffer");
 
 struct BloomCBData {
 	float    invSrcW;
@@ -143,6 +152,20 @@ struct BloomCBData {
 	float    padBloom[3];
 };
 static_assert(sizeof(BloomCBData) == 32, "BloomCBData must match BloomParams cbuffer");
+
+struct VolNeonCBData {
+	float invViewProj[16];
+	float viewProj[16];
+	float csmLightVP[2][16];
+	float camPosW[3];   float nearZ;
+	float sunDirW[3];   float farZ;
+	float invRes[2];    float blurDir[2];
+	float csmParams[4];
+	float fxParams[4];
+	float envParams[4];
+	float skyTint[4];
+};
+static_assert(sizeof(VolNeonCBData) == 368, "VolNeonCBData must match VolNeonParams cbuffer");
 
 struct TaaCBData {
 	float    currToPrevClip[16];
@@ -253,6 +276,17 @@ struct SmaaCBData {
 	float    farZ;
 };
 static_assert(sizeof(SmaaCBData) == 32, "SmaaCBData must match SmaaParams cbuffer");
+
+struct DlssPrepCBData {
+	float    currToPrevClip[16];
+	float    renderSize[2];
+	float    invRenderSize[2];
+	float    aoStrength;
+	float    giStrength;
+	uint32_t flags;
+	float    pad0;
+};
+static_assert(sizeof(DlssPrepCBData) == 96, "DlssPrepCBData must match DlssPrepParams cbuffer");
 
 struct HudCBData {
 	float invSwapW;
@@ -461,6 +495,7 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 			if (SUCCEEDED(adapter->GetDesc(&desc))) {
 				gpuName = WideToUtf8(desc.Description);
 				vendorId = desc.VendorId;
+				m_adapterLuid = desc.AdapterLuid;
 			}
 			adapter->Release();
 		}
@@ -527,6 +562,8 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	bool bloomReady = CreateBloomPipeline(); // Non-fatal
 	bool taaReady   = CreateTaaPipeline();   // Non-fatal
 	bool wlReady    = CreateWorldLightingPipeline(); // Non-fatal
+	bool volReady   = CreateVolNeonPipeline();       // Non-fatal
+	bool dlaaReady  = CreateDlaaPipeline();          // Non-fatal
 	bool hudReady   = CreateHudPipeline();   // Non-fatal
 	(void)CreateHiZPipeline();               // Non-fatal
 	UpdateLutIfChanged();
@@ -552,11 +589,11 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	if (m_thread)
 		SetThreadPriority(m_thread, THREAD_PRIORITY_ABOVE_NORMAL);
 
-	Log("D3D11: Presenter ready on %s (vendor 0x%04X, FL 0x%X, %ux%u, %s, FLIP_DISCARD, tearing=%d, async=%d, ao=%d, ssr=%d, ssgi=%d, bloom=%d, taa=%d, smaa=%d, wl=%d, hud=%d)",
+	Log("D3D11: Presenter ready on %s (vendor 0x%04X, FL 0x%X, %ux%u, %s, FLIP_DISCARD, tearing=%d, async=%d, ao=%d, ssr=%d, ssgi=%d, bloom=%d, taa=%d, smaa=%d, wl=%d, vol=%d, dlaa=%d, hud=%d)",
 		gpuName.c_str(), vendorId, (unsigned)actualFl, m_swapW, m_swapH,
 		(m_swapFormat == DXGI_FORMAT_R10G10B10A2_UNORM) ? "10-bit" : "8-bit",
 		m_tearingSupported ? 1 : 0, m_thread ? 1 : 0,
-		aoReady ? 1 : 0, ssrReady ? 1 : 0, ssgiReady ? 1 : 0, bloomReady ? 1 : 0, taaReady ? 1 : 0, smaaReady ? 1 : 0, wlReady ? 1 : 0, hudReady ? 1 : 0);
+		aoReady ? 1 : 0, ssrReady ? 1 : 0, ssgiReady ? 1 : 0, bloomReady ? 1 : 0, taaReady ? 1 : 0, smaaReady ? 1 : 0, wlReady ? 1 : 0, volReady ? 1 : 0, dlaaReady ? 1 : 0, hudReady ? 1 : 0);
 	return true;
 }
 
@@ -574,8 +611,10 @@ void D3D11Presenter::Shutdown()
 	}
 
 	m_reflex.Disable();
+	m_dlssBridge.Shutdown();
 
 	UnbindSharedTextures();
+	ReleaseVolNeonTargets();
 	ReleaseWorldLightingTargets();
 	ReleaseTaaTargets();
 	ReleaseBloomTargets();
@@ -593,6 +632,14 @@ void D3D11Presenter::Shutdown()
 	m_loadedLutName.clear();
 	m_loadedBrightness = 100;
 
+	SafeRelease(m_dlssPrepCB);
+	SafeRelease(m_dlssPrepPS);
+	SafeRelease(m_volNeonCB);
+	SafeRelease(m_volCompositePS);
+	SafeRelease(m_neonBlurPS);
+	SafeRelease(m_neonExtractPS);
+	SafeRelease(m_volBlurPS);
+	SafeRelease(m_volShaftsPS);
 	SafeRelease(m_worldLightCB);
 	SafeRelease(m_skyLayersSrv);
 	SafeRelease(m_worldLightPS);
@@ -653,6 +700,7 @@ void D3D11Presenter::Shutdown()
 	SafeRelease(m_bsOpaque);
 	SafeRelease(m_rsNoCull);
 	SafeRelease(m_smpPointMipLin);
+	SafeRelease(m_smpShadowCmp);
 	SafeRelease(m_smpPoint);
 	SafeRelease(m_smpLinear);
 	SafeRelease(m_postCB);
@@ -700,6 +748,14 @@ bool D3D11Presenter::CreatePostPipeline()
 
 	sd.Filter = D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR;
 	if (FAILED(m_dev->CreateSamplerState(&sd, &m_smpPointMipLin))) return false;
+
+	D3D11_SAMPLER_DESC scd = {};
+	scd.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+	scd.AddressU = scd.AddressV = scd.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
+	scd.BorderColor[0] = scd.BorderColor[1] = scd.BorderColor[2] = scd.BorderColor[3] = 1.0f;
+	scd.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+	scd.MaxLOD = D3D11_FLOAT32_MAX;
+	m_dev->CreateSamplerState(&scd, &m_smpShadowCmp);
 
 	D3D11_RASTERIZER_DESC rd = {};
 	rd.FillMode = D3D11_FILL_SOLID;
@@ -2434,9 +2490,9 @@ bool D3D11Presenter::EnsureWorldLightingTargets(UINT w, UINT h)
 	return true;
 }
 
-bool D3D11Presenter::RenderWorldLighting(int slot, bool use3dTex, bool skipFullOut, float sunShadowStr, float pbrStr, float skyCloudStr,
-                                         float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam,
-                                         const double *sharedInvVpD, const float *sharedCamPosW)
+bool D3D11Presenter::RenderWorldLighting(int slot, bool use3dTex, bool skipFullOut, float sunShadowStr, float pbrStr, float carPbrStr,
+                                         float winReflStr, float skyCloudStr, float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam,
+                                         const double *sharedInvVpD, const float *sharedCamPosW, const CsmShadowData *csm)
 {
 	if (!m_worldLightPS || !m_worldLightCB || !m_aoDepthSrv || !m_activeDepthSrv ||
 	    !cam.hasViewProj || m_gameW == 0 || m_gameH == 0)
@@ -2465,11 +2521,15 @@ bool D3D11Presenter::RenderWorldLighting(int slot, bool use3dTex, bool skipFullO
 		camPosPtr = localCamPosW;
 	}
 
+	const bool hasCsm = (csm != nullptr && csm->valid && csm->srv != nullptr && m_smpShadowCmp != nullptr);
+	const bool hasMatMask = (m_activeMatMaskSrv != nullptr);
 	uint32_t wlFlags = 0u;
 	if (use3dTex && m_activeRaw3dSrv) wlFlags |= 1u;
 	if (cam.inInterior)                  wlFlags |= 2u;
 	const bool doSkipFull = skipFullOut && ((wlFlags & 1u) != 0u);
 	if (doSkipFull)                      wlFlags |= 4u;
+	if (hasCsm)                          wlFlags |= 8u;
+	if (hasMatMask)                      wlFlags |= 16u;
 
 	D3D11_MAPPED_SUBRESOURCE ms = {};
 	if (SUCCEEDED(m_ctx->Map(m_worldLightCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
@@ -2518,18 +2578,36 @@ bool D3D11Presenter::RenderWorldLighting(int slot, bool use3dTex, bool skipFullO
 				cb->lightColInt[i][c] = cam.pointLights[i].colInt[c];
 			}
 		}
+		if (hasCsm) {
+			memcpy(cb->csmLightVP, csm->lightVP, sizeof(cb->csmLightVP));
+			cb->csmParams[0]     = 0.85f;
+			cb->csmParams[1]     = csm->invRes;
+			cb->csmParams[2]     = csm->splitDist[0];
+			cb->csmParams[3]     = csm->splitDist[1];
+			cb->csmTexelWorld[0] = csm->worldTexel[0];
+			cb->csmTexelWorld[1] = csm->worldTexel[1];
+		} else {
+			memset(cb->csmLightVP, 0, sizeof(cb->csmLightVP));
+			memset(cb->csmParams, 0, sizeof(cb->csmParams));
+			cb->csmTexelWorld[0] = 0.0f;
+			cb->csmTexelWorld[1] = 0.0f;
+		}
+		cb->csmTexelWorld[2] = hasMatMask ? carPbrStr : 0.0f;
+		cb->csmTexelWorld[3] = winReflStr;
 		m_ctx->Unmap(m_worldLightCB, 0);
 	}
 
 	D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)m_gameW, (float)m_gameH, 0.0f, 1.0f };
 	ID3D11RenderTargetView *rtvs[2] = { doSkipFull ? nullptr : m_litFullRtv, m_lit3dRtv };
-	ID3D11SamplerState *smps[2] = { m_smpPoint, m_smpLinear };
-	ID3D11ShaderResourceView *srvs[5] = {
+	ID3D11SamplerState *smps[3] = { m_smpPoint, m_smpLinear, m_smpShadowCmp };
+	ID3D11ShaderResourceView *srvs[7] = {
 		doSkipFull ? nullptr : m_sharedSrv[slot],
 		(wlFlags & 1u) ? m_activeRaw3dSrv : m_sharedSrv[slot],
 		m_aoDepthSrv,
 		m_activeDepthSrv,
 		m_skyLayersSrv,
+		hasCsm ? csm->srv : nullptr,
+		hasMatMask ? m_activeMatMaskSrv : nullptr,
 	};
 
 	m_ctx->OMSetRenderTargets(2, rtvs, nullptr);
@@ -2542,15 +2620,339 @@ bool D3D11Presenter::RenderWorldLighting(int slot, bool use3dTex, bool skipFullO
 	m_ctx->VSSetShader(m_blitVS, nullptr, 0);
 	m_ctx->PSSetShader(m_worldLightPS, nullptr, 0);
 	m_ctx->PSSetConstantBuffers(0, 1, &m_worldLightCB);
-	m_ctx->PSSetSamplers(0, 2, smps);
-	m_ctx->PSSetShaderResources(0, 5, srvs);
+	m_ctx->PSSetSamplers(0, 3, smps);
+	m_ctx->PSSetShaderResources(0, 7, srvs);
 	m_ctx->Draw(3, 0);
 
-	ID3D11ShaderResourceView *nullSrvs[5] = {};
+	ID3D11ShaderResourceView *nullSrvs[7] = {};
 	ID3D11RenderTargetView *nullRtvs[2] = {};
-	m_ctx->PSSetShaderResources(0, 5, nullSrvs);
+	m_ctx->PSSetShaderResources(0, 7, nullSrvs);
 	m_ctx->OMSetRenderTargets(2, nullRtvs, nullptr);
 	return true;
+}
+
+bool D3D11Presenter::CreateVolNeonPipeline()
+{
+	if (!m_dev) return false;
+	if (FAILED(m_dev->CreatePixelShader(kVolShaftsPS, sizeof(kVolShaftsPS), nullptr, &m_volShaftsPS)) ||
+	    FAILED(m_dev->CreatePixelShader(kVolBlurPS, sizeof(kVolBlurPS), nullptr, &m_volBlurPS)) ||
+	    FAILED(m_dev->CreatePixelShader(kNeonExtractPS, sizeof(kNeonExtractPS), nullptr, &m_neonExtractPS)) ||
+	    FAILED(m_dev->CreatePixelShader(kNeonBlurPS, sizeof(kNeonBlurPS), nullptr, &m_neonBlurPS)) ||
+	    FAILED(m_dev->CreatePixelShader(kVolCompositePS, sizeof(kVolCompositePS), nullptr, &m_volCompositePS)))
+		return false;
+
+	D3D11_BUFFER_DESC cbd = {};
+	cbd.ByteWidth = sizeof(VolNeonCBData);
+	cbd.Usage = D3D11_USAGE_DYNAMIC;
+	cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+	if (FAILED(m_dev->CreateBuffer(&cbd, nullptr, &m_volNeonCB))) return false;
+	return true;
+}
+
+void D3D11Presenter::ReleaseVolNeonTargets()
+{
+	for (int i = 0; i < 2; ++i) {
+		SafeRelease(m_volSrv[i]); SafeRelease(m_volRtv[i]); SafeRelease(m_volTex[i]);
+		SafeRelease(m_neonSrv[i]); SafeRelease(m_neonRtv[i]); SafeRelease(m_neonTex[i]);
+	}
+	SafeRelease(m_volOut3dSrv);
+	SafeRelease(m_volOut3dRtv);
+	SafeRelease(m_volOut3dTex);
+	m_volW = m_volH = 0;
+}
+
+bool D3D11Presenter::EnsureVolNeonTargets(UINT w, UINT h)
+{
+	if (!m_dev || w < 4 || h < 4) return false;
+	if (m_volSrv[0] && m_volSrv[1] && m_neonSrv[0] && m_neonSrv[1] && m_volOut3dSrv && m_volW == w && m_volH == h)
+		return true;
+	ReleaseVolNeonTargets();
+
+	const UINT halfW = (w + 1u) / 2u;
+	const UINT halfH = (h + 1u) / 2u;
+	const UINT qtrW  = (w + 3u) / 4u;
+	const UINT qtrH  = (h + 3u) / 4u;
+
+	auto makeRt = [&](UINT tw, UINT th, DXGI_FORMAT fmt, ID3D11Texture2D *&tex, ID3D11RenderTargetView *&rtv, ID3D11ShaderResourceView *&srv) -> bool {
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = tw; td.Height = th; td.MipLevels = 1; td.ArraySize = 1;
+		td.Format = fmt; td.SampleDesc.Count = 1;
+		td.Usage = D3D11_USAGE_DEFAULT;
+		td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+		return SUCCEEDED(m_dev->CreateTexture2D(&td, nullptr, &tex)) && tex &&
+		       SUCCEEDED(m_dev->CreateRenderTargetView(tex, nullptr, &rtv)) && rtv &&
+		       SUCCEEDED(m_dev->CreateShaderResourceView(tex, nullptr, &srv)) && srv;
+	};
+
+	for (int i = 0; i < 2; ++i) {
+		if (!makeRt(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, m_volTex[i], m_volRtv[i], m_volSrv[i]) ||
+		    !makeRt(qtrW,  qtrH,  DXGI_FORMAT_R16G16B16A16_FLOAT, m_neonTex[i], m_neonRtv[i], m_neonSrv[i])) {
+			ReleaseVolNeonTargets();
+			return false;
+		}
+	}
+	if (!makeRt(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, m_volOut3dTex, m_volOut3dRtv, m_volOut3dSrv)) {
+		ReleaseVolNeonTargets();
+		return false;
+	}
+	m_volW = w;
+	m_volH = h;
+	return true;
+}
+
+bool D3D11Presenter::RenderVolumetricAndNeon(int slot, float sunShaftsStr, float neonGlowStr, float compareSplitNorm,
+                                             const FrameCameraParams &cam, const double *sharedInvVpD, const float *sharedCamPosW,
+                                             const CsmShadowData *csm)
+{
+	(void)slot;
+	if (!m_volShaftsPS || !m_volBlurPS || !m_neonExtractPS || !m_neonBlurPS || !m_volCompositePS ||
+	    !m_volNeonCB || !m_aoDepthSrv || !m_activeDepthSrv || !sharedInvVpD || !sharedCamPosW || m_gameW < 4 || m_gameH < 4)
+		return false;
+
+	ID3D11ShaderResourceView *src3d = m_active3dSrv ? m_active3dSrv : m_activeFullSrv;
+	if (!src3d) return false;
+
+	// Compute day/night factors from live GTA sun elevation & clock
+	const float sunZ = cam.sunDirWorld[2];
+	auto smoothstepF = [](float e0, float e1, float x) -> float {
+		float t = (x - e0) / (e1 - e0);
+		if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+		return t * t * (3.0f - 2.0f * t);
+	};
+	const float dayFactor   = smoothstepF(0.02f, 0.18f, sunZ);
+	const float nightFactor = 1.0f - smoothstepF(0.06f, 0.28f, sunZ);
+	const bool  doShafts = (sunShaftsStr > 0.001f && !cam.inInterior && dayFactor > 0.01f && cam.rain < 0.92f);
+	const bool  doNeon   = (neonGlowStr > 0.001f && nightFactor > 0.02f);
+	if (!doShafts && !doNeon) return false;
+
+	if (!EnsureVolNeonTargets(m_gameW, m_gameH)) return false;
+
+	const UINT halfW = (m_gameW + 1u) / 2u;
+	const UINT halfH = (m_gameH + 1u) / 2u;
+	const UINT qtrW  = (m_gameW + 3u) / 4u;
+	const UINT qtrH  = (m_gameH + 3u) / 4u;
+	const bool hasCsm = (csm != nullptr && csm->valid && csm->srv != nullptr && m_smpShadowCmp != nullptr);
+
+	VolNeonCBData baseCb = {};
+	for (int k = 0; k < 16; ++k) {
+		baseCb.invViewProj[k] = (float)sharedInvVpD[k];
+		baseCb.viewProj[k]    = cam.viewProj[k];
+	}
+	if (hasCsm) {
+		memcpy(baseCb.csmLightVP, csm->lightVP, sizeof(baseCb.csmLightVP));
+		baseCb.csmParams[0] = 1.0f;
+		baseCb.csmParams[1] = csm->invRes;
+		baseCb.csmParams[2] = csm->splitDist[0];
+		baseCb.csmParams[3] = csm->splitDist[1];
+	}
+	baseCb.camPosW[0]   = sharedCamPosW[0]; baseCb.camPosW[1] = sharedCamPosW[1]; baseCb.camPosW[2] = sharedCamPosW[2];
+	baseCb.nearZ        = cam.nearZ;
+	baseCb.sunDirW[0]   = cam.sunDirWorld[0]; baseCb.sunDirW[1] = cam.sunDirWorld[1]; baseCb.sunDirW[2] = cam.sunDirWorld[2];
+	baseCb.farZ         = cam.farZ;
+	baseCb.invRes[0]    = 1.0f / (float)m_gameW;
+	baseCb.invRes[1]    = 1.0f / (float)m_gameH;
+	baseCb.fxParams[0]  = doShafts ? sunShaftsStr : 0.0f;
+	baseCb.fxParams[1]  = doNeon   ? neonGlowStr  : 0.0f;
+	baseCb.fxParams[2]  = cam.rain;
+	baseCb.fxParams[3]  = cam.wetRoads;
+	baseCb.envParams[0] = dayFactor;
+	baseCb.envParams[1] = nightFactor;
+	baseCb.envParams[2] = cam.inInterior ? 1.0f : 0.0f;
+	baseCb.envParams[3] = compareSplitNorm;
+	baseCb.skyTint[0]   = cam.skyBot[0]; baseCb.skyTint[1] = cam.skyBot[1]; baseCb.skyTint[2] = cam.skyBot[2];
+	baseCb.skyTint[3]   = cam.weatherFog;
+
+	auto uploadCb = [&](float bx, float by) {
+		baseCb.blurDir[0] = bx;
+		baseCb.blurDir[1] = by;
+		D3D11_MAPPED_SUBRESOURCE ms = {};
+		if (SUCCEEDED(m_ctx->Map(m_volNeonCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+			memcpy(ms.pData, &baseCb, sizeof(baseCb));
+			m_ctx->Unmap(m_volNeonCB, 0);
+		}
+	};
+
+	ID3D11SamplerState *smps[3] = { m_smpPoint, m_smpLinear, m_smpShadowCmp };
+	ID3D11ShaderResourceView *null6[6] = {};
+	ID3D11RenderTargetView *nullRt = nullptr;
+
+	m_ctx->RSSetState(m_rsNoCull);
+	m_ctx->OMSetBlendState(m_bsOpaque, nullptr, 0xFFFFFFFF);
+	m_ctx->OMSetDepthStencilState(m_dsOff, 0);
+	m_ctx->IASetInputLayout(nullptr);
+	m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	m_ctx->VSSetShader(m_blitVS, nullptr, 0);
+	m_ctx->PSSetConstantBuffers(0, 1, &m_volNeonCB);
+	m_ctx->PSSetSamplers(0, 3, smps);
+
+	// 1. Half-res Volumetric Sun Shafts + 2-pass separable depth-bilateral blur
+	if (doShafts) {
+		D3D11_VIEWPORT vpH = { 0.0f, 0.0f, (float)halfW, (float)halfH, 0.0f, 1.0f };
+		m_ctx->RSSetViewports(1, &vpH);
+
+		uploadCb(0.0f, 0.0f);
+		ID3D11ShaderResourceView *srvsShaft[4] = { src3d, m_aoDepthSrv, m_activeDepthSrv, hasCsm ? csm->srv : nullptr };
+		m_ctx->OMSetRenderTargets(1, &m_volRtv[0], nullptr);
+		m_ctx->PSSetShader(m_volShaftsPS, nullptr, 0);
+		m_ctx->PSSetShaderResources(0, 4, srvsShaft);
+		m_ctx->Draw(3, 0);
+		m_ctx->PSSetShaderResources(0, 4, null6);
+
+		// Horizontal bilateral blur (vol[0] -> vol[1])
+		uploadCb(1.0f / (float)halfW, 0.0f);
+		m_ctx->OMSetRenderTargets(1, &m_volRtv[1], nullptr);
+		m_ctx->PSSetShader(m_volBlurPS, nullptr, 0);
+		m_ctx->PSSetShaderResources(4, 1, &m_volSrv[0]);
+		m_ctx->Draw(3, 0);
+		m_ctx->PSSetShaderResources(4, 1, null6);
+
+		// Vertical bilateral blur (vol[1] -> vol[0])
+		uploadCb(0.0f, 1.0f / (float)halfH);
+		m_ctx->OMSetRenderTargets(1, &m_volRtv[0], nullptr);
+		m_ctx->PSSetShaderResources(4, 1, &m_volSrv[1]);
+		m_ctx->Draw(3, 0);
+		m_ctx->PSSetShaderResources(4, 1, null6);
+	}
+
+	// 2. Quarter-res Night Neon Emissive Extraction + 2-pass wide Gaussian radiance blur
+	if (doNeon) {
+		D3D11_VIEWPORT vpQ = { 0.0f, 0.0f, (float)qtrW, (float)qtrH, 0.0f, 1.0f };
+		m_ctx->RSSetViewports(1, &vpQ);
+
+		uploadCb(0.0f, 0.0f);
+		ID3D11ShaderResourceView *srvsNeon[7] = { src3d, m_aoDepthSrv, m_activeDepthSrv, nullptr, nullptr, nullptr, m_activeMatMaskSrv };
+		ID3D11ShaderResourceView *null7[7] = {};
+		m_ctx->OMSetRenderTargets(1, &m_neonRtv[0], nullptr);
+		m_ctx->PSSetShader(m_neonExtractPS, nullptr, 0);
+		m_ctx->PSSetShaderResources(0, 7, srvsNeon);
+		m_ctx->Draw(3, 0);
+		m_ctx->PSSetShaderResources(0, 7, null7);
+
+		// Horizontal wide blur (neon[0] -> neon[1])
+		uploadCb(1.0f / (float)qtrW, 0.0f);
+		m_ctx->OMSetRenderTargets(1, &m_neonRtv[1], nullptr);
+		m_ctx->PSSetShader(m_neonBlurPS, nullptr, 0);
+		m_ctx->PSSetShaderResources(5, 1, &m_neonSrv[0]);
+		m_ctx->Draw(3, 0);
+		m_ctx->PSSetShaderResources(5, 1, null6);
+
+		// Vertical wide blur (neon[1] -> neon[0])
+		uploadCb(0.0f, 1.0f / (float)qtrH);
+		m_ctx->OMSetRenderTargets(1, &m_neonRtv[0], nullptr);
+		m_ctx->PSSetShaderResources(5, 1, &m_neonSrv[1]);
+		m_ctx->Draw(3, 0);
+		m_ctx->PSSetShaderResources(5, 1, null6);
+	}
+
+	// 3. Full-res linear HDR composite into 3D world texture (0% HUD bleed!)
+	D3D11_VIEWPORT vpF = { 0.0f, 0.0f, (float)m_gameW, (float)m_gameH, 0.0f, 1.0f };
+	m_ctx->RSSetViewports(1, &vpF);
+	uploadCb(0.0f, 0.0f);
+	ID3D11ShaderResourceView *srvsComp[6] = {
+		src3d,
+		m_aoDepthSrv,
+		m_activeDepthSrv,
+		nullptr,
+		doShafts ? m_volSrv[0] : nullptr,
+		doNeon   ? m_neonSrv[0] : nullptr,
+	};
+	m_ctx->OMSetRenderTargets(1, &m_volOut3dRtv, nullptr);
+	m_ctx->PSSetShader(m_volCompositePS, nullptr, 0);
+	m_ctx->PSSetShaderResources(0, 6, srvsComp);
+	m_ctx->Draw(3, 0);
+
+	m_ctx->PSSetShaderResources(0, 6, null6);
+	m_ctx->OMSetRenderTargets(1, &nullRt, nullptr);
+	return true;
+}
+
+bool D3D11Presenter::CreateDlaaPipeline()
+{
+	if (!m_dev) return false;
+	if (FAILED(m_dev->CreatePixelShader(kDlssPrepPS, sizeof(kDlssPrepPS), nullptr, &m_dlssPrepPS)) || !m_dlssPrepPS)
+		return false;
+
+	D3D11_BUFFER_DESC cbd = {};
+	cbd.Usage = D3D11_USAGE_DYNAMIC;
+	cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+	cbd.ByteWidth = sizeof(DlssPrepCBData);
+	if (FAILED(m_dev->CreateBuffer(&cbd, nullptr, &m_dlssPrepCB)) || !m_dlssPrepCB) return false;
+	return true;
+}
+
+ID3D11ShaderResourceView *D3D11Presenter::RunDlaa(int slot, float jitterX, float jitterY,
+                                                  bool hasAo, float aoStrength, ID3D11ShaderResourceView *ssrSrv,
+                                                  bool hasSsgi, float giStrength, const float reProj[16], bool useHist,
+                                                  bool resetHistory, float frameDeltaMs, uint64_t frameId)
+{
+	(void)slot;
+	if (!m_dlssPrepPS || !m_dlssPrepCB || !m_active3dSrv || !m_activeDepthSrv ||
+	    m_gameW < 64 || m_gameH < 64 || m_dlssBridge.IsUnavailable())
+		return nullptr;
+
+	if (!m_dlssBridge.EnsureReady(m_dev, m_adapterLuid, DLSS_MODE_DLAA, m_gameW, m_gameH, m_gameW, m_gameH))
+		return nullptr;
+
+	ID3D11RenderTargetView *colRtv = nullptr, *mvRtv = nullptr, *depRtv = nullptr;
+	if (!m_dlssBridge.BeginInputs(colRtv, mvRtv, depRtv))
+		return nullptr;
+
+	D3D11_MAPPED_SUBRESOURCE ms = {};
+	if (SUCCEEDED(m_ctx->Map(m_dlssPrepCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+		auto *cb = (DlssPrepCBData *)ms.pData;
+		if (reProj) {
+			memcpy(cb->currToPrevClip, reProj, sizeof(cb->currToPrevClip));
+		} else {
+			memset(cb->currToPrevClip, 0, sizeof(cb->currToPrevClip));
+			cb->currToPrevClip[0] = cb->currToPrevClip[5] = cb->currToPrevClip[10] = cb->currToPrevClip[15] = 1.0f;
+		}
+		cb->renderSize[0]    = (float)m_gameW;
+		cb->renderSize[1]    = (float)m_gameH;
+		cb->invRenderSize[0] = 1.0f / (float)m_gameW;
+		cb->invRenderSize[1] = 1.0f / (float)m_gameH;
+		cb->aoStrength       = hasAo ? aoStrength : 0.0f;
+		cb->giStrength       = hasSsgi ? giStrength : 0.0f;
+		uint32_t f = 0;
+		if (hasAo && m_aoOutputSrv)       f |= 1u;
+		if (ssrSrv)                       f |= 2u;
+		if (hasSsgi && m_ssgiOutputSrv)   f |= 4u;
+		if (useHist && !resetHistory)     f |= 8u;
+		cb->flags = f;
+		cb->pad0  = 0.0f;
+		m_ctx->Unmap(m_dlssPrepCB, 0);
+	}
+
+	ID3D11SamplerState *smps[2] = { m_smpPoint, m_smpLinear };
+	ID3D11ShaderResourceView *prepSrvs[5] = {
+		m_active3dSrv,
+		m_activeDepthSrv,
+		(hasAo && m_aoOutputSrv) ? m_aoOutputSrv : nullptr,
+		ssrSrv,
+		(hasSsgi && m_ssgiOutputSrv) ? m_ssgiOutputSrv : nullptr,
+	};
+	ID3D11ShaderResourceView *null5[5] = {};
+	ID3D11RenderTargetView *null3[3] = {};
+	ID3D11RenderTargetView *mrts[3] = { colRtv, mvRtv, depRtv };
+	D3D11_VIEWPORT vpR = { 0.0f, 0.0f, (float)m_gameW, (float)m_gameH, 0.0f, 1.0f };
+	m_ctx->RSSetViewports(1, &vpR);
+	m_ctx->RSSetState(m_rsNoCull);
+	m_ctx->OMSetBlendState(m_bsOpaque, nullptr, 0xFFFFFFFFu);
+	m_ctx->OMSetDepthStencilState(m_dsOff, 0);
+	m_ctx->IASetInputLayout(nullptr);
+	m_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	m_ctx->VSSetShader(m_blitVS, nullptr, 0);
+	m_ctx->PSSetShader(m_dlssPrepPS, nullptr, 0);
+	m_ctx->PSSetConstantBuffers(0, 1, &m_dlssPrepCB);
+	m_ctx->PSSetSamplers(0, 2, smps);
+	m_ctx->OMSetRenderTargets(3, mrts, nullptr);
+	m_ctx->PSSetShaderResources(0, 5, prepSrvs);
+	m_ctx->Draw(3, 0);
+	m_ctx->PSSetShaderResources(0, 5, null5);
+	m_ctx->OMSetRenderTargets(3, null3, nullptr);
+
+	return m_dlssBridge.Evaluate(m_ctx, jitterX, jitterY, frameDeltaMs, resetHistory, frameId);
 }
 
 void D3D11Presenter::UpdateSwapFormatIfChanged()
@@ -2729,13 +3131,14 @@ void D3D11Presenter::UnbindSharedTextures()
 		SafeRelease(m_shared3dSrv[i]);
 		SafeRelease(m_shared3dTex[i]);
 		SafeRelease(m_hudWeightSrv[i]);
+		SafeRelease(m_matMaskSrv[i]);
 		SafeRelease(m_actorSrv[i]);
 		SafeRelease(m_actorTex[i]);
 		SafeRelease(m_sharedDepthSrv[i]);
 		SafeRelease(m_directDepthSrv[i]);
 		SafeRelease(m_sharedDepthTex[i]);
 	}
-	m_activeFullSrv = m_active3dSrv = m_activeRaw3dSrv = m_activeDepthSrv = nullptr;
+	m_activeFullSrv = m_active3dSrv = m_activeRaw3dSrv = m_activeDepthSrv = m_activeMatMaskSrv = nullptr;
 }
 
 bool D3D11Presenter::BindSharedTextures(const HANDLE colorHandles[kNumSlots],
@@ -2785,7 +3188,8 @@ bool D3D11Presenter::BindNativeTextures(ID3D11Texture2D *const colorTex[kNumSlot
                                         ID3D11ShaderResourceView *const actorSrv[kNumSlots],
                                         ID3D11ShaderResourceView *const hudWeightSrv[kNumSlots],
                                         UINT gameW, UINT gameH,
-                                        ID3D11ShaderResourceView *const depthDirectSrv[kNumSlots])
+                                        ID3D11ShaderResourceView *const depthDirectSrv[kNumSlots],
+                                        ID3D11ShaderResourceView *const matMaskSrv[kNumSlots])
 {
 	UnbindSharedTextures();
 	m_gameW = gameW;
@@ -2816,6 +3220,10 @@ bool D3D11Presenter::BindNativeTextures(ID3D11Texture2D *const colorTex[kNumSlot
 		if (hudWeightSrv && hudWeightSrv[i]) {
 			m_hudWeightSrv[i] = hudWeightSrv[i];
 			m_hudWeightSrv[i]->AddRef();
+		}
+		if (matMaskSrv && matMaskSrv[i]) {
+			m_matMaskSrv[i] = matMaskSrv[i];
+			m_matMaskSrv[i]->AddRef();
 		}
 	}
 	return true;
@@ -3031,12 +3439,74 @@ void D3D11Presenter::SubmitFrame(int slot, uint64_t frameId, bool async, bool is
 			if (qf.prePresent)
 				m_reflex.MarkFrame(qf.frameId, RM_RENDERSUBMIT_START);
 		}
-		const PrePresentResult pre = qf.prePresent ? qf.prePresent(qf.prePresentUser, qf.slot, m_ctx) : PrePresentResult{};
+		const PrePresentResult pre = qf.prePresent ? qf.prePresent(qf.prePresentUser, qf.slot, m_ctx, qf.cam) : PrePresentResult{};
 		if (!qf.skipPresent)
 			PresentSlotOnD3D11(qf, pre);
 	}
 	if (isMinimized && g_cfg.bgFpsLimit <= 0)
 		Sleep(16);
+}
+
+static void RunSyncFnCpp(D3D11Presenter::RenderThreadFn fn, void *user, ID3D11DeviceContext *ctx)
+{
+	try {
+		fn(user, ctx);
+	} catch (const std::exception &e) {
+		Log("D3D11: RenderThread sync C++ exception: %s", e.what());
+	} catch (...) {
+		Log("D3D11: RenderThread sync unknown C++ exception");
+	}
+}
+
+static void RunSyncFnGuarded(D3D11Presenter::RenderThreadFn fn, void *user, ID3D11DeviceContext *ctx)
+{
+	DWORD excCode = 0;
+	void *excAddr = nullptr;
+	__try {
+		RunSyncFnCpp(fn, user, ctx);
+	} __except (excCode = GetExceptionCode(),
+	            excAddr = GetExceptionInformation()->ExceptionRecord->ExceptionAddress,
+	            EXCEPTION_EXECUTE_HANDLER) {
+		Log("D3D11: RenderThread sync SEH exception 0x%08lX at %p", excCode, excAddr);
+	}
+}
+
+struct FrameRunArgs {
+	D3D11Presenter::PrePresentFn prePresent;
+	void                        *prePresentUser;
+	int                          slot;
+	uint64_t                     frameId;
+	ID3D11DeviceContext         *ctx;
+	const FrameCameraParams     *cam;
+	PrePresentResult             pre;
+};
+
+static void RunFramePrePresentCpp(FrameRunArgs *a)
+{
+	try {
+		if (a->prePresent)
+			a->pre = a->prePresent(a->prePresentUser, a->slot, a->ctx, *a->cam);
+	} catch (const std::exception &e) {
+		Log("D3D11: RenderThread frame C++ exception (slot=%d, frame=%llu): %s",
+		    a->slot, (unsigned long long)a->frameId, e.what());
+	} catch (...) {
+		Log("D3D11: RenderThread frame unknown C++ exception (slot=%d, frame=%llu)",
+		    a->slot, (unsigned long long)a->frameId);
+	}
+}
+
+static void RunFramePrePresentGuarded(FrameRunArgs *a)
+{
+	DWORD excCode = 0;
+	void *excAddr = nullptr;
+	__try {
+		RunFramePrePresentCpp(a);
+	} __except (excCode = GetExceptionCode(),
+	            excAddr = GetExceptionInformation()->ExceptionRecord->ExceptionAddress,
+	            EXCEPTION_EXECUTE_HANDLER) {
+		Log("D3D11: RenderThread frame SEH exception 0x%08lX at %p (slot=%d, frame=%llu)",
+		    excCode, excAddr, a->slot, (unsigned long long)a->frameId);
+	}
 }
 
 DWORD WINAPI D3D11Presenter::PresentThreadProc(LPVOID param)
@@ -3072,7 +3542,7 @@ void D3D11Presenter::ThreadLoop()
 		LeaveCriticalSection(&m_asyncCs);
 
 		if (syncFn) {
-			syncFn(syncUser, m_ctx);
+			RunSyncFnGuarded(syncFn, syncUser, m_ctx);
 			EnterCriticalSection(&m_asyncCs);
 			m_syncFn = nullptr;
 			m_syncUser = nullptr;
@@ -3087,9 +3557,10 @@ void D3D11Presenter::ThreadLoop()
 			if (qf.prePresent)
 				m_reflex.MarkFrame(qf.frameId, RM_RENDERSUBMIT_START);
 		}
-		const PrePresentResult pre = qf.prePresent ? qf.prePresent(qf.prePresentUser, qf.slot, m_ctx) : PrePresentResult{};
+		FrameRunArgs fra = { qf.prePresent, qf.prePresentUser, qf.slot, qf.frameId, m_ctx, &qf.cam, {} };
+		RunFramePrePresentGuarded(&fra);
 		if (!qf.skipPresent)
-			PresentSlotOnD3D11(qf, pre);
+			PresentSlotOnD3D11(qf, fra.pre);
 
 		EnterCriticalSection(&m_asyncCs);
 		m_slotBusy[qf.slot] = false;
@@ -3289,13 +3760,24 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	float fogStr = world ? g_cfg.fogStrength : 0;
 	float sunShadowStr = world ? g_cfg.sunShadows : 0.0f;
 	float pbrStr       = world ? g_cfg.pbrRelief  : 0.0f;
+	float carPbrStr    = world ? g_cfg.carPbr     : 0.0f;
+	float sunShaftsStr = world ? g_cfg.sunShafts  : 0.0f;
+	float winReflStr   = world ? g_cfg.winRefl    : 0.0f;
+	float neonGlowStr  = world ? g_cfg.neonGlow   : 0.0f;
 	float skyCloudStr  = world ? g_cfg.skyClouds  : 0.0f;
 	float dynLightStr  = world ? g_cfg.dynLights  : 0.0f;
 	int tonemapMode = world ? g_cfg.tonemapMode : 0;
 	float clarity = world ? g_cfg.clarity : 0;
-	m_activeDepthSrv = (pre.useDirectDepth && m_directDepthSrv[slot]) ? m_directDepthSrv[slot] : m_sharedDepthSrv[slot];
-	m_activeRaw3dSrv = pre.hasHudDraws ? m_shared3dSrv[slot] : m_sharedSrv[slot];
-	bool has3dMask = world && qf.has3dMask && m_activeRaw3dSrv && (g_cfg.depthCas || g_cfg.brightness != 100 || ssrQuality > 0);
+	const bool wantDlaa = world && (g_cfg.dlssMode == 1) && (g_cfg.renderScale <= 1.01f) &&
+	                      !m_dlssBridge.IsUnavailable() && (m_dlssPrepPS != nullptr);
+	if (!wantDlaa && g_cfg.dlssMode == 0 && m_dlssBridge.IsActive())
+		m_dlssBridge.ReleaseSession();
+
+	m_activeDepthSrv   = (pre.useDirectDepth && m_directDepthSrv[slot]) ? m_directDepthSrv[slot] : m_sharedDepthSrv[slot];
+	m_activeRaw3dSrv   = pre.hasHudDraws ? m_shared3dSrv[slot] : m_sharedSrv[slot];
+	m_activeMatMaskSrv = m_matMaskSrv[slot];
+	bool has3dMask = world && qf.has3dMask && m_activeRaw3dSrv &&
+	                 (g_cfg.depthCas || g_cfg.brightness != 100 || ssrQuality > 0 || wantDlaa);
 	bool hasLut = world && (m_lutSrv != nullptr && m_lutSize >= 2.0f);
 	bool hasDepth = world && qf.hasDepth && (m_activeDepthSrv != nullptr);
 
@@ -3323,14 +3805,18 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		}
 	}
 
-	bool wantWorldLight = (sunShadowStr > 0.001f || pbrStr > 0.001f || skyCloudStr > 0.001f || dynLightStr > 0.001f) &&
+	const bool hasCsm = world && pre.csm.valid && pre.csm.srv != nullptr;
+	bool wantWorldLight = (hasCsm || sunShadowStr > 0.001f || pbrStr > 0.001f || carPbrStr > 0.001f ||
+	                       winReflStr > 0.001f || skyCloudStr > 0.001f || dynLightStr > 0.001f) &&
 	                      hasDepth && qf.cam.hasViewProj && (m_worldLightPS != nullptr);
+	bool wantVolNeon = (sunShaftsStr > 0.001f || neonGlowStr > 0.001f) &&
+	                   hasDepth && qf.cam.hasViewProj && (m_volCompositePS != nullptr);
 	bool wantAo    = (aoQuality > 0 && hasDepth && m_aoPS != nullptr);
 	bool wantSsr   = (ssrQuality > 0 && hasDepth && qf.cam.hasViewProj && !qf.cam.inInterior && m_ssrPS != nullptr);
 	bool wantSsgi  = (giStr > 0.001f && hasDepth && m_ssgiPS != nullptr);
-	bool wantTaa   = (aaQuality >= 3 && hasDepth && qf.cam.hasViewProj && m_taaPS != nullptr);
+	bool wantTaa   = (aaQuality >= 3 && !wantDlaa && hasDepth && qf.cam.hasViewProj && m_taaPS != nullptr);
 	bool wantBloom = (bloomStr > 0.001f && m_bloomPrePS != nullptr);
-	bool wantDepthPyr = wantWorldLight || wantAo || wantSsr || wantSsgi || wantTaa;
+	bool wantDepthPyr = wantWorldLight || wantVolNeon || wantAo || wantSsr || wantSsgi || wantTaa;
 
 	bool depthPyrReady = wantDepthPyr && BuildDepthPyramid(slot, qf.cam);
 
@@ -3340,34 +3826,49 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		HiZInvalidate();
 	}
 
-	// Compute shared exact 64-bit inverse ViewProj and camera world pos ONCE for WorldLighting, SSR, and Temporal passes
+	// Compute shared exact 64-bit inverse ViewProj and camera world pos ONCE for WorldLighting, Volumetric, SSR, DLAA, and Temporal passes
 	double currVP[16] = {};
 	double invCurrVP[16] = {};
 	float  camPosW[3] = {};
+	float  camFwdW[3] = { 0.0f, 1.0f, 0.0f };
 	bool   validCurrVP = false;
-	if (depthPyrReady && qf.cam.hasViewProj && (wantWorldLight || wantSsr || wantAo || wantSsgi || wantTaa)) {
+	if (qf.cam.hasViewProj && (depthPyrReady || wantDlaa) &&
+	    (wantWorldLight || wantVolNeon || wantSsr || wantAo || wantSsgi || wantTaa || wantDlaa)) {
 		for (int k = 0; k < 16; ++k) currVP[k] = (double)qf.cam.viewProj[k];
 		validCurrVP = Invert4x4Double(currVP, invCurrVP);
 		const float *vm = qf.cam.viewMat;
 		camPosW[0] = -(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]);
 		camPosW[1] = -(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]);
 		camPosW[2] = -(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]);
+		const float fl = sqrtf(vm[2] * vm[2] + vm[6] * vm[6] + vm[10] * vm[10]);
+		if (fl > 1e-4f) { camFwdW[0] = vm[2] / fl; camFwdW[1] = vm[6] / fl; camFwdW[2] = vm[10] / fl; }
 	}
 
-	const bool needHudRestore = pre.hasHudDraws && has3dMask && g_cfg.depthCas && m_hudRestorePS;
+	const bool needHudRestore = pre.hasHudDraws && has3dMask && (g_cfg.depthCas || wantDlaa) && m_hudRestorePS;
 	const bool skipWlFull = (!pre.hasHudDraws || needHudRestore) && has3dMask;
 	bool hasWorldLight = false;
 	if (wantWorldLight && depthPyrReady && validCurrVP) {
-		hasWorldLight = RenderWorldLighting(slot, has3dMask, skipWlFull, sunShadowStr, pbrStr, skyCloudStr, dynLightStr,
-		                                    compareSplitNorm, qf.cam, invCurrVP, camPosW);
+		hasWorldLight = RenderWorldLighting(slot, has3dMask, skipWlFull, sunShadowStr, pbrStr, carPbrStr, winReflStr, skyCloudStr, dynLightStr,
+		                                    compareSplitNorm, qf.cam, invCurrVP, camPosW, hasCsm ? &pre.csm : nullptr);
 	}
 	m_activeFullSrv = (hasWorldLight && !skipWlFull) ? m_litFullSrv : m_sharedSrv[slot];
 	m_active3dSrv   = hasWorldLight ? m_lit3dSrv : m_activeRaw3dSrv;
 
-	// Compute shared currClip -> prevClip reprojection matrix ONCE for Temporal XeGTAO, SSGI & SMAA T2x
+	bool hasVolNeon = false;
+	if (wantVolNeon && depthPyrReady && validCurrVP) {
+		hasVolNeon = RenderVolumetricAndNeon(slot, sunShaftsStr, neonGlowStr, compareSplitNorm,
+		                                     qf.cam, invCurrVP, camPosW, hasCsm ? &pre.csm : nullptr);
+		if (hasVolNeon && m_volOut3dSrv) {
+			m_active3dSrv = m_volOut3dSrv;
+			if (!has3dMask || !pre.hasHudDraws)
+				m_activeFullSrv = m_volOut3dSrv;
+		}
+	}
+
+	// Compute shared currClip -> prevClip reprojection matrix ONCE for Temporal XeGTAO, SSGI, SMAA T2x & Hardware DLAA
 	float reProjF[16] = {};
 	bool useTempHist = false;
-	if (depthPyrReady && (wantAo || wantSsgi || wantTaa) && qf.cam.hasViewProj) {
+	if (qf.cam.hasViewProj && ((depthPyrReady && (wantAo || wantSsgi || wantTaa)) || wantDlaa)) {
 		useTempHist = m_hasPrevViewProj && validCurrVP;
 		if (useTempHist) {
 			for (int r = 0; r < 4; ++r) {
@@ -3401,29 +3902,63 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		m_ssgiHasHist = false;
 	bool hasSsgi = wantSsgi && depthPyrReady && (m_ssgiOutputSrv != nullptr);
 
-	bool runSmaa = (aaQuality > 0 && m_smaaEdgePS != nullptr && m_smaaWeightPS != nullptr);
+	// Hardware NVIDIA DLAA (100% native resolution Tensor-Core AI Anti-Aliasing, native 2D HUD preserved)
+	bool usedDlaa = false;
+	if (wantDlaa && hasDepth && m_active3dSrv) {
+		bool resetHistory = !useTempHist || !m_hasPrevCamPose;
+		if (!resetHistory && validCurrVP) {
+			const float dx = camPosW[0] - m_prevCamPosW[0];
+			const float dy = camPosW[1] - m_prevCamPosW[1];
+			const float dz = camPosW[2] - m_prevCamPosW[2];
+			const float dotFwd = camFwdW[0] * m_prevCamFwdW[0] + camFwdW[1] * m_prevCamFwdW[1] + camFwdW[2] * m_prevCamFwdW[2];
+			if ((dx * dx + dy * dy + dz * dz) > 144.0f || dotFwd < 0.35f)
+				resetHistory = true;
+		}
+		float emaMs = LoadAtomicFloat(&m_emaFrameMsBits);
+		if (emaMs < 0.5f || emaMs > 200.0f) emaMs = 16.67f;
+		ID3D11ShaderResourceView *dlaaSrv = RunDlaa(
+			slot, pre.jitterX, pre.jitterY,
+			hasAo, aoStrength, ssrOutput, hasSsgi, giStr,
+			reProjF, useTempHist, resetHistory, emaMs, qf.frameId);
+		if (dlaaSrv) {
+			m_active3dSrv = dlaaSrv;
+			if (!has3dMask || !pre.hasHudDraws)
+				m_activeFullSrv = dlaaSrv;
+			usedDlaa = true;
+		}
+		if (validCurrVP) {
+			memcpy(m_prevCamPosW, camPosW, sizeof(m_prevCamPosW));
+			memcpy(m_prevCamFwdW, camFwdW, sizeof(m_prevCamFwdW));
+			m_hasPrevCamPose = true;
+		} else {
+			m_hasPrevCamPose = false;
+		}
+	} else {
+		m_hasPrevCamPose = false;
+	}
+
+	bool runSmaa = !usedDlaa && (aaQuality > 0 && m_smaaEdgePS != nullptr && m_smaaWeightPS != nullptr);
 	if (runSmaa)
-		RenderSmaa(slot, (aaQuality >= 2) ? 2 : 1, has3dMask, hasDepth, hasAo ? m_aoOutputSrv : nullptr, qf.cam);
+		RenderSmaa(slot, (aaQuality >= 2) ? 2 : 1, has3dMask, hasDepth,
+		           hasAo ? m_aoOutputSrv : nullptr, qf.cam);
 	bool hasSmaa = runSmaa && (m_smaaWeightSrv != nullptr);
 
-	if (wantTaa && depthPyrReady)
+	if (wantTaa && !usedDlaa && depthPyrReady)
 		RenderTaa(slot, has3dMask, hasSmaa, reProjF, useTempHist, qf.cam);
 	else
 		m_taaHasHist = false;
-	bool hasTaa = wantTaa && depthPyrReady && (m_taaOutputSrv != nullptr);
+	bool hasTaa = wantTaa && !usedDlaa && depthPyrReady && (m_taaOutputSrv != nullptr);
 
 	// Save current Mip 0 linear depth + View*Proj ONCE after all temporal passes complete
 	if (depthPyrReady && (wantAo || wantSsgi || wantTaa) && m_aoPrevDepthTex && m_aoDepthTex) {
 		m_ctx->CopySubresourceRegion(m_aoPrevDepthTex, 0, 0, 0, 0, m_aoDepthTex, 0, nullptr);
-		if (validCurrVP) {
-			for (int k = 0; k < 16; ++k) m_prevViewProj[k] = currVP[k];
-			m_prevNearZ = qf.cam.nearZ;
-			m_prevFarZ  = qf.cam.farZ;
-			m_hasPrevViewProj = true;
-		} else {
-			m_hasPrevViewProj = false;
-		}
-	} else if (!wantAo && !wantSsgi && !wantTaa) {
+	}
+	if ((wantAo || wantSsgi || wantTaa || wantDlaa) && validCurrVP) {
+		for (int k = 0; k < 16; ++k) m_prevViewProj[k] = currVP[k];
+		m_prevNearZ = qf.cam.nearZ;
+		m_prevFarZ  = qf.cam.farZ;
+		m_hasPrevViewProj = true;
+	} else {
 		m_hasPrevViewProj = false;
 	}
 
@@ -3449,10 +3984,14 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 
 	float compareSplitPx = -1.0f;
 
+	const bool postHasAo   = usedDlaa ? false : hasAo;
+	const bool postHasSsr  = usedDlaa ? false : hasSsr;
+	const bool postHasSsgi = usedDlaa ? false : hasSsgi;
 	bool is10Bit = (m_swapFormat == DXGI_FORMAT_R10G10B10A2_UNORM);
 	bool hasAnyPostFx = (sharp > 0.001f) || (fabsf(vib) > 0.001f) || (clarity > 0.001f) ||
 	                    (fogStr > 0.001f) || (tonemapMode > 0) || (compareSplitNorm >= 0.0f) ||
-	                    gammaActive || deband || hasWorldLight || hasAo || hasSsr || hasSsgi ||
+	                    gammaActive || deband || hasWorldLight || hasVolNeon || usedDlaa ||
+	                    postHasAo || postHasSsr || postHasSsgi ||
 	                    hasRainDrops || hasBloom || hasTaa || hasSmaa || hasLut;
 	bool needShader = is10Bit || (m_gameW != m_swapW || m_gameH != m_swapH) || hasAnyPostFx;
 
@@ -3499,16 +4038,16 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		if (usePoint)          postFlags |= 4u;
 		if (deband)            postFlags |= 8u;
 		if (bicubicSsaa)       postFlags |= 16u;
-		if (hasAo)             postFlags |= 32u;
+		if (postHasAo)         postFlags |= 32u;
 		if (hasLut)            postFlags |= 64u;
 		if (g_cfg.depthCas)    postFlags |= 128u;
 		if (hasSmaa)           postFlags |= 256u;
 		if (hasDepth)          postFlags |= 512u;
-		if (hasSsr)            postFlags |= 1024u;
+		if (postHasSsr)        postFlags |= 1024u;
 		if (hasTaa)            postFlags |= 2048u;
 		if (hasBloom)          postFlags |= 4096u;
 		if (qf.cam.inInterior) postFlags |= 8192u;
-		if (hasSsgi)           postFlags |= 16384u;
+		if (postHasSsgi)       postFlags |= 16384u;
 		if (hasRainDrops)      postFlags |= 32768u;
 
 		// Transform world sun direction into camera view space (aligned with screen +X/+Y/+Z) for Mie forward scattering
@@ -3532,7 +4071,7 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 			cb->invDstH       = (m_swapH > 0) ? (1.0f / (float)m_swapH) : (1.0f / 1080.0f);
 			cb->sharpness     = sharp;
 			cb->vibrance      = vib;
-			cb->aoStrength    = hasAo ? aoStrength : 0.0f;
+			cb->aoStrength    = postHasAo ? aoStrength : 0.0f;
 			cb->lutSize       = hasLut ? m_lutSize : 0.0f;
 			cb->flags         = postFlags;
 			cb->debandThresh  = 0.026f;
@@ -3550,7 +4089,7 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 			cb->fogStart      = qf.cam.fogStart;
 			cb->projScaleX    = qf.cam.projScaleX;
 			cb->projScaleY    = qf.cam.projScaleY;
-			cb->giStrength    = hasSsgi ? giStr : 0.0f;
+			cb->giStrength    = postHasSsgi ? giStr : 0.0f;
 			cb->rainDropAmt   = rainDropAmt;
 			cb->timeSec        = (float)(GetTickCount() & 0xFFFFFu) * 0.001f;
 			cb->camPitchZ      = qf.cam.camPitchZ;
@@ -3560,20 +4099,20 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 			m_ctx->Unmap(m_postCB, 0);
 		}
 
-		const bool use3dForPost0 = (needHudRestore || !pre.hasHudDraws) && (m_active3dSrv != nullptr);
+		const bool use3dForPost0 = (needHudRestore || !pre.hasHudDraws || usedDlaa) && (m_active3dSrv != nullptr);
 		ID3D11SamplerState *smps[2] = { m_smpLinear, m_smpPoint };
 		ID3D11ShaderResourceView *srvs[11] = {
 			use3dForPost0 ? m_active3dSrv : m_activeFullSrv,
 			m_gammaSrv,
 			has3dMask ? m_active3dSrv : nullptr,
-			hasAo ? m_aoOutputSrv : nullptr,
+			postHasAo ? m_aoOutputSrv : nullptr,
 			hasLut ? m_lutSrv : nullptr,
 			hasSmaa ? m_smaaWeightSrv : nullptr,
 			hasDepth ? m_activeDepthSrv : nullptr,
-			ssrOutput,
+			postHasSsr ? ssrOutput : nullptr,
 			hasBloom ? m_bloomUpSrv[0] : nullptr,
 			hasTaa ? m_taaOutputSrv : nullptr,
-			hasSsgi ? m_ssgiOutputSrv : nullptr,
+			postHasSsgi ? m_ssgiOutputSrv : nullptr,
 		};
 
 		m_ctx->OMSetRenderTargets(1, &m_backBufferRtv, nullptr);

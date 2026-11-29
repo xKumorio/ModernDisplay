@@ -166,11 +166,15 @@ VsToPs EvalFfp3d(FfpVsIn inp, row_major float4x4 worldM, row_major float4x4 wvpM
 
 	float3 normW = float3(0.0f, 0.0f, 0.0f);
 	float3 normV = float3(0.0f, 0.0f, 0.0f);
+	float3 smoothN = float3(0.0f, 0.0f, 0.0f);
 	if (flags.x & kAttrNormal) {
 		float3 nw = inp.normal.x * invT0 + inp.normal.y * invT1 + inp.normal.z * invT2;
 		float nl2 = dot(nw, nw);
-		if (nl2 > 1e-10f)
-			normW = (flags.x & kStateNormNorm) ? (nw * rsqrt(nl2)) : nw;
+		if (nl2 > 1e-10f) {
+			float3 nwUnit = nw * rsqrt(nl2);
+			smoothN = nwUnit;
+			normW = (flags.x & kStateNormNorm) ? nwUnit : nw;
+		}
 		float3 nv = mul(normW, (float3x3)mView);
 		float nvl2 = dot(nv, nv);
 		if (nvl2 > 1e-10f)
@@ -262,7 +266,7 @@ VsToPs EvalFfp3d(FfpVsIn inp, row_major float4x4 worldM, row_major float4x4 wvpM
 	o.tex4 = float4(0.0f, 0.0f, 0.0f, 1.0f);
 	o.tex5 = float4(0.0f, 0.0f, 0.0f, 1.0f);
 	o.tex6 = float4(0.0f, 0.0f, 0.0f, 1.0f);
-	o.tex7 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+	o.tex7 = float4(smoothN, 1.0f);
 
 	float fogFactor = 1.0f;
 	if (flags.x & kStateFogEnable) {
@@ -489,6 +493,21 @@ struct FfpPixelOutput {
 	float4 coverage : SV_TARGET4;
 };
 
+FfpPixelOutput MakeFfpOutput(float4 cur, float3 smoothN)
+{
+	FfpPixelOutput o;
+	o.color = cur;
+	if (psFlags.x & (1u << 23u)) {
+		uint matTag = (psFlags.x >> 24u) & 0xFu;
+		float nl2 = dot(smoothN, smoothN);
+		float3 encN = (nl2 > 0.01f) ? (smoothN * rsqrt(nl2) * 0.5f + 0.5f) : float3(0.5f, 0.5f, 0.5f);
+		o.coverage = float4(encN, (float)matTag * (64.0f / 255.0f));
+	} else {
+		o.coverage = cur;
+	}
+	return o;
+}
+
 FfpPixelOutput ps_ffp(VsToPs inp)
 {
 	float4 diffIn = saturate(inp.col0);
@@ -585,9 +604,7 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 		DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
 	}
 
-	FfpPixelOutput output;
-	output.color = output.coverage = cur;
-	return output;
+	return MakeFfpOutput(cur, inp.tex7.xyz);
 }
 
 // Fast specialized FFP pixel shaders (~95% of GTA:SA + SA-MP pixels; bit-identical to ps_ffp):
@@ -599,9 +616,7 @@ FfpPixelOutput ps_ffp_1tex_fast(VsToPs inp)
 	uint aOp = stageOps[0].z;
 	float outA = (aOp == 4u) ? (diffIn.a * texCol.a) : ((aOp == 2u) ? texCol.a : diffIn.a);
 	float4 cur = float4(diffIn.rgb * texCol.rgb, outA);
-	FfpPixelOutput output;
-	output.color = output.coverage = cur;
-	return output;
+	return MakeFfpOutput(cur, inp.tex7.xyz);
 }
 
 // 2) Single-stage MODULATE(TEX, DIFFUSE) + fog + optional alpha-test (no specular)
@@ -627,9 +642,7 @@ FfpPixelOutput ps_ffp_1tex_fog_at(VsToPs inp)
 	if (alphaFunc != 0u) {
 		DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
 	}
-	FfpPixelOutput output;
-	output.color = output.coverage = cur;
-	return output;
+	return MakeFfpOutput(cur, inp.tex7.xyz);
 }
 
 // 3) Untextured diffuse-only (no bound tex or 0 stages), no specular, optional fog + alpha-test
@@ -651,9 +664,7 @@ FfpPixelOutput ps_ffp_notex(VsToPs inp)
 	if (alphaFunc != 0u) {
 		DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
 	}
-	FfpPixelOutput output;
-	output.color = output.coverage = cur;
-	return output;
+	return MakeFfpOutput(cur, inp.tex7.xyz);
 }
 
 // 4) Multi-texture 2D RHW batch pixel shader (up to 8 distinct textures per draw call!)

@@ -467,6 +467,48 @@ static void *__cdecl hkWeaponAtomicRender(void *atomic)
 static DWORD g_origRainHaze = 0;
 static DWORD g_origRainSplash = 0;
 
+static inline bool ShouldSuppressVanillaEntityShadows()
+{
+	// Hide GTA:SA's 2004 black circular ped blob and dark rectangular vehicle shadow decal
+	// whenever ModernDisplay's custom GPU shadow pipeline (CSM or Screen-Space Sun Shadows) is enabled.
+	return (g_cfg.backend == RenderBackend::D3D11 && g_cfg.csmQuality > 0) || g_cfg.sunShadows > 0.001f;
+}
+
+static DWORD g_origRtShadowUpdate = 0;
+static void __fastcall hkRtShadowUpdate(void *mgr, void *)
+{
+	if (ShouldSuppressVanillaEntityShadows()) return;
+	if (g_origRtShadowUpdate)
+		reinterpret_cast<void(__thiscall *)(void *)>(g_origRtShadowUpdate)(mgr);
+}
+
+static DWORD g_origDoRtShadow[2] = {};
+template <int Site>
+static void __fastcall hkDoRtShadowT(void *mgr, void *, void *entity)
+{
+	if (ShouldSuppressVanillaEntityShadows()) return;
+	if (g_origDoRtShadow[Site])
+		reinterpret_cast<void(__thiscall *)(void *, void *)>(g_origDoRtShadow[Site])(mgr, entity);
+}
+
+static DWORD g_origPedBlobShadow[2] = {};
+template <int Site>
+static void __cdecl hkPedBlobShadowT(void *ped, float dX, float dY, float fX, float fY, float sX, float sY)
+{
+	if (ShouldSuppressVanillaEntityShadows()) return;
+	if (g_origPedBlobShadow[Site])
+		reinterpret_cast<void(__cdecl *)(void *, float, float, float, float, float, float)>(g_origPedBlobShadow[Site])(ped, dX, dY, fX, fY, sX, sY);
+}
+
+static DWORD g_origVehShadow[5] = {};
+template <int Site>
+static void __cdecl hkVehShadowT(void *veh, int vehType)
+{
+	if (ShouldSuppressVanillaEntityShadows()) return;
+	if (g_origVehShadow[Site])
+		reinterpret_cast<void(__cdecl *)(void *, int)>(g_origVehShadow[Site])(veh, vehType);
+}
+
 // In GTA:SA 1.0 US, CWeather::AddRain (0x72A9A0) and CWeather::RenderRainStreaks (0x72AF70)
 // call CCullZones::CamNoRain (0x72DDB0) / PlayerNoRain (0x72DDC0), which suppress rain under
 // bridges and overpasses. Restrict rain suppression strictly to interiors (CGame::currArea != 0).
@@ -772,6 +814,19 @@ static void HookGtaInputMarker()
 	tryHookCall(0x7336D7, 0x7491C0, false, (void *)hkWeaponAtomicRender, &g_origWeaponAtomicRender, "Rain: equipped weapon");
 	tryHookCall(0x72AF59, 0x4AA440, false, (void *)hkRainHaze, &g_origRainHaze, "Rain: camera haze");
 	tryHookCall(0x72AD55, 0x4AA440, false, (void *)hkRainSplash, &g_origRainSplash, "Rain: surface splashes");
+
+	// Suppress GTA:SA's legacy black ped blob / realtime shadow and square vehicle underside decal when custom GPU shadows are active
+	// (leaves CShadows::StoreCarLightShadow at 0x70C500 untouched so headlights, brake lights & sirens stay 100% intact).
+	tryHookCall(0x53EA0D, 0x706AB0, true, (void *)hkRtShadowUpdate,       &g_origRtShadowUpdate,   "Shadows: realtime manager");
+	tryHookCall(0x5B1F3C, 0x706BA0, true, (void *)hkDoRtShadowT<0>,       &g_origDoRtShadow[0],    "Shadows: player realtime");
+	tryHookCall(0x5E68A8, 0x706BA0, true, (void *)hkDoRtShadowT<1>,       &g_origDoRtShadow[1],    "Shadows: ped realtime");
+	tryHookCall(0x5B1F81, 0x707B40, true, (void *)hkPedBlobShadowT<0>,    &g_origPedBlobShadow[0], "Shadows: player blob");
+	tryHookCall(0x5E6900, 0x707B40, true, (void *)hkPedBlobShadowT<1>,    &g_origPedBlobShadow[1], "Shadows: ped blob");
+	tryHookCall(0x6ABCF5, 0x70BDA0, true, (void *)hkVehShadowT<0>,        &g_origVehShadow[0],     "Shadows: car decal");
+	tryHookCall(0x6BD667, 0x70BDA0, true, (void *)hkVehShadowT<1>,        &g_origVehShadow[1],     "Shadows: bike decal");
+	tryHookCall(0x6C0B21, 0x70BDA0, true, (void *)hkVehShadowT<2>,        &g_origVehShadow[2],     "Shadows: bmx decal");
+	tryHookCall(0x6C58A0, 0x70BDA0, true, (void *)hkVehShadowT<3>,        &g_origVehShadow[3],     "Shadows: heli decal");
+	tryHookCall(0x6CA73A, 0x70BDA0, true, (void *)hkVehShadowT<4>,        &g_origVehShadow[4],     "Shadows: plane decal");
 
 	// Hook CCullZones::CamNoRain (0x72DDB0) and PlayerNoRain (0x72DDC0) calls inside
 	// CWeather::AddRain (0x72A9A0) and CWeather::RenderRainStreaks (0x72AF70) so rain does not

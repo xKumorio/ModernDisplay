@@ -28,6 +28,8 @@ struct HiZStats {
 	uint64_t culledByType[5] = {};
 	uint64_t testedAtomic    = 0;  // Direct AtomicDefaultRenderCallBack (SA-MP SetObjectMaterial / alpha / props)
 	uint64_t culledAtomic    = 0;
+	uint64_t testedFx        = 0;  // Particle systems (FxSystem_c::IsVisible -> FxFrustumInfo_c::IsCollision)
+	uint64_t culledFx        = 0;
 	uint64_t skipMinDist     = 0;
 	uint64_t skipUninst      = 0;
 	uint64_t skipNearPlane   = 0;
@@ -38,6 +40,7 @@ struct HiZStats {
 	uint32_t skipMotion      = 0;
 	bool     hookInstalled   = false;
 	bool     atomicHooked    = false;
+	bool     fxHooked        = false;
 	bool     activeNow       = false;
 };
 

@@ -47,6 +47,7 @@ enum class CmdOp : uint8_t {
 	DrawIndexedUP,
 	Snapshot3D,
 	CopyActorSlot,
+	SetMaterialTag,
 };
 
 struct alignas(4) CmdHeader {
@@ -174,12 +175,13 @@ public:
 		const uint32_t alignedOff = (uint32_t)((m_arenaBytes + 15u) & ~15u);
 		const size_t end = (size_t)alignedOff + bytes;
 		if (end > m_arenaCap) GrowArena(end);
-		if (end <= m_arenaCap) {
+		if (end <= m_arenaCap && m_arena) {
 			m_arenaBytes = end;
 			if (src && bytes > 0)
 				memcpy(m_arena + alignedOff, src, bytes);
+			return alignedOff;
 		}
-		return alignedOff;
+		return ~0u;
 	}
 
 	uint8_t *ReserveArena(uint32_t bytes, uint32_t &outOff)
@@ -226,7 +228,7 @@ public:
 	const uint8_t *CmdData() const { return m_cmdData; }
 	size_t         CmdSize() const { return m_cmdBytes; }
 	const uint8_t *ArenaData() const { return m_arena; }
-	uint8_t       *ArenaMut(uint32_t off) { return m_arena ? (m_arena + off) : nullptr; }
+	uint8_t       *ArenaMut(uint32_t off) { return (m_arena && off < m_arenaBytes) ? (m_arena + off) : nullptr; }
 	size_t         ArenaSize() const { return m_arenaBytes; }
 	bool           Empty() const { return m_cmdBytes == 0; }
 
@@ -381,14 +383,43 @@ struct PayCopyActorSlot {
 	int              slot;
 };
 
+struct PaySetMaterialTag {
+	uint8_t tag; // 0 = world, 1 = vehicle, 2 = ped
+	uint8_t pad[3];
+};
+
+struct CsmCameraInput {
+	float viewMat[16]    = {};
+	float viewProj[16]   = {};
+	float sunDirWorld[3] = {};
+	float rain           = 0.0f;
+	bool  hasViewProj    = false;
+	bool  inInterior     = false;
+	int   quality        = 0; // 0=off, 1=1024, 2=2048
+	// Native NVIDIA DLAA Halton(2,3) subpixel jitter (native 2D HUD preserved)
+	UINT  nativeW        = 0;
+	UINT  nativeH        = 0;
+	int   jitterPhases   = 0; // 0=off, 8=DLAA
+};
+
 struct ExecuteResult {
 	bool hudCoverage    = false;
 	bool useDirectDepth = false;
 	bool hasHudDraws    = true;
+	ID3D11ShaderResourceView *csmSrv = nullptr;
+	float csmLightVP[2][16] = {};
+	float csmWorldTexel[2]  = {};
+	float csmInvRes         = 0.0f;
+	float csmSplitDist[2]   = { 26.0f, 128.0f };
+	bool  csmValid          = false;
+	// Native DLAA jitter outputs
+	float jitterX       = 0.0f;
+	float jitterY       = 0.0f;
+	bool  jitterActive  = false;
 };
 
 // D3D11 Render-Thread Executor: Two-Phase CB1-Ring + Front-to-Back Opaque/Cutout Sorting + Auto GPU Instancing +
-// Specialized FFP Pixel Shaders + Multi-Texture 2D Batching + CB Dedup + Zero-Copy Arena Ring + Lazy Snapshots.
+// Specialized FFP Pixel Shaders + Multi-Texture 2D Batching + CB Dedup + Zero-Copy Arena Ring + Lazy Snapshots + CSM.
 class D3D11Executor {
 public:
 	bool Init(ID3D11Device *dev);
@@ -397,10 +428,11 @@ public:
 	void BindSlotTargets(ID3D11Texture2D *const colorTex[2], ID3D11Texture2D *const world3dTex[2],
 	                     ID3D11Texture2D *const depthTex[2], ID3D11Texture2D *const depthSnapTex[2],
 	                     ID3D11Texture2D *const actorTex[2], ID3D11RenderTargetView *const hudRtv[2],
-	                     bool hasDirectDepth = false);
+	                     bool hasDirectDepth = false, ID3D11RenderTargetView *const matMaskRtv[2] = nullptr);
 
 	// Replays all commands in cmd onto ctx (always called on the D3D11 Render Thread!)
-	ExecuteResult Execute(ID3D11DeviceContext *ctx, const FrameCmdBuffer &cmd, int profSlot = -1);
+	ExecuteResult Execute(ID3D11DeviceContext *ctx, const FrameCmdBuffer &cmd, int profSlot = -1,
+	                      const CsmCameraInput *csmCam = nullptr);
 
 	// Reset cached D3D11 context bindings at frame start (since D3D11Presenter modifies m_ctx between frames!)
 	void ResetContextCache();
@@ -574,6 +606,7 @@ private:
 		UINT                     indexCount = 0;
 		UINT                     startIndex = 0;
 		INT                      baseVertex = 0;
+		uint32_t                 alphaRefBits = 0;
 	};
 
 	struct Batch2DState {
@@ -653,10 +686,41 @@ private:
 	void ExecuteClear(ID3D11DeviceContext *ctx, const PayClear &p, bool scissorEnable, const uint8_t *arena);
 	void ExecuteStretchRect(ID3D11DeviceContext *ctx, const PayStretchRect &p);
 	void BindReplayTargets(ID3D11DeviceContext *ctx);
+	void ApplyReplayViewportAndScissor(ID3D11DeviceContext *ctx);
 
 	bool GrowRingVB(UINT needBytes);
 	bool GrowRingIB(UINT needBytes);
 	void ReleaseDeferredFrameRefs();
+
+	// Render-Thread 2-Cascade Sun Shadow Maps (CSM — 0% game CPU)
+	struct CsmDrawItem {
+		ID3D11InputLayout        *il = nullptr;
+		ID3D11Buffer             *vb0 = nullptr;
+		UINT                      vbStride = 0;
+		UINT                      vbOff = 0;
+		ID3D11Buffer             *ib = nullptr;
+		DXGI_FORMAT               ibFmt = DXGI_FORMAT_R16_UINT;
+		D3D11_PRIMITIVE_TOPOLOGY  topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+		UINT                      indexCount = 0;
+		UINT                      startIndex = 0;
+		INT                       baseVertex = 0;
+		UINT                      baseWorld = 0;
+		UINT                      instCount = 1;
+		ID3D11ShaderResourceView *srv0 = nullptr;
+		ID3D11SamplerState       *smp0 = nullptr;
+		uint32_t                  alphaRefBits = 0;
+		bool                      isCutout = false;
+		bool                      isSkinned = false;
+		ID3D11VertexShader       *skinVS = nullptr;
+		UINT                      skinConstOff = 0; // float4 offset into m_csmSkinConsts
+		UINT                      skinConstCount = 0;
+		uint32_t                  skinUbyte4Mask = 0;
+		uint32_t                  skinShortMask = 0;
+	};
+	bool EnsureCsmTargets(UINT res);
+	void ReleaseCsmTargets();
+	void RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1,
+	                         const CsmCameraInput &cam, ExecuteResult &outRes);
 
 	ID3D11Device *m_dev = nullptr;
 	bool          m_hasCbOffsetting = false;
@@ -747,6 +811,17 @@ private:
 	D3D11_RECT              m_repScissor = { 0, 0, 1, 1 };
 	ID3D11Texture2D        *m_repAfter3dColor = nullptr;
 	ID3D11RenderTargetView *m_repHudRtv = nullptr;
+	ID3D11RenderTargetView *m_slotMatMaskRtv[2] = {};
+	ID3D11RenderTargetView *m_repMatMaskRtv = nullptr;
+	ID3D11Texture2D        *m_repMatMaskColor = nullptr;
+	uint8_t                 m_matTag = 0;
+
+	// Native NVIDIA DLAA Halton(2,3) Subpixel Jitter
+	int                       m_execSlot = -1;
+	bool                      m_execJitterActive = false;
+	float                     m_execJitterNdcX = 0.0f;
+	float                     m_execJitterNdcY = 0.0f;
+	uint32_t                  m_dlssJitterIdx = 0;
 
 	// PSO Caches
 	std::unordered_map<uint64_t, ID3D11BlendState *>        m_blendCache;
@@ -916,6 +991,28 @@ private:
 	UINT                      m_stretchTmpW = 0;
 	UINT                      m_stretchTmpH = 0;
 	DXGI_FORMAT               m_stretchTmpFmt = DXGI_FORMAT_UNKNOWN;
+
+	// Cascaded Shadow Maps (CSM) Render-Thread resources
+	static constexpr UINT     kCsmMaxWorlds = 32768u;
+	static constexpr UINT     kCsmDrawCbMax = 4096u;
+	ID3D11VertexShader       *m_csmInstVS = nullptr;
+	ID3D11PixelShader        *m_csmCutoutPS = nullptr;
+	ID3D11RasterizerState    *m_csmRast = nullptr;
+	ID3D11DepthStencilState  *m_csmDsState = nullptr;
+	ID3D11Buffer             *m_csmFrameCB = nullptr;
+	ID3D11Buffer             *m_csmDrawCB = nullptr; // CB1-offsettable ring of 256B CsmDrawInfo slices
+	ID3D11Buffer             *m_csmWorldBuf = nullptr;
+	ID3D11ShaderResourceView *m_csmWorldSrv = nullptr;
+	ID3D11Texture2D          *m_csmTex = nullptr;
+	ID3D11DepthStencilView   *m_csmDsv[2] = {};
+	ID3D11ShaderResourceView *m_csmSrv = nullptr;
+	UINT                      m_csmRes = 0;
+	bool                      m_csmRecording = false;
+	int                       m_csmSlot = -1;
+	std::vector<CsmDrawItem>  m_csmDraws;
+	std::vector<float>        m_csmWorlds;     // 16 floats per instance world matrix
+	std::vector<float>        m_csmSkinConsts; // 4 floats per D3D9 VS const register
+	std::vector<uint8_t>      m_csmDrawCbStaging;
 };
 
 } // namespace d11

@@ -8,6 +8,11 @@
 #include <math.h>
 #include <string.h>
 
+namespace d11 {
+void SetD11EntityMaterialTag(uint8_t tag);
+uint8_t GetD11EntityMaterialTag();
+} // namespace d11
+
 namespace {
 
 static constexpr UINT kMipW[kHiZLevels] = { 128, 64, 32, 16, 8, 4, 2 };
@@ -39,6 +44,7 @@ int              g_renderWriteIdx = 0;
 const BYTE *const *g_modelInfoPtrs = nullptr;
 BYTE              *g_trampoline = nullptr;
 BYTE              *g_atomicTrampoline = nullptr;
+BYTE              *g_vehTrampoline = nullptr;
 
 // Active main-thread per-frame culling state (touched strictly on the GTA main thread).
 const HiZPyramid *g_activePyr       = nullptr;
@@ -59,6 +65,8 @@ const BYTE       *g_localPedRwObj   = nullptr;
 const BYTE       *g_localVehRwObj   = nullptr;
 bool              g_hookInstalled   = false;
 bool              g_atomicHooked    = false;
+bool              g_fxHooked        = false;
+bool              g_vehHooked       = false;
 bool              g_loggedActive    = false;
 
 // Counters (main thread writes, UI/profiler reads).
@@ -72,6 +80,8 @@ uint64_t          g_testedByType[5] = {};
 uint64_t          g_culledByType[5] = {};
 uint64_t          g_testedAtomic    = 0;
 uint64_t          g_culledAtomic    = 0;
+uint64_t          g_testedFx        = 0;
+uint64_t          g_culledFx        = 0;
 uint64_t          g_skipMinDist     = 0;
 uint64_t          g_skipUninst      = 0;
 uint64_t          g_skipNearPlane   = 0;
@@ -79,11 +89,23 @@ uint64_t          g_skipNearEdge    = 0;
 uint32_t          g_activeFrames    = 0;
 uint32_t          g_skipMotion      = 0;
 
+struct FxSphere {
+	float    x, y, z;
+	float    radius;
+	uint32_t planeId;
+};
+
 typedef void(__cdecl *RenderOneNonRoad_t)(void *entity);
 RenderOneNonRoad_t g_origRenderOneNonRoad = nullptr;
 
 typedef void *(__cdecl *AtomicRender_t)(void *atomic);
 AtomicRender_t g_origAtomicRender = nullptr;
+
+typedef int(__thiscall *FxFrustumIsCollision_t)(void *frustumInfo, const FxSphere *sphere);
+FxFrustumIsCollision_t g_origFxIsCollision = nullptr;
+
+typedef void(__thiscall *VehicleRender_t)(void *veh);
+VehicleRender_t g_origVehicleRender = nullptr;
 
 static bool IsGtaSaUs10()
 {
@@ -306,7 +328,7 @@ static inline void FastSinCos(float x, float &outSin, float &outCos)
 // Packs all 8 W lanes into 2 vectors: 1 branchless near-plane test + 2 divps (4x fewer divides than per-corner divps).
 // Uses exact per-edge reprojection clamping (g_canClampLeft/Right/Top/Bottom) so boxes extending
 // off-screen along non-expanding edges are safely clamped to [0,1] without any pop-in risk.
-static inline bool TestClipBoxAgainstHiZ(const __m128 corners[8])
+static inline bool TestClipBoxAgainstHiZPyr(const HiZPyramid *pyr, const __m128 corners[8], bool allowEdgeClamp)
 {
 	const __m128 t01 = _mm_unpackhi_ps(corners[0], corners[1]); // [z0, z1, w0, w1]
 	const __m128 t23 = _mm_unpackhi_ps(corners[2], corners[3]); // [z2, z3, w2, w3]
@@ -316,7 +338,7 @@ static inline bool TestClipBoxAgainstHiZ(const __m128 corners[8])
 	const __m128 t67 = _mm_unpackhi_ps(corners[6], corners[7]); // [z6, z7, w6, w7]
 	const __m128 w4567 = _mm_movehl_ps(t67, t45);               // [w4, w5, w6, w7]
 
-	const __m128 vMinW = _mm_set1_ps(g_activePyr->meta.nearZ + 0.15f);
+	const __m128 vMinW = _mm_set1_ps(pyr->meta.nearZ + 0.15f);
 	// Reject if any corner has w <= minW or NaN (cmpgt is false for NaN too)
 	const __m128 okMask = _mm_and_ps(_mm_cmpgt_ps(w0123, vMinW), _mm_cmpgt_ps(w4567, vMinW));
 	if (_mm_movemask_ps(okMask) != 0xF) {
@@ -358,10 +380,10 @@ static inline bool TestClipBoxAgainstHiZ(const __m128 corners[8])
 		return false;
 	}
 	// Clamp any overhanging edge ONLY if the current frustum did not expand past that Hi-Z edge.
-	if (u0 < 0.01f) { if (g_canClampLeft)   u0 = 0.0f; else { ++g_skipNearEdge; return false; } }
-	if (u1 > 0.99f) { if (g_canClampRight)  u1 = 1.0f; else { ++g_skipNearEdge; return false; } }
-	if (v0 < 0.01f) { if (g_canClampTop)    v0 = 0.0f; else { ++g_skipNearEdge; return false; } }
-	if (v1 > 0.99f) { if (g_canClampBottom) v1 = 1.0f; else { ++g_skipNearEdge; return false; } }
+	if (u0 < 0.01f) { if (allowEdgeClamp && g_canClampLeft)   u0 = 0.0f; else { ++g_skipNearEdge; return false; } }
+	if (u1 > 0.99f) { if (allowEdgeClamp && g_canClampRight)  u1 = 1.0f; else { ++g_skipNearEdge; return false; } }
+	if (v0 < 0.01f) { if (allowEdgeClamp && g_canClampTop)    v0 = 0.0f; else { ++g_skipNearEdge; return false; } }
+	if (v1 > 0.99f) { if (allowEdgeClamp && g_canClampBottom) v1 = 1.0f; else { ++g_skipNearEdge; return false; } }
 
 	const float testZ = mn[2] - 0.0005f;
 	if (testZ <= 0.0f) return false;
@@ -391,7 +413,7 @@ static inline bool TestClipBoxAgainstHiZ(const __m128 corners[8])
 	if (ty0 >= mh) ty0 = mh - 1u;
 	if (ty1 >= mh) ty1 = mh - 1u;
 
-	const float *mip = g_activePyr->texels + kMipOff[lvl];
+	const float *mip = pyr->texels + kMipOff[lvl];
 	float occZ = 0.0f;
 	for (UINT y = ty0; y <= ty1; ++y) {
 		const float *row = mip + y * mw;
@@ -400,6 +422,11 @@ static inline bool TestClipBoxAgainstHiZ(const __m128 corners[8])
 		}
 	}
 	return testZ > occZ;
+}
+
+static inline bool TestClipBoxAgainstHiZ(const __m128 corners[8])
+{
+	return TestClipBoxAgainstHiZPyr(g_activePyr, corners, true);
 }
 
 // Conservative SSE2 test of an entity's world-space oriented bounding box against the Hi-Z pyramid.
@@ -700,13 +727,131 @@ static bool ShouldCullAtomicSafe(const void *atomic)
 	}
 }
 
+static bool ShouldCullFxSphere(const FxSphere *s)
+{
+	if (!s || !g_cfg.hizCull || g_paused) return false;
+	if (*reinterpret_cast<const int *>(0x00B72914) != 0) return false; // interior
+
+	const float cx = s->x, cy = s->y, cz = s->z, r = s->radius;
+	if (!IsFiniteFloat(cx) || !IsFiniteFloat(cy) || !IsFiniteFloat(cz) || !IsFiniteFloat(r)) return false;
+	if (r <= 0.05f || r > 22.0f) return false; // never cull giant weather/smoke or zero-radius emitters
+
+	// Read live RenderWare camera LTM for accurate motion guard during CGame::Process -> FxManager_c::Update
+	const BYTE *rwCam = *reinterpret_cast<const BYTE *const *>(0x00C1703C);
+	if (!rwCam) return false;
+	const BYTE *frame = *reinterpret_cast<const BYTE *const *>(rwCam + 0x04);
+	if (!frame) return false;
+	const float *ltm = reinterpret_cast<const float *>(frame + 0x50);
+	const float camFwdX = ltm[8],  camFwdY = ltm[9],  camFwdZ = ltm[10];
+	const float camPosX = ltm[12], camPosY = ltm[13], camPosZ = ltm[14];
+	if (!IsFiniteFloat(camPosX) || !IsFiniteFloat(camPosY) || !IsFiniteFloat(camPosZ)) return false;
+
+	const float dcx = cx - camPosX, dcy = cy - camPosY, dcz = cz - camPosZ;
+	const float minDist = r + 9.0f;
+	if (dcx * dcx + dcy * dcy + dcz * dcz < minDist * minDist)
+		return false;
+
+	AcquireSRWLockShared(&g_pyrLock);
+	const int idx = g_publishedIdx;
+	bool culled = false;
+	if (idx >= 0 && idx < 3) {
+		const HiZPyramid &pyr = g_pyr[idx];
+		if (pyr.meta.valid && !pyr.meta.inInterior) {
+			const float dmx = camPosX - pyr.meta.camPos[0];
+			const float dmy = camPosY - pyr.meta.camPos[1];
+			const float dmz = camPosZ - pyr.meta.camPos[2];
+			const float moveDistSq = dmx * dmx + dmy * dmy + dmz * dmz;
+			const float cosAng = camFwdX * pyr.meta.camFwd[0] + camFwdY * pyr.meta.camFwd[1] + camFwdZ * pyr.meta.camFwd[2];
+			if (moveDistSq <= 4.0f && cosAng >= 0.985f) {
+				++g_testedFx;
+				const float padR = r + 2.5f + sqrtf(moveDistSq) * 0.75f;
+				const float x0 = cx - padR, y0 = cy - padR, z0 = cz - padR;
+				const float ext = padR * 2.0f;
+
+				const float *vp = pyr.meta.viewProj;
+				const __m128 vp0 = _mm_loadu_ps(vp + 0);
+				const __m128 vp1 = _mm_loadu_ps(vp + 4);
+				const __m128 vp2 = _mm_loadu_ps(vp + 8);
+				const __m128 vp3 = _mm_loadu_ps(vp + 12);
+
+				const __m128 c000 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(x0), vp0),
+				                                          _mm_mul_ps(_mm_set1_ps(y0), vp1)),
+				                               _mm_add_ps(_mm_mul_ps(_mm_set1_ps(z0), vp2), vp3));
+				const __m128 vExt = _mm_set1_ps(ext);
+				const __m128 dx = _mm_mul_ps(vExt, vp0);
+				const __m128 dy = _mm_mul_ps(vExt, vp1);
+				const __m128 dz = _mm_mul_ps(vExt, vp2);
+
+				const __m128 c100 = _mm_add_ps(c000, dx);
+				const __m128 c010 = _mm_add_ps(c000, dy);
+				const __m128 c110 = _mm_add_ps(c100, dy);
+				const __m128 c001 = _mm_add_ps(c000, dz);
+				const __m128 c101 = _mm_add_ps(c100, dz);
+				const __m128 c011 = _mm_add_ps(c010, dz);
+				const __m128 c111 = _mm_add_ps(c110, dz);
+
+				const __m128 corners[8] = { c000, c100, c010, c110, c001, c101, c011, c111 };
+				if (TestClipBoxAgainstHiZPyr(&pyr, corners, false)) {
+					++g_culledFx;
+					culled = true;
+				}
+			}
+		}
+	}
+	ReleaseSRWLockShared(&g_pyrLock);
+	return culled;
+}
+
+static bool ShouldCullFxSphereSafe(const FxSphere *s)
+{
+	__try {
+		return ShouldCullFxSphere(s);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
+static int __fastcall hkFxFrustumIsCollision(void *frustumInfo, void * /*edx*/, const FxSphere *sphere)
+{
+	const int vis = g_origFxIsCollision ? g_origFxIsCollision(frustumInfo, sphere) : 1;
+	if (!vis) return 0;
+	if (ShouldCullFxSphereSafe(sphere))
+		return 0;
+	return vis;
+}
+
+static void __fastcall hkVehicleRender(void *veh, void * /*edx*/)
+{
+	const uint8_t prevTag = d11::GetD11EntityMaterialTag();
+	d11::SetD11EntityMaterialTag(1u);
+	if (g_origVehicleRender) g_origVehicleRender(veh);
+	d11::SetD11EntityMaterialTag(prevTag);
+}
+
+static uint8_t ReadEntityMatTagSafe(const void *entity)
+{
+	if (!entity) return 0u;
+	__try {
+		const uint8_t etype = reinterpret_cast<const BYTE *>(entity)[0x36] & 7u;
+		if (etype == 2u) return 1u; // CVehicle
+		if (etype == 3u) return 2u; // CPed
+		return 0u;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return 0u;
+	}
+}
+
 static void __cdecl hkRenderOneNonRoad(void *entity)
 {
 	if (g_frameActive && !g_paused && ShouldCullEntitySafe(entity))
 		return;
+	const uint8_t newTag = ReadEntityMatTagSafe(entity);
+	const uint8_t prevTag = d11::GetD11EntityMaterialTag();
+	d11::SetD11EntityMaterialTag(newTag);
 	++g_inRenderOneDepth;
 	g_origRenderOneNonRoad(entity);
 	--g_inRenderOneDepth;
+	d11::SetD11EntityMaterialTag(prevTag);
 }
 
 static void *__cdecl hkAtomicDefaultRenderCallBack(void *atomic)
@@ -792,7 +937,31 @@ void HiZInstallHook()
 		g_atomicHooked = InstallHook5Byte(0x007491C0, kExpectPushMovEsi, (void *)hkAtomicDefaultRenderCallBack,
 		                                  reinterpret_cast<void **>(&g_origAtomicRender), &g_atomicTrampoline,
 		                                  "AtomicDefaultRenderCallBack");
-		Log("HiZ: miPtrs=%p, atomicCull=%d", (const void *)g_modelInfoPtrs, g_atomicHooked ? 1 : 0);
+		// Hook the 5-byte CALL at 0x004AAF5A inside FxSystem_c::IsVisible (0x4AAF30 -> calls FxFrustumInfo_c::IsCollision at 0x4AA030).
+		__try {
+			BYTE *callSite = reinterpret_cast<BYTE *>(uintptr_t(0x004AAF5A));
+			if (callSite[0] == 0xE8) {
+				int32_t oldRel = 0;
+				memcpy(&oldRel, callSite + 1, 4);
+				g_origFxIsCollision = reinterpret_cast<FxFrustumIsCollision_t>(callSite + 5 + oldRel);
+				int32_t newRel = (int32_t)((BYTE *)&hkFxFrustumIsCollision - (callSite + 5));
+				BYTE patch[5] = { 0xE8 };
+				memcpy(patch + 1, &newRel, 4);
+				if (PatchBytes(callSite, patch, sizeof(patch))) {
+					g_fxHooked = true;
+					Log("HiZ: hooked FxSystem_c::IsVisible at 0x004AAF5A (orig=%p)", (void *)g_origFxIsCollision);
+				}
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			g_fxHooked = false;
+		}
+		// Hook CVehicle::Render (0x6D0E20: `mov eax, [0x00C97B24]`, 5 bytes) for 100% pixel-exact vehicle body tagging
+		static const BYTE kExpectVehRender[5] = { 0xA1, 0x24, 0x7B, 0xC9, 0x00 };
+		g_vehHooked = InstallHook5Byte(0x006D0E20, kExpectVehRender, (void *)hkVehicleRender,
+		                               reinterpret_cast<void **>(&g_origVehicleRender), &g_vehTrampoline,
+		                               "CVehicle::Render");
+		Log("HiZ: miPtrs=%p, atomicCull=%d, fxCull=%d, vehTag=%d", (const void *)g_modelInfoPtrs,
+		    g_atomicHooked ? 1 : 0, g_fxHooked ? 1 : 0, g_vehHooked ? 1 : 0);
 	}
 }
 
@@ -996,6 +1165,8 @@ HiZStats HiZGetStats(bool resetTotals)
 	}
 	s.testedAtomic  = g_testedAtomic;
 	s.culledAtomic  = g_culledAtomic;
+	s.testedFx      = g_testedFx;
+	s.culledFx      = g_culledFx;
 	s.skipMinDist   = g_skipMinDist;
 	s.skipUninst    = g_skipUninst;
 	s.skipNearPlane = g_skipNearPlane;
@@ -1006,6 +1177,7 @@ HiZStats HiZGetStats(bool resetTotals)
 	s.skipMotion    = g_skipMotion;
 	s.hookInstalled = g_hookInstalled;
 	s.atomicHooked  = g_atomicHooked;
+	s.fxHooked      = g_fxHooked;
 	AcquireSRWLockShared(&g_pyrLock);
 	const bool hasPub = (g_publishedIdx >= 0);
 	ReleaseSRWLockShared(&g_pyrLock);
@@ -1017,6 +1189,8 @@ HiZStats HiZGetStats(bool resetTotals)
 		memset(g_culledByType, 0, sizeof(g_culledByType));
 		g_testedAtomic  = 0;
 		g_culledAtomic  = 0;
+		g_testedFx      = 0;
+		g_culledFx      = 0;
 		g_skipMinDist   = 0;
 		g_skipUninst    = 0;
 		g_skipNearPlane = 0;

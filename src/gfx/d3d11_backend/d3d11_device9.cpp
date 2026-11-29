@@ -11,6 +11,7 @@
 #include "../../core/scheduler.h"
 
 #include <algorithm>
+#include <d3d11_1.h>
 #include <emmintrin.h>
 #include <intrin.h>
 #include <math.h>
@@ -92,7 +93,8 @@ static HRESULT RunD3dxLoadSurfaceHook(
 	// CPU LockRect fallback which would otherwise force synchronous GPU->CPU staging readbacks (rbSurf)!
 	D3D11Device9 *dev = GetActiveD3D11Device();
 	const bool filterOk = (Filter == 0xFFFFFFFFu) || (((Filter & 0x00670000u) == 0u) && ((Filter & 0xFFFFu) <= 5u));
-	if (dev && pDestSurface && pSrcSurface && !pDestPalette && !pSrcPalette && ColorKey == 0 && filterOk) {
+	if (dev && GetCurrentThreadId() == dev->MainThreadId() &&
+	    pDestSurface && pSrcSurface && !pDestPalette && !pSrcPalette && ColorKey == 0 && filterOk) {
 		D11Surface9 *s = nullptr;
 		D11Surface9 *d = nullptr;
 		if (SUCCEEDED(pSrcSurface->QueryInterface(IID_D11Surface9, (void **)&s)) && s) {
@@ -575,6 +577,7 @@ D3D11Device9::D3D11Device9(IDirect3D9 *parentD3D, HWND gameHwnd, const D3DPRESEN
 	: m_parentD3D(parentD3D), m_gameHwnd(gameHwnd), m_pp(pp), m_adapter(adapter),
 	  m_devType(devType), m_behaviorFlags(behaviorFlags), m_luid(luid), m_hasLuid(hasLuid)
 {
+	InitializeCriticalSectionAndSpinCount(&m_apiLock, 4000);
 	if (m_parentD3D) m_parentD3D->AddRef();
 	for (int i = 0; i < 256; ++i) {
 		WORD v = (WORD)((i << 8) | i);
@@ -631,10 +634,12 @@ D3D11Device9::~D3D11Device9()
 	DrainResourcePool(true);
 	for (auto &st : m_stagingPool) SafeRel(st.tex);
 	m_stagingPool.clear();
+	AcquireSRWLockExclusive(&m_texScratchLock);
 	for (int i = 0; i < kTexScratchSlots; ++i) {
 		if (m_texScratch[i].buf) { free(m_texScratch[i].buf); m_texScratch[i].buf = nullptr; }
 		m_texScratch[i] = {};
 	}
+	ReleaseSRWLockExclusive(&m_texScratchLock);
 	ReleaseGameTargets();
 	m_executor.Shutdown();
 	ShutdownShaderTranspiler();
@@ -643,6 +648,7 @@ D3D11Device9::~D3D11Device9()
 	m_mmcssGame = nullptr;
 	SchedulerShutdownProcess();
 	SafeRel(m_parentD3D);
+	DeleteCriticalSection(&m_apiLock);
 }
 
 void D3D11Device9::InitDefaultState()
@@ -741,6 +747,7 @@ bool D3D11Device9::Initialize()
 	m_pp.BackBufferHeight = gameH;
 	m_pp.BackBufferFormat = D3DFMT_A8R8G8B8;
 
+	m_mainThreadId = GetCurrentThreadId();
 	g_activeD11 = this;
 	HookWindowProc();
 	if (m_borderless) ApplyBorderless(true);
@@ -824,12 +831,13 @@ void D3D11Device9::ReleaseGameTargets()
 	for (int i = 0; i < 2; ++i) {
 		SafeRel(m_colorSrv[i]); SafeRel(m_colorRtv[i]); SafeRel(m_colorTex[i]);
 		SafeRel(m_hudWeightSrv[i]); SafeRel(m_hudWeightRtv[i]);
+		SafeRel(m_matMaskSrv[i]); SafeRel(m_matMaskRtv[i]);
 		SafeRel(m_world3dSrv[i]); SafeRel(m_world3dTex[i]);
 		SafeRel(m_depthDirectSrv[i]); SafeRel(m_depthDsv[i]); SafeRel(m_depthTex[i]);
 		SafeRel(m_depthSnapSrv[i]); SafeRel(m_depthSnapTex[i]);
 		SafeRel(m_actorSrv[i]); SafeRel(m_actorTex[i]);
 	}
-	m_executor.BindSlotTargets(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false);
+	m_executor.BindSlotTargets(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false, nullptr);
 }
 
 bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
@@ -891,6 +899,15 @@ bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 				SafeRel(m_hudWeightRtv[i]);
 			hudWeight->Release();
 		}
+		D3D11_TEXTURE2D_DESC matMaskDesc = hudDesc;
+		matMaskDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		ID3D11Texture2D *matMask = nullptr;
+		if (SUCCEEDED(dev->CreateTexture2D(&matMaskDesc, nullptr, &matMask))) {
+			if (FAILED(dev->CreateRenderTargetView(matMask, nullptr, &m_matMaskRtv[i])) ||
+			    FAILED(dev->CreateShaderResourceView(matMask, nullptr, &m_matMaskSrv[i])))
+				SafeRel(m_matMaskRtv[i]);
+			matMask->Release();
+		}
 		if (m_playerMirror.handles[i] &&
 		    SUCCEEDED(dev->OpenSharedResource(m_playerMirror.handles[i], __uuidof(ID3D11Texture2D), (void **)&m_actorTex[i])) && m_actorTex[i]) {
 			if (FAILED(dev->CreateShaderResourceView(m_actorTex[i], nullptr, &m_actorSrv[i])))
@@ -903,10 +920,10 @@ bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 	}
 
 	const bool directDepthOk = (m_depthDirectSrv[0] != nullptr && m_depthDirectSrv[1] != nullptr);
-	m_executor.BindSlotTargets(m_colorTex, m_world3dTex, m_depthTex, m_depthSnapTex, m_actorTex, m_hudWeightRtv, directDepthOk);
+	m_executor.BindSlotTargets(m_colorTex, m_world3dTex, m_depthTex, m_depthSnapTex, m_actorTex, m_hudWeightRtv, directDepthOk, m_matMaskRtv);
 	m_presenter.BindNativeTextures(m_colorTex, m_colorSrv, m_world3dTex, m_world3dSrv,
 	                               m_depthSnapTex, m_depthSnapSrv, m_actorTex, m_actorSrv, m_hudWeightSrv, w, h,
-	                               m_depthDirectSrv);
+	                               m_depthDirectSrv, m_matMaskSrv);
 
 	m_writeSlot = 0;
 	if (m_mainBBSurf) m_mainBBSurf->UpdateMainTargets(m_colorTex[0], m_colorRtv[0], nullptr, m_colorSrv[0], w, h);
@@ -1011,11 +1028,17 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::SetCursorProperties(UINT XHotSpot, UINT 
 		ConvertSurfaceRectToBgra8(sd.Format, surf->CpuBuf().data(), surf->CpuPitch(),
 		                          bgra.data(), (int)(sd.Width * 4u), sd.Width, sd.Height);
 	} else {
-		const UINT copyW = std::min((UINT)surf->CpuPitch(), sd.Width * 4u);
+		if (sd.Format != D3DFMT_A8R8G8B8 && sd.Format != D3DFMT_X8R8G8B8 &&
+		    sd.Format != D3DFMT_A8B8G8R8 && sd.Format != D3DFMT_X8B8G8R8)
+			return D3DERR_INVALIDCALL;
+		const size_t srcPitch = (size_t)surf->CpuPitch();
+		const UINT copyW = std::min((UINT)srcPitch, sd.Width * 4u);
+		if (srcPitch == 0 || (size_t)(sd.Height - 1u) * srcPitch + copyW > surf->CpuBuf().size())
+			return D3DERR_INVALIDCALL;
 		for (UINT y = 0; y < sd.Height; ++y)
 			memcpy(bgra.data() + (size_t)y * sd.Width * 4u,
-			       surf->CpuBuf().data() + (size_t)y * (size_t)surf->CpuPitch(), copyW);
-		if (sd.Format == D3DFMT_X8R8G8B8) {
+			       surf->CpuBuf().data() + (size_t)y * srcPitch, copyW);
+		if (sd.Format == D3DFMT_X8R8G8B8 || sd.Format == D3DFMT_X8B8G8R8) {
 			for (size_t i = 0; i < (size_t)sd.Width * sd.Height; ++i)
 				bgra[i * 4u + 3u] = 255u;
 		}
@@ -1189,6 +1212,7 @@ uint8_t *D3D11Device9::BorrowTexLockScratch(size_t bytes)
 	if (bytes == 0u || bytes > kTexScratchMaxBytes)
 		return nullptr;
 
+	AcquireSRWLockExclusive(&m_texScratchLock);
 	// Pick best available slot: prefer unowned with cap >= bytes, then unowned, then LRU stashed slot.
 	int best = -1;
 	int bestScore = -1;
@@ -1203,7 +1227,10 @@ uint8_t *D3D11Device9::BorrowTexLockScratch(size_t bytes)
 			bestLru = s.lruSeq;
 		}
 	}
-	if (best < 0) return nullptr;
+	if (best < 0) {
+		ReleaseSRWLockExclusive(&m_texScratchLock);
+		return nullptr;
+	}
 
 	auto &slot = m_texScratch[best];
 	slot.owner = nullptr;
@@ -1213,7 +1240,7 @@ uint8_t *D3D11Device9::BorrowTexLockScratch(size_t bytes)
 		while (newCap < bytes) newCap *= 2u;
 		if (newCap > kTexScratchMaxBytes) newCap = kTexScratchMaxBytes;
 
-		// Enforce strict 16 MB peak combined capacity across all 4 slots so 32-bit VAS never balloons
+		// Enforce strict 32 MB peak combined capacity across all slots so 32-bit VAS never balloons
 		auto totalCap = [&]() {
 			size_t sum = 0;
 			for (int i = 0; i < kTexScratchSlots; ++i) sum += (i == best) ? newCap : m_texScratch[i].cap;
@@ -1235,18 +1262,24 @@ uint8_t *D3D11Device9::BorrowTexLockScratch(size_t bytes)
 		}
 
 		uint8_t *p = (uint8_t *)realloc(slot.buf, newCap);
-		if (!p) return nullptr;
+		if (!p) {
+			ReleaseSRWLockExclusive(&m_texScratchLock);
+			return nullptr;
+		}
 		slot.buf = p;
 		slot.cap = newCap;
 	}
 	slot.inUse = true;
 	slot.lruSeq = ++m_texScratchSeq;
-	return slot.buf;
+	uint8_t *out = slot.buf;
+	ReleaseSRWLockExclusive(&m_texScratchLock);
+	return out;
 }
 
 void D3D11Device9::StashTexLockScratch(D11Surface9 *owner, uint8_t *ptr, size_t validBytes)
 {
 	if (!ptr) return;
+	AcquireSRWLockExclusive(&m_texScratchLock);
 	for (int i = 0; i < kTexScratchSlots; ++i) {
 		auto &s = m_texScratch[i];
 		if (s.buf == ptr) {
@@ -1259,47 +1292,71 @@ void D3D11Device9::StashTexLockScratch(D11Surface9 *owner, uint8_t *ptr, size_t 
 			s.validBytes = 0;
 		}
 	}
+	ReleaseSRWLockExclusive(&m_texScratchLock);
 }
 
 void D3D11Device9::ReleaseTexLockScratch(uint8_t *ptr)
 {
 	if (!ptr) return;
+	AcquireSRWLockExclusive(&m_texScratchLock);
 	for (int i = 0; i < kTexScratchSlots; ++i) {
 		auto &s = m_texScratch[i];
 		if (s.buf == ptr) {
 			s.inUse = false;
 			s.owner = nullptr;
 			s.validBytes = 0;
+			ReleaseSRWLockExclusive(&m_texScratchLock);
 			return;
 		}
 	}
+	ReleaseSRWLockExclusive(&m_texScratchLock);
 }
 
 bool D3D11Device9::TryClaimTexLockScratch(D11Surface9 *owner, std::vector<uint8_t> &dst, size_t expectedBytes)
 {
 	if (!owner || expectedBytes == 0u) return false;
+	uint8_t *claimedBuf = nullptr;
+	int claimedIdx = -1;
+	AcquireSRWLockExclusive(&m_texScratchLock);
 	for (int i = 0; i < kTexScratchSlots; ++i) {
 		auto &s = m_texScratch[i];
 		if (!s.inUse && s.owner == owner && s.buf && s.validBytes >= expectedBytes) {
-			dst.resize(expectedBytes);
-			memcpy(dst.data(), s.buf, expectedBytes);
+			s.inUse = true;
 			s.owner = nullptr;
 			s.validBytes = 0;
-			return true;
+			claimedBuf = s.buf;
+			claimedIdx = i;
+			break;
 		}
 	}
-	return false;
+	ReleaseSRWLockExclusive(&m_texScratchLock);
+	if (!claimedBuf) return false;
+	bool copied = false;
+	try {
+		dst.resize(expectedBytes);
+		memcpy(dst.data(), claimedBuf, expectedBytes);
+		copied = true;
+	} catch (...) {
+		copied = false;
+	}
+	AcquireSRWLockExclusive(&m_texScratchLock);
+	if (claimedIdx >= 0 && m_texScratch[claimedIdx].buf == claimedBuf)
+		m_texScratch[claimedIdx].inUse = false;
+	ReleaseSRWLockExclusive(&m_texScratchLock);
+	return copied;
 }
 
 void D3D11Device9::DropTexLockScratchOwner(D11Surface9 *owner)
 {
 	if (!owner) return;
+	AcquireSRWLockExclusive(&m_texScratchLock);
 	for (int i = 0; i < kTexScratchSlots; ++i) {
 		if (m_texScratch[i].owner == owner) {
 			m_texScratch[i].owner = nullptr;
 			m_texScratch[i].validBytes = 0;
 		}
 	}
+	ReleaseSRWLockExclusive(&m_texScratchLock);
 }
 
 bool D3D11Device9::AcquirePooledTex2D(UINT w, UINT h, UINT mips, DXGI_FORMAT fmt, bool autogen,
@@ -1323,10 +1380,62 @@ bool D3D11Device9::AcquirePooledTex2D(UINT w, UINT h, UINT mips, DXGI_FORMAT fmt
 	return false;
 }
 
+static bool IsExclusiveComOwner(IUnknown *obj)
+{
+	if (!obj) return false;
+	obj->AddRef();
+	return obj->Release() == 1u;
+}
+
+static HRESULT OpenSharedTex2D(ID3D11Device *dev, HANDLE hShared, ID3D11Texture2D **outTex)
+{
+	if (!dev || !hShared || !outTex) return E_INVALIDARG;
+	*outTex = nullptr;
+	HRESULT hr = dev->OpenSharedResource(hShared, __uuidof(ID3D11Texture2D), (void **)outTex);
+	if (SUCCEEDED(hr) && *outTex) return hr;
+	ID3D11Device1 *dev1 = nullptr;
+	if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device1), (void **)&dev1)) && dev1) {
+		hr = dev1->OpenSharedResource1(hShared, __uuidof(ID3D11Texture2D), (void **)outTex);
+		dev1->Release();
+	}
+	return hr;
+}
+
+static DXGI_FORMAT MapSharedSrvFormat(DXGI_FORMAT fmt)
+{
+	switch (fmt) {
+	case DXGI_FORMAT_R24G8_TYPELESS:      return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+	case DXGI_FORMAT_R32_TYPELESS:        return DXGI_FORMAT_R32_FLOAT;
+	case DXGI_FORMAT_R16_TYPELESS:        return DXGI_FORMAT_R16_UNORM;
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS:   return DXGI_FORMAT_B8G8R8A8_UNORM;
+	case DXGI_FORMAT_B8G8R8X8_TYPELESS:   return DXGI_FORMAT_B8G8R8X8_UNORM;
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS:   return DXGI_FORMAT_R8G8B8A8_UNORM;
+	default:                              return fmt;
+	}
+}
+
+static D3DFORMAT MapSharedD3d9Format(DXGI_FORMAT fmt, D3DFORMAT fallback)
+{
+	switch (fmt) {
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS:   return D3DFMT_A8R8G8B8;
+	case DXGI_FORMAT_B8G8R8X8_UNORM:
+	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8X8_TYPELESS:   return D3DFMT_X8R8G8B8;
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS:   return D3DFMT_A8B8G8R8;
+	default:                              return fallback;
+	}
+}
+
 bool D3D11Device9::RecyclePooledTex2D(UINT w, UINT h, UINT mips, DXGI_FORMAT fmt, bool autogen,
                                       ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv)
 {
 	if (!tex || !srv) return false;
+	// Never recycle a COM resource still referenced by D3D11Executor state caches or deferred release queue (prevents ABA / use-while-in-use).
+	if (!IsExclusiveComOwner(tex) || !IsExclusiveComOwner(srv)) return false;
 	const uint32_t est = EstimateTex2DBytes(w, h, mips, fmt);
 	constexpr size_t kMaxTexEntries = 512u;
 	constexpr size_t kMaxTexBytes   = 128u * 1024u * 1024u;
@@ -1377,6 +1486,7 @@ bool D3D11Device9::AcquirePooledBuffer(UINT byteWidth, UINT bindFlags, ID3D11Buf
 bool D3D11Device9::RecyclePooledBuffer(UINT byteWidth, UINT bindFlags, ID3D11Buffer *buf)
 {
 	if (!buf || byteWidth == 0u || byteWidth > 8u * 1024u * 1024u) return false;
+	if (!IsExclusiveComOwner(buf)) return false;
 	constexpr size_t kMaxBufEntries = 256u;
 	constexpr size_t kMaxBufBytes   = 48u * 1024u * 1024u;
 
@@ -1454,75 +1564,108 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::CreateTexture(UINT Width, UINT Height, U
 	if (!isSysMem) {
 		ID3D11Device *dev = m_presenter.Device();
 		if (!dev) return D3DERR_INVALIDCALL;
-		if (autogen) {
-			const UINT fmtIdx = (UINT)fi.texFmt;
-			bool ok = false;
-			if (fmtIdx < _countof(m_autogenFmtCache) && m_autogenFmtCache[fmtIdx] != 0) {
-				ok = (m_autogenFmtCache[fmtIdx] == 2);
-			} else {
-				UINT fmtSup = 0;
-				ok = SUCCEEDED(dev->CheckFormatSupport(fi.texFmt, &fmtSup)) &&
-				     (fmtSup & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) &&
-				     (fmtSup & D3D11_FORMAT_SUPPORT_RENDER_TARGET);
-				if (fmtIdx < _countof(m_autogenFmtCache))
-					m_autogenFmtCache[fmtIdx] = ok ? 2u : 1u;
-			}
-			if (!ok) autogen = false;
-		}
-		if (autogen && opaqueManaged) {
-			for (UINT extent = (std::max)(Width, Height); extent > 1; extent >>= 1) ++gpuMips;
-		}
-		poolable = (!isRT && !isDepthTex && !pSharedHandle && fi.srvFmt == fi.texFmt);
-		if (!poolable || !AcquirePooledTex2D(Width, Height, gpuMips, fi.texFmt, autogen, tex, srv)) {
-			D3D11_TEXTURE2D_DESC td = {};
-			td.Width = Width;
-			td.Height = Height;
-			td.MipLevels = gpuMips;
-			td.ArraySize = 1;
-			td.Format = fi.texFmt;
-			td.SampleDesc.Count = 1;
-			td.Usage = D3D11_USAGE_DEFAULT;
-			td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-			if (isDepthTex) td.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
-			else if (isRT || autogen) td.BindFlags |= D3D11_BIND_RENDER_TARGET;
-			if (autogen) td.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
-			if (pSharedHandle) td.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
-
+		if (pSharedHandle && *pSharedHandle != nullptr) {
+			// D3D9Ex shared-handle open semantics: non-null *pSharedHandle opens an existing KMT or NT shared texture
+			// (e.g. Arizona CEF / external GPU publisher) without creating a blank copy or clobbering *pSharedHandle.
 			ScopedProfRes profRes(m_writeSlot);
-			HRESULT create = dev->CreateTexture2D(&td, nullptr, &tex);
-			if (FAILED(create) && autogen && opaqueManaged) {
-				gpuMips = mipCnt;
-				td.MipLevels = mipCnt;
-				td.MiscFlags &= ~D3D11_RESOURCE_MISC_GENERATE_MIPS;
-				td.BindFlags &= ~D3D11_BIND_RENDER_TARGET;
-				autogen = false;
-				create = dev->CreateTexture2D(&td, nullptr, &tex);
+			HRESULT openHr = OpenSharedTex2D(dev, *pSharedHandle, &tex);
+			if (FAILED(openHr) || !tex) {
+				Log("D3D11Backend: OpenSharedResource(tex %ux%u, fmt=%u) failed (hr=0x%08lX)",
+				    Width, Height, (unsigned)Format, openHr);
+				return D3DERR_INVALIDCALL;
 			}
-			if (FAILED(create) || !tex) {
-				static int s_texFailLogs = 0;
-				if (++s_texFailLogs <= 10) {
-					const HRESULT rem = dev->GetDeviceRemovedReason();
-					Log("D3D11Backend: CreateTexture2D(%ux%u, mips=%u, fmt=%u, dxgi=%u) failed (hr=0x%08lX, removed=0x%08lX)",
-					    Width, Height, mipCnt, (unsigned)Format, (unsigned)fi.texFmt, create, rem);
-				}
-				return D3DERR_OUTOFVIDEOMEMORY;
+			D3D11_TEXTURE2D_DESC openedDesc = {};
+			tex->GetDesc(&openedDesc);
+			if (openedDesc.Width > 0 && openedDesc.Height > 0) {
+				Width = openedDesc.Width;
+				Height = openedDesc.Height;
 			}
-
+			Format = MapSharedD3d9Format(openedDesc.Format, Format);
+			fi = GetFormatInfo(Format, (openedDesc.BindFlags & D3D11_BIND_RENDER_TARGET) != 0, Width, Height);
+			gpuMips = openedDesc.MipLevels ? openedDesc.MipLevels : 1u;
+			if (mipCnt > gpuMips) mipCnt = gpuMips;
+			autogen = false;
+			poolable = false;
 			D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-			sd.Format = fi.srvFmt;
+			sd.Format = MapSharedSrvFormat(openedDesc.Format);
 			sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 			sd.Texture2D.MostDetailedMip = 0;
-			sd.Texture2D.MipLevels = td.MipLevels;
+			sd.Texture2D.MipLevels = gpuMips;
 			if (FAILED(dev->CreateShaderResourceView(tex, &sd, &srv))) {
 				tex->Release();
 				return D3DERR_OUTOFVIDEOMEMORY;
 			}
+		} else {
+			if (autogen) {
+				const UINT fmtIdx = (UINT)fi.texFmt;
+				bool ok = false;
+				if (fmtIdx < _countof(m_autogenFmtCache) && m_autogenFmtCache[fmtIdx] != 0) {
+					ok = (m_autogenFmtCache[fmtIdx] == 2);
+				} else {
+					UINT fmtSup = 0;
+					ok = SUCCEEDED(dev->CheckFormatSupport(fi.texFmt, &fmtSup)) &&
+					     (fmtSup & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) &&
+					     (fmtSup & D3D11_FORMAT_SUPPORT_RENDER_TARGET);
+					if (fmtIdx < _countof(m_autogenFmtCache))
+						m_autogenFmtCache[fmtIdx] = ok ? 2u : 1u;
+				}
+				if (!ok) autogen = false;
+			}
+			if (autogen && opaqueManaged) {
+				for (UINT extent = (std::max)(Width, Height); extent > 1; extent >>= 1) ++gpuMips;
+			}
 			poolable = (!isRT && !isDepthTex && !pSharedHandle && fi.srvFmt == fi.texFmt);
-			if (pSharedHandle) {
-				IDXGIResource *dxgiRes = nullptr;
-				if (SUCCEEDED(tex->QueryInterface(__uuidof(IDXGIResource), (void **)&dxgiRes)) && dxgiRes) {
-					dxgiRes->GetSharedHandle(pSharedHandle);
-					dxgiRes->Release();
+			if (!poolable || !AcquirePooledTex2D(Width, Height, gpuMips, fi.texFmt, autogen, tex, srv)) {
+				D3D11_TEXTURE2D_DESC td = {};
+				td.Width = Width;
+				td.Height = Height;
+				td.MipLevels = gpuMips;
+				td.ArraySize = 1;
+				td.Format = fi.texFmt;
+				td.SampleDesc.Count = 1;
+				td.Usage = D3D11_USAGE_DEFAULT;
+				td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+				if (isDepthTex) td.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
+				else if (isRT || autogen) td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+				if (autogen) td.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
+				if (pSharedHandle) td.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+
+				ScopedProfRes profRes(m_writeSlot);
+				HRESULT create = dev->CreateTexture2D(&td, nullptr, &tex);
+				if (FAILED(create) && autogen && opaqueManaged) {
+					gpuMips = mipCnt;
+					td.MipLevels = mipCnt;
+					td.MiscFlags &= ~D3D11_RESOURCE_MISC_GENERATE_MIPS;
+					td.BindFlags &= ~D3D11_BIND_RENDER_TARGET;
+					autogen = false;
+					create = dev->CreateTexture2D(&td, nullptr, &tex);
+				}
+				if (FAILED(create) || !tex) {
+					static int s_texFailLogs = 0;
+					if (++s_texFailLogs <= 10) {
+						const HRESULT rem = dev->GetDeviceRemovedReason();
+						Log("D3D11Backend: CreateTexture2D(%ux%u, mips=%u, fmt=%u, dxgi=%u) failed (hr=0x%08lX, removed=0x%08lX)",
+						    Width, Height, mipCnt, (unsigned)Format, (unsigned)fi.texFmt, create, rem);
+					}
+					return D3DERR_OUTOFVIDEOMEMORY;
+				}
+
+				D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+				sd.Format = fi.srvFmt;
+				sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+				sd.Texture2D.MostDetailedMip = 0;
+				sd.Texture2D.MipLevels = td.MipLevels;
+				if (FAILED(dev->CreateShaderResourceView(tex, &sd, &srv))) {
+					tex->Release();
+					return D3DERR_OUTOFVIDEOMEMORY;
+				}
+				poolable = (!isRT && !isDepthTex && !pSharedHandle && fi.srvFmt == fi.texFmt);
+				if (pSharedHandle) {
+					IDXGIResource *dxgiRes = nullptr;
+					if (SUCCEEDED(tex->QueryInterface(__uuidof(IDXGIResource), (void **)&dxgiRes)) && dxgiRes) {
+						dxgiRes->GetSharedHandle(pSharedHandle);
+						dxgiRes->Release();
+					}
 				}
 			}
 		}
@@ -1641,17 +1784,48 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::CreateRenderTarget(UINT Width, UINT Heig
 	ID3D11Texture2D *tex = nullptr;
 	ID3D11RenderTargetView *rtv = nullptr;
 	ID3D11ShaderResourceView *srv = nullptr;
-	if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex)) ||
-	    FAILED(dev->CreateRenderTargetView(tex, nullptr, &rtv)) ||
-	    FAILED(dev->CreateShaderResourceView(tex, nullptr, &srv))) {
-		SafeRel(srv); SafeRel(rtv); SafeRel(tex);
-		return D3DERR_OUTOFVIDEOMEMORY;
-	}
-	if (pSharedHandle) {
-		IDXGIResource *dxgiRes = nullptr;
-		if (SUCCEEDED(tex->QueryInterface(__uuidof(IDXGIResource), (void **)&dxgiRes)) && dxgiRes) {
-			dxgiRes->GetSharedHandle(pSharedHandle);
-			dxgiRes->Release();
+	if (pSharedHandle && *pSharedHandle != nullptr) {
+		if (FAILED(OpenSharedTex2D(dev, *pSharedHandle, &tex)) || !tex) {
+			SafeRel(tex);
+			return D3DERR_INVALIDCALL;
+		}
+		D3D11_TEXTURE2D_DESC openedDesc = {};
+		tex->GetDesc(&openedDesc);
+		if (openedDesc.Width > 0 && openedDesc.Height > 0) {
+			Width = openedDesc.Width;
+			Height = openedDesc.Height;
+		}
+		Format = MapSharedD3d9Format(openedDesc.Format, Format);
+		fi = GetFormatInfo(Format, true, Width, Height);
+		D3D11_RENDER_TARGET_VIEW_DESC rtvd = {};
+		rtvd.Format = MapSharedSrvFormat(openedDesc.Format);
+		rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+		rtvd.Texture2D.MipSlice = 0;
+		if (FAILED(dev->CreateRenderTargetView(tex, &rtvd, &rtv))) {
+			SafeRel(rtv); SafeRel(tex);
+			return D3DERR_INVALIDCALL;
+		}
+		if (openedDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) {
+			D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+			srvd.Format = MapSharedSrvFormat(openedDesc.Format);
+			srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+			srvd.Texture2D.MostDetailedMip = 0;
+			srvd.Texture2D.MipLevels = openedDesc.MipLevels ? openedDesc.MipLevels : 1u;
+			dev->CreateShaderResourceView(tex, &srvd, &srv);
+		}
+	} else {
+		if (FAILED(dev->CreateTexture2D(&td, nullptr, &tex)) ||
+		    FAILED(dev->CreateRenderTargetView(tex, nullptr, &rtv)) ||
+		    FAILED(dev->CreateShaderResourceView(tex, nullptr, &srv))) {
+			SafeRel(srv); SafeRel(rtv); SafeRel(tex);
+			return D3DERR_OUTOFVIDEOMEMORY;
+		}
+		if (pSharedHandle) {
+			IDXGIResource *dxgiRes = nullptr;
+			if (SUCCEEDED(tex->QueryInterface(__uuidof(IDXGIResource), (void **)&dxgiRes)) && dxgiRes) {
+				dxgiRes->GetSharedHandle(pSharedHandle);
+				dxgiRes->Release();
+			}
 		}
 	}
 	D3DSURFACE_DESC sd = {};
@@ -1724,13 +1898,15 @@ void D3D11Device9::EnsureArenaRoom(uint32_t neededBytes, bool flushUp)
 void D3D11Device9::RecordUploadBuffer(D11VertexBuffer9 *owner, ID3D11Buffer *buf, uint32_t offset, const void *data,
                                       uint32_t size, bool isDynamic, bool discard, bool noOverwrite)
 {
+	ApiLockGuard apiLock(this);
 	if (ProfIsActive()) ++ProfSlot(m_writeSlot).d9LockBuf;
 	if (!buf || !data || size == 0) return;
 	FlushUpBatch();
 	EnsureArenaRoom(size, false);
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
-	cb.Retain(owner);
 	uint32_t arenaOff = cb.AllocArena(data, size);
+	if (arenaOff == ~0u) return;
+	cb.Retain(owner);
 	PayUploadBuffer p = { buf, offset, size, arenaOff, (uint8_t)(isDynamic ? 1 : 0),
 	                      (uint8_t)(discard ? 1 : 0), (uint8_t)(noOverwrite ? 1 : 0), 0 };
 	cb.Emit(CmdOp::UploadBuffer, p);
@@ -1739,13 +1915,15 @@ void D3D11Device9::RecordUploadBuffer(D11VertexBuffer9 *owner, ID3D11Buffer *buf
 void D3D11Device9::RecordUploadBuffer(D11IndexBuffer9 *owner, ID3D11Buffer *buf, uint32_t offset, const void *data,
                                       uint32_t size, bool isDynamic, bool discard, bool noOverwrite)
 {
+	ApiLockGuard apiLock(this);
 	if (ProfIsActive()) ++ProfSlot(m_writeSlot).d9LockBuf;
 	if (!buf || !data || size == 0) return;
 	FlushUpBatch();
 	EnsureArenaRoom(size, false);
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
-	cb.Retain(owner);
 	uint32_t arenaOff = cb.AllocArena(data, size);
+	if (arenaOff == ~0u) return;
+	cb.Retain(owner);
 	PayUploadBuffer p = { buf, offset, size, arenaOff, (uint8_t)(isDynamic ? 1 : 0),
 	                      (uint8_t)(discard ? 1 : 0), (uint8_t)(noOverwrite ? 1 : 0), 0 };
 	cb.Emit(CmdOp::UploadBuffer, p);
@@ -1756,15 +1934,17 @@ void D3D11Device9::RecordUploadTex2D(D11Surface9 *owner, ID3D11Texture2D *tex, I
                                      const void *data, uint32_t rowPitch, bool genMips, bool fullSubres,
                                      bool isBlockCompressed, bool flushUp)
 {
+	ApiLockGuard apiLock(this);
 	if (!tex || !data || w == 0 || h == 0 || rowPitch == 0) return;
 	if (flushUp) FlushUpBatch();
 	const uint32_t rows = isBlockCompressed ? ((h + 3u) / 4u) : h;
 	const uint32_t totalBytes = rowPitch * rows;
 	EnsureArenaRoom(totalBytes, false);
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
+	uint32_t arenaOff = cb.AllocArena(data, totalBytes);
+	if (arenaOff == ~0u) return;
 	cb.Retain(owner);
 	if (owner) owner->SetDirtyCmdSeq(m_frameSeq);
-	uint32_t arenaOff = cb.AllocArena(data, totalBytes);
 	PayUploadTex2D p = { tex, srv, subres, x, y, w, h, rowPitch, arenaOff,
 	                     (uint8_t)(genMips ? 1 : 0), (uint8_t)(fullSubres ? 1 : 0), {} };
 	cb.Emit(CmdOp::UploadTex2D, p);
@@ -1772,6 +1952,7 @@ void D3D11Device9::RecordUploadTex2D(D11Surface9 *owner, ID3D11Texture2D *tex, I
 
 void D3D11Device9::QueueDeferredTexUpload(D11Surface9 *surf, const RECT &rc, bool genMips)
 {
+	ApiLockGuard apiLock(this);
 	if (!surf) return;
 	if (!surf->HasDeferredUpload()) {
 		// Flush any previously batched UP quads BEFORE dirtying this surface so they sample old contents
@@ -1785,6 +1966,7 @@ void D3D11Device9::QueueDeferredTexUpload(D11Surface9 *surf, const RECT &rc, boo
 
 void D3D11Device9::FlushDeferredTexUploadsSlow()
 {
+	ApiLockGuard apiLock(this);
 	if (m_deferredTexUploads.empty()) return;
 	std::vector<D11Surface9 *> pending;
 	pending.swap(m_deferredTexUploads);
@@ -1797,6 +1979,7 @@ void D3D11Device9::FlushDeferredTexUploadsSlow()
 
 void D3D11Device9::DiscardDeferredTexUploads()
 {
+	ApiLockGuard apiLock(this);
 	if (m_deferredTexUploads.empty()) return;
 	std::vector<D11Surface9 *> pending;
 	pending.swap(m_deferredTexUploads);
@@ -1809,6 +1992,7 @@ void D3D11Device9::DiscardDeferredTexUploads()
 
 void D3D11Device9::RecordGenerateMips(D11Texture9 *owner, ID3D11ShaderResourceView *srv)
 {
+	ApiLockGuard apiLock(this);
 	if (!srv) return;
 	FlushUpBatch();
 	FlushDeferredTexUploads();
@@ -1820,6 +2004,7 @@ void D3D11Device9::RecordGenerateMips(D11Texture9 *owner, ID3D11ShaderResourceVi
 
 void D3D11Device9::FlushPendingCmdsSync(bool flushUp)
 {
+	ApiLockGuard apiLock(this);
 	if (flushUp) FlushUpBatch();
 	FlushDeferredTexUploads();
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
@@ -1836,6 +2021,7 @@ void D3D11Device9::FlushPendingCmdsSync(bool flushUp)
 
 bool D3D11Device9::ReadbackSurfaceToCpu(D11Surface9 *surf)
 {
+	ApiLockGuard apiLock(this);
 	if (!surf || !surf->D3DTex()) return false;
 	const D3DFORMAT fmt = surf->Desc().Format;
 	const bool isDxtFmt = (fmt == D3DFMT_DXT1 || fmt == D3DFMT_DXT2 || fmt == D3DFMT_DXT3 ||
@@ -1950,6 +2136,7 @@ bool D3D11Device9::ReadbackSurfaceToCpu(D11Surface9 *surf)
 
 bool D3D11Device9::ReadbackBufferToCpu(ID3D11Buffer *buf, uint8_t *dst, UINT bytes)
 {
+	ApiLockGuard apiLock(this);
 	if (!buf || !dst || bytes == 0) return false;
 	ID3D11Device *dev = m_presenter.Device();
 	if (!dev) return false;
@@ -1991,6 +2178,7 @@ bool D3D11Device9::ReadbackBufferToCpu(ID3D11Buffer *buf, uint8_t *dst, UINT byt
 HRESULT STDMETHODCALLTYPE D3D11Device9::UpdateSurface(IDirect3DSurface9 *pSrc, CONST RECT *pSrcRect,
                                                       IDirect3DSurface9 *pDst, CONST POINT *pDstPt)
 {
+	ApiLockGuard apiLock(this);
 	FlushDeferredTexUploads();
 	D11Surface9 *s = AsD11Surface(pSrc);
 	D11Surface9 *d = AsD11Surface(pDst);
@@ -2083,9 +2271,12 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::UpdateTexture(IDirect3DBaseTexture9 *pSr
 
 HRESULT STDMETHODCALLTYPE D3D11Device9::GetRenderTargetData(IDirect3DSurface9 *pRT, IDirect3DSurface9 *pDst)
 {
+	ApiLockGuard apiLock(this);
 	D11Surface9 *s = AsD11Surface(pRT);
 	D11Surface9 *d = AsD11Surface(pDst);
 	if (!s || !d || !s->D3DTex()) return D3DERR_INVALIDCALL;
+	if (s->Desc().Width != d->Desc().Width || s->Desc().Height != d->Desc().Height || s->Desc().Format != d->Desc().Format)
+		return D3DERR_INVALIDCALL;
 	if (!ReadbackSurfaceToCpu(s)) return D3DERR_INVALIDCALL;
 	d->EnsureCpuBuf();
 	UINT copyBytes = (UINT)std::min(s->CpuBuf().size(), d->CpuBuf().size());
@@ -2095,6 +2286,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::GetRenderTargetData(IDirect3DSurface9 *p
 
 HRESULT STDMETHODCALLTYPE D3D11Device9::GetFrontBufferData(UINT, IDirect3DSurface9 *pDst)
 {
+	ApiLockGuard apiLock(this);
 	D11Surface9 *d = AsD11Surface(pDst);
 	ID3D11Device *dev = m_presenter.Device();
 	if (!d || !dev) return D3DERR_INVALIDCALL;
@@ -2207,6 +2399,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::StretchRect(IDirect3DSurface9 *pSrc, CON
                                                     IDirect3DSurface9 *pDst, CONST RECT *pDstRect,
                                                     D3DTEXTUREFILTERTYPE Filter)
 {
+	ApiLockGuard apiLock(this);
 	FlushUpBatch();
 	FlushDeferredTexUploads();
 	D11Surface9 *s = AsD11Surface(pSrc);
@@ -2247,6 +2440,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::StretchRect(IDirect3DSurface9 *pSrc, CON
 
 HRESULT STDMETHODCALLTYPE D3D11Device9::ColorFill(IDirect3DSurface9 *pSurface, CONST RECT *pRect, D3DCOLOR color)
 {
+	ApiLockGuard apiLock(this);
 	D11Surface9 *d = AsD11Surface(pSurface);
 	if (!d || !d->Rtv()) return S_OK;
 	FlushUpBatch();
@@ -2282,6 +2476,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::ColorFill(IDirect3DSurface9 *pSurface, C
 HRESULT STDMETHODCALLTYPE D3D11Device9::SetRenderTarget(DWORD idx, IDirect3DSurface9 *pRT)
 {
 	if (idx >= 4) return D3DERR_INVALIDCALL;
+	ApiLockGuard apiLock(this);
 	const bool changed = (m_curRT[idx] != pRT);
 	if (changed) {
 		FlushUpBatch();
@@ -2321,6 +2516,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::GetRenderTarget(DWORD idx, IDirect3DSurf
 
 HRESULT STDMETHODCALLTYPE D3D11Device9::SetDepthStencilSurface(IDirect3DSurface9 *pDS)
 {
+	ApiLockGuard apiLock(this);
 	if (m_curDS == pDS) return S_OK;
 	FlushUpBatch();
 	if (pDS) PrivAddRef(pDS);
@@ -2357,6 +2553,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::BeginScene()
 
 HRESULT D3D11Device9::EndSceneInternal()
 {
+	ApiLockGuard apiLock(this);
 	FlushUpBatch();
 	return S_OK;
 }
@@ -2374,6 +2571,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::EndScene()
 
 HRESULT STDMETHODCALLTYPE D3D11Device9::Clear(DWORD Count, CONST D3DRECT *pRects, DWORD Flags, D3DCOLOR Color, float Z, DWORD Stencil)
 {
+	ApiLockGuard apiLock(this);
 	FlushUpBatch();
 	FlushDeferredTexUploads();
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
@@ -2437,8 +2635,11 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::Clear(DWORD Count, CONST D3DRECT *pRects
 	pc.fullTarget = (Count == 0 && fullVp && scisOff) ? 1 : 0;
 	if (Count > 0 && pRects) {
 		UINT n = (Count > 1024u) ? 1024u : Count;
-		pc.rectCount = (uint16_t)n;
-		pc.arenaOff = cb.AllocArena(pRects, n * sizeof(D3DRECT));
+		uint32_t off = cb.AllocArena(pRects, n * sizeof(D3DRECT));
+		if (off != ~0u) {
+			pc.rectCount = (uint16_t)n;
+			pc.arenaOff = off;
+		}
 	}
 	if (Flags & D3DCLEAR_TARGET) {
 		for (int i = 0; i < 4; ++i) {
@@ -2706,6 +2907,7 @@ D3D11Device9::BoundTexPin::~BoundTexPin()
 HRESULT STDMETHODCALLTYPE D3D11Device9::SetTexture(DWORD Stage, IDirect3DBaseTexture9 *pTexture)
 {
 	if (Stage >= 16) return S_OK;
+	ApiLockGuard apiLock(this);
 	if (ProfIsActive()) ++ProfSlot(m_writeSlot).d9SetTex;
 	if (m_recordingSB) {
 		if ((m_recSnap.texMask & (1u << Stage)) && m_recSnap.tex[Stage]) SafePrivRel(m_recSnap.tex[Stage]);
@@ -2834,6 +3036,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::GetScissorRect(RECT *pRect)
 
 D11VertexDecl9 *D3D11Device9::GetOrCreateFvfDecl(DWORD fvf)
 {
+	ApiLockGuard apiLock(this);
 	auto it = m_fvfCache.find(fvf);
 	if (it != m_fvfCache.end()) return it->second;
 	std::vector<D3DVERTEXELEMENT9> elems;
@@ -3689,16 +3892,20 @@ void D3D11Device9::CommitDirtyStateBeforeDraw(bool isUpDraw)
 			uint32_t cnt = (uint32_t)(m_vsConstFLoMax - m_vsConstFLoMin + 1);
 			m_vsConstFLoMin = 16; m_vsConstFLoMax = -1;
 			uint32_t off = cb.AllocArena(m_vsConstF[start], cnt * 16u);
-			PaySetConstF pf = { start, cnt, off };
-			cb.Emit(CmdOp::SetVSConstF, pf);
+			if (off != ~0u) {
+				PaySetConstF pf = { start, cnt, off };
+				cb.Emit(CmdOp::SetVSConstF, pf);
+			}
 		}
 		if (m_vsConstFHiMin <= m_vsConstFHiMax) {
 			uint32_t start = (uint32_t)m_vsConstFHiMin;
 			uint32_t cnt = (uint32_t)(m_vsConstFHiMax - m_vsConstFHiMin + 1);
 			m_vsConstFHiMin = 256; m_vsConstFHiMax = -1;
 			uint32_t off = cb.AllocArena(m_vsConstF[start], cnt * 16u);
-			PaySetConstF pf = { start, cnt, off };
-			cb.Emit(CmdOp::SetVSConstF, pf);
+			if (off != ~0u) {
+				PaySetConstF pf = { start, cnt, off };
+				cb.Emit(CmdOp::SetVSConstF, pf);
+			}
 		}
 	}
 	if (dirty & kDirtyPsConstF) {
@@ -3707,29 +3914,43 @@ void D3D11Device9::CommitDirtyStateBeforeDraw(bool isUpDraw)
 			uint32_t cnt = (uint32_t)(m_psConstFMax - m_psConstFMin + 1);
 			m_psConstFMin = 256; m_psConstFMax = -1;
 			uint32_t off = cb.AllocArena(m_psConstF[start], cnt * 16u);
-			PaySetConstF pf = { start, cnt, off };
-			cb.Emit(CmdOp::SetPSConstF, pf);
+			if (off != ~0u) {
+				PaySetConstF pf = { start, cnt, off };
+				cb.Emit(CmdOp::SetPSConstF, pf);
+			}
 		}
 	}
 	if (dirty & kDirtyVsI) {
 		m_dirtyVsI = false;
-		PaySetConstI pi = { 0, 16, cb.AllocArena(m_vsConstI, 16 * 16) };
-		cb.Emit(CmdOp::SetVSConstI, pi);
+		uint32_t off = cb.AllocArena(m_vsConstI, 16 * 16);
+		if (off != ~0u) {
+			PaySetConstI pi = { 0, 16, off };
+			cb.Emit(CmdOp::SetVSConstI, pi);
+		}
 	}
 	if (dirty & kDirtyVsB) {
 		m_dirtyVsB = false;
-		PaySetConstB pb = { 0, 16, cb.AllocArena(m_vsConstB, 16 * 4) };
-		cb.Emit(CmdOp::SetVSConstB, pb);
+		uint32_t off = cb.AllocArena(m_vsConstB, 16 * 4);
+		if (off != ~0u) {
+			PaySetConstB pb = { 0, 16, off };
+			cb.Emit(CmdOp::SetVSConstB, pb);
+		}
 	}
 	if (dirty & kDirtyPsI) {
 		m_dirtyPsI = false;
-		PaySetConstI pi = { 0, 16, cb.AllocArena(m_psConstI, 16 * 16) };
-		cb.Emit(CmdOp::SetPSConstI, pi);
+		uint32_t off = cb.AllocArena(m_psConstI, 16 * 16);
+		if (off != ~0u) {
+			PaySetConstI pi = { 0, 16, off };
+			cb.Emit(CmdOp::SetPSConstI, pi);
+		}
 	}
 	if (dirty & kDirtyPsB) {
 		m_dirtyPsB = false;
-		PaySetConstB pb = { 0, 16, cb.AllocArena(m_psConstB, 16 * 4) };
-		cb.Emit(CmdOp::SetPSConstB, pb);
+		uint32_t off = cb.AllocArena(m_psConstB, 16 * 4);
+		if (off != ~0u) {
+			PaySetConstB pb = { 0, 16, off };
+			cb.Emit(CmdOp::SetPSConstB, pb);
+		}
 	}
 	if (dirty & kDirtyVDecl) {
 		m_dirtyVDecl = false;
@@ -3762,19 +3983,24 @@ void D3D11Device9::CommitDirtyStateBeforeDraw(bool isUpDraw)
 
 void D3D11Device9::FlushUpBatchSlow()
 {
+	ApiLockGuard apiLock(this);
 	if (m_upPrimCount == 0) return;
 	EnsureArenaRoom(m_upVertBytes + m_upIdxCount * 2u + 64u, false);
 	CommitDirtyStateBeforeDraw(true);
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
 	if (m_upIndexed) {
 		uint32_t vOff = cb.AllocArena(m_upVertBuf, m_upVertBytes);
-		uint32_t iOff = cb.AllocArena(m_upIdxBuf, m_upIdxCount * 2u);
-		PayDrawIndexedUP p = { D3DPT_TRIANGLELIST, m_upVertCount, m_upPrimCount, m_upIdxCount, m_upStride, vOff, iOff, 0, {} };
-		cb.Emit(CmdOp::DrawIndexedUP, p);
+		uint32_t iOff = (vOff != ~0u) ? cb.AllocArena(m_upIdxBuf, m_upIdxCount * 2u) : ~0u;
+		if (vOff != ~0u && iOff != ~0u) {
+			PayDrawIndexedUP p = { D3DPT_TRIANGLELIST, m_upVertCount, m_upPrimCount, m_upIdxCount, m_upStride, vOff, iOff, 0, {} };
+			cb.Emit(CmdOp::DrawIndexedUP, p);
+		}
 	} else {
 		uint32_t vOff = cb.AllocArena(m_upVertBuf, m_upVertBytes);
-		PayDrawUP p = { D3DPT_TRIANGLELIST, m_upPrimCount, m_upPrimCount * 3u, m_upStride, vOff };
-		cb.Emit(CmdOp::DrawUP, p);
+		if (vOff != ~0u) {
+			PayDrawUP p = { D3DPT_TRIANGLELIST, m_upPrimCount, m_upPrimCount * 3u, m_upStride, vOff };
+			cb.Emit(CmdOp::DrawUP, p);
+		}
 	}
 	m_upPrimCount = 0;
 	m_upVertBytes = 0;
@@ -3835,6 +4061,7 @@ bool D3D11Device9::TryPromoteDynamicDraw(D3DPRIMITIVETYPE Type, UINT StartVertex
 	EnsureArenaRoom(vBytes + 64u, false);
 	CommitDirtyStateBeforeDraw(true);
 	uint32_t off = m_cmdBuf[m_writeSlot].AllocArena(vertSrc, vBytes);
+	if (off == ~0u) return true;
 	PayDrawUP p = { Type, PrimitiveCount, vCnt, st.stride, off };
 	m_cmdBuf[m_writeSlot].Emit(CmdOp::DrawUP, p);
 	return true;
@@ -3924,8 +4151,8 @@ bool D3D11Device9::TryPromoteDynamicDrawIndexed(D3DPRIMITIVETYPE Type, INT BaseV
 	CommitDirtyStateBeforeDraw(true);
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
 	const uint32_t vOff = cb.AllocArena(vertSrc, vBytes);
-	const uint32_t iOff = cb.AllocArena(nullptr, iBytes);
-	uint16_t *dstI = reinterpret_cast<uint16_t *>(cb.ArenaMut(iOff));
+	const uint32_t iOff = (vOff != ~0u) ? cb.AllocArena(nullptr, iBytes) : ~0u;
+	uint16_t *dstI = (iOff != ~0u) ? reinterpret_cast<uint16_t *>(cb.ArenaMut(iOff)) : nullptr;
 	if (!dstI) return false;
 	if (is32) {
 		const uint32_t *src = reinterpret_cast<const uint32_t *>(idxRaw);
@@ -3942,6 +4169,7 @@ bool D3D11Device9::TryPromoteDynamicDrawIndexed(D3DPRIMITIVETYPE Type, INT BaseV
 HRESULT STDMETHODCALLTYPE D3D11Device9::DrawPrimitive(D3DPRIMITIVETYPE Type, UINT StartVertex, UINT PrimitiveCount)
 {
 	if (PrimitiveCount == 0) return S_OK;
+	ApiLockGuard apiLock(this);
 	if (ProfIsActive()) {
 		auto &ps = ProfSlot(m_writeSlot);
 		++ps.d9Dp;
@@ -3969,6 +4197,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::DrawIndexedPrimitive(D3DPRIMITIVETYPE Ty
                                                              UINT NumVertices, UINT startIndex, UINT primCount)
 {
 	if (primCount == 0) return S_OK;
+	ApiLockGuard apiLock(this);
 	if (ProfIsActive()) {
 		auto &ps = ProfSlot(m_writeSlot);
 		++ps.d9Dip;
@@ -3997,6 +4226,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::DrawIndexedPrimitive(D3DPRIMITIVETYPE Ty
 		const uint32_t snapBytes = (primCount + 2u) * elemSz;
 		EnsureArenaRoom(snapBytes + 64u, false);
 		fanArenaOff = m_cmdBuf[m_writeSlot].AllocArena(ib->CpuData() + (size_t)startIndex * elemSz, snapBytes);
+		if (fanArenaOff == ~0u) return S_OK;
 		fanIs32 = is32 ? 1u : 0u;
 		fanHasSnap = 1u;
 	}
@@ -4019,6 +4249,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::DrawPrimitiveUP(D3DPRIMITIVETYPE Type, U
                                                         CONST void *pData, UINT Stride)
 {
 	if (PrimitiveCount == 0 || !pData || Stride == 0) return S_OK;
+	ApiLockGuard apiLock(this);
 	if (ProfIsActive()) {
 		auto &ps = ProfSlot(m_writeSlot);
 		++ps.d9Dpup;
@@ -4048,14 +4279,18 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::DrawPrimitiveUP(D3DPRIMITIVETYPE Type, U
 	if (m_replayPlayerDraw && m_playerMirror.Bind(this)) {
 		CommitDirtyStateBeforeDraw(true);
 		uint32_t off = m_cmdBuf[m_writeSlot].AllocArena(pData, vCnt * Stride);
-		PayDrawUP rp = { Type, PrimitiveCount, vCnt, Stride, off };
-		m_cmdBuf[m_writeSlot].Emit(CmdOp::DrawUP, rp);
+		if (off != ~0u) {
+			PayDrawUP rp = { Type, PrimitiveCount, vCnt, Stride, off };
+			m_cmdBuf[m_writeSlot].Emit(CmdOp::DrawUP, rp);
+		}
 		m_playerMirror.Restore(this, S_OK);
 	}
 	CommitDirtyStateBeforeDraw(true);
 	uint32_t off = m_cmdBuf[m_writeSlot].AllocArena(pData, vCnt * Stride);
-	PayDrawUP p = { Type, PrimitiveCount, vCnt, Stride, off };
-	m_cmdBuf[m_writeSlot].Emit(CmdOp::DrawUP, p);
+	if (off != ~0u) {
+		PayDrawUP p = { Type, PrimitiveCount, vCnt, Stride, off };
+		m_cmdBuf[m_writeSlot].Emit(CmdOp::DrawUP, p);
+	}
 	if (m_streams[0].native) { m_streams[0].native->ReleasePrivate(); m_streams[0].native = nullptr; }
 	else if (m_streams[0].vb) m_streams[0].vb->Release();
 	m_streams[0] = {}; m_deferredStreams &= ~1u; m_dirtyStream |= 1u; m_dirtyAny |= kDirtyStream;
@@ -4067,6 +4302,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE 
                                                                CONST void *pVertData, UINT Stride)
 {
 	if (PrimitiveCount == 0 || !pIndexData || !pVertData || Stride == 0 || NumVertices == 0) return S_OK;
+	ApiLockGuard apiLock(this);
 	if (ProfIsActive()) {
 		auto &ps = ProfSlot(m_writeSlot);
 		++ps.d9Dpup;
@@ -4115,16 +4351,20 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE 
 	if (m_replayPlayerDraw && m_playerMirror.Bind(this)) {
 		CommitDirtyStateBeforeDraw(true);
 		uint32_t vOff = m_cmdBuf[m_writeSlot].AllocArena(pVertData, vBytes);
-		uint32_t iOff = m_cmdBuf[m_writeSlot].AllocArena(pIndexData, iBytes);
-		PayDrawIndexedUP rp = { Type, totalVerts, PrimitiveCount, iCnt, Stride, vOff, iOff, (uint8_t)(is32 ? 1 : 0), {} };
-		m_cmdBuf[m_writeSlot].Emit(CmdOp::DrawIndexedUP, rp);
+		uint32_t iOff = (vOff != ~0u) ? m_cmdBuf[m_writeSlot].AllocArena(pIndexData, iBytes) : ~0u;
+		if (vOff != ~0u && iOff != ~0u) {
+			PayDrawIndexedUP rp = { Type, totalVerts, PrimitiveCount, iCnt, Stride, vOff, iOff, (uint8_t)(is32 ? 1 : 0), {} };
+			m_cmdBuf[m_writeSlot].Emit(CmdOp::DrawIndexedUP, rp);
+		}
 		m_playerMirror.Restore(this, S_OK);
 	}
 	CommitDirtyStateBeforeDraw(true);
 	uint32_t vOff = m_cmdBuf[m_writeSlot].AllocArena(pVertData, vBytes);
-	uint32_t iOff = m_cmdBuf[m_writeSlot].AllocArena(pIndexData, iBytes);
-	PayDrawIndexedUP p = { Type, totalVerts, PrimitiveCount, iCnt, Stride, vOff, iOff, (uint8_t)(is32 ? 1 : 0), {} };
-	m_cmdBuf[m_writeSlot].Emit(CmdOp::DrawIndexedUP, p);
+	uint32_t iOff = (vOff != ~0u) ? m_cmdBuf[m_writeSlot].AllocArena(pIndexData, iBytes) : ~0u;
+	if (vOff != ~0u && iOff != ~0u) {
+		PayDrawIndexedUP p = { Type, totalVerts, PrimitiveCount, iCnt, Stride, vOff, iOff, (uint8_t)(is32 ? 1 : 0), {} };
+		m_cmdBuf[m_writeSlot].Emit(CmdOp::DrawIndexedUP, p);
+	}
 	if (m_streams[0].native) { m_streams[0].native->ReleasePrivate(); m_streams[0].native = nullptr; }
 	else if (m_streams[0].vb) m_streams[0].vb->Release();
 	m_streams[0] = {}; m_deferredStreams &= ~1u; m_dirtyStream |= 1u; m_dirtyAny |= kDirtyStream;
@@ -4138,13 +4378,45 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE 
 // 3D/2D Boundary, Player Reflection, Camera Read, Present & Reset
 // ============================================================================
 
-PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11DeviceContext *ctx)
+PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11DeviceContext *ctx, const FrameCameraParams &cam)
 {
 	auto *self = static_cast<D3D11Device9 *>(user);
 	if (!self || slot < 0 || slot >= 2) return PrePresentResult{};
-	const ExecuteResult r = self->m_executor.Execute(ctx, self->m_cmdBuf[slot], slot);
+	CsmCameraInput csmIn = {};
+	csmIn.quality     = g_cfg.csmQuality;
+	csmIn.hasViewProj = cam.hasViewProj;
+	csmIn.inInterior  = cam.inInterior;
+	csmIn.rain        = cam.rain;
+	memcpy(csmIn.viewMat, cam.viewMat, sizeof(csmIn.viewMat));
+	memcpy(csmIn.viewProj, cam.viewProj, sizeof(csmIn.viewProj));
+	memcpy(csmIn.sunDirWorld, cam.sunDirWorld, sizeof(csmIn.sunDirWorld));
+
+	// Native NVIDIA DLAA Halton(2,3) 8-phase subpixel jitter (2D HUD stays 100% native & unjittered!)
+	const UINT natW = self->m_pp.BackBufferWidth;
+	const UINT natH = self->m_pp.BackBufferHeight;
+	csmIn.nativeW = natW;
+	csmIn.nativeH = natH;
+	if (cam.hasViewProj && !self->m_frontEndFrame && natW >= 320u && natH >= 240u &&
+	    g_cfg.renderScale <= 1.01f && g_cfg.dlssMode == 1 && !self->m_presenter.IsDlssUnavailable()) {
+		csmIn.jitterPhases = 8;
+	}
+
+	const ExecuteResult r = self->m_executor.Execute(ctx, self->m_cmdBuf[slot], slot, &csmIn);
 	self->m_cmdBuf[slot].ReleaseRetained();
-	return PrePresentResult{ r.hudCoverage, r.useDirectDepth, r.hasHudDraws };
+	PrePresentResult res = {};
+	res.hudCoverage     = r.hudCoverage;
+	res.useDirectDepth  = r.useDirectDepth;
+	res.hasHudDraws     = r.hasHudDraws;
+	res.csm.srv         = r.csmSrv;
+	res.csm.invRes      = r.csmInvRes;
+	res.csm.valid       = r.csmValid;
+	memcpy(res.csm.lightVP, r.csmLightVP, sizeof(res.csm.lightVP));
+	memcpy(res.csm.worldTexel, r.csmWorldTexel, sizeof(res.csm.worldTexel));
+	memcpy(res.csm.splitDist, r.csmSplitDist, sizeof(res.csm.splitDist));
+	res.jitterX         = r.jitterX;
+	res.jitterY         = r.jitterY;
+	res.jitterActive    = r.jitterActive;
+	return res;
 }
 
 double D3D11Device9::ComputeTargetFps() const
@@ -4352,7 +4624,7 @@ void D3D11Device9::OnBefore2dStuff()
 
 	const bool wantFxDepth = g_cfg.aoQuality > 0 || g_cfg.ssrQuality > 0 || g_cfg.giStrength > 0.001f ||
 	                         g_cfg.fogStrength > 0.001f || g_cfg.aaQuality >= 3 ||
-	                         g_cfg.sunShadows > 0.001f || g_cfg.pbrRelief > 0.001f ||
+	                         g_cfg.csmQuality > 0 || g_cfg.sunShadows > 0.001f || g_cfg.pbrRelief > 0.001f ||
 	                         g_cfg.skyClouds > 0.001f || g_cfg.dynLights > 0.001f;
 	const bool wantDepth = wantFxDepth || g_cfg.hizCull;
 	const bool want3d = g_cfg.brightness != 100 || g_cfg.ssrQuality > 0 || (g_cfg.depthCas && (wantFxDepth ||
@@ -4424,6 +4696,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::Present(CONST RECT *pSrc, CONST RECT *pD
 
 HRESULT D3D11Device9::FinishPresent()
 {
+	ApiLockGuard apiLock(this);
 	const bool prof = ProfIsActive();
 	const int64_t tPresStart = prof ? ProfQpcNow() : 0;
 	if (prof) ProfStackFrameEnd();
@@ -4539,87 +4812,92 @@ HRESULT D3D11Device9::FinishPresent()
 		ps.presentMiscMs = ProfTicksToMs(ProfQpcNow() - tPresStart);
 	}
 	const int64_t tSubStart = prof ? ProfQpcNow() : 0;
-	// Single-device D3D11 context is strictly GPU FIFO-ordered -> needGpuSlotFence=false avoids redundant CPU GPU-wait.
-	m_presenter.SubmitFrame(slot, m_curFrameId, g_cfg.asyncPresent, m_isMinimized, m_curInputQpc,
-	                        m_has3dMaskThisFrame, m_hasDepthThisFrame, &m_curCamParams, m_frontEndFrame,
-	                        ExecuteFrameCallback, this, false);
-	const float subMs = prof ? ProfTicksToMs(ProfQpcNow() - tSubStart) : 0.0f;
-	if (prof && !g_cfg.asyncPresent)
-		ProfSlot(slot).submitMs = subMs;
+	{
+		// Pin currently bound native textures BEFORE handing m_cmdBuf[slot] to the async Render Thread!
+		// Otherwise the Render Thread can finish replaying slot and call m_cmdBuf[slot].ReleaseRetained(),
+		// freeing a bound texture whose app refcount already hit 0, before we flip to nextSlot and retain it.
+		// ~BoundTexPin() calls RetainBoundTextures(m_cmdBuf[m_writeSlot]) before releasing the pin refs.
+		BoundTexPin boundPin(this);
+		// Single-device D3D11 context is strictly GPU FIFO-ordered -> needGpuSlotFence=false avoids redundant CPU GPU-wait.
+		m_presenter.SubmitFrame(slot, m_curFrameId, g_cfg.asyncPresent, m_isMinimized, m_curInputQpc,
+		                        m_has3dMaskThisFrame, m_hasDepthThisFrame, &m_curCamParams, m_frontEndFrame,
+		                        ExecuteFrameCallback, this, false);
+		const float subMs = prof ? ProfTicksToMs(ProfQpcNow() - tSubStart) : 0.0f;
+		if (prof && !g_cfg.asyncPresent)
+			ProfSlot(slot).submitMs = subMs;
 
-	// Apply deferred force_windowed / live renderScale / native windowed resize AFTER presenting current frame (0 black-frame flash!)
-	bool rebuiltTargets = false;
-	if (m_pendingForceWindowed) {
-		m_pendingForceWindowed = false;
-		m_borderless = false;
-		m_pp.Windowed = TRUE;
-		ApplyWindowed(m_fullscreenW, m_fullscreenH, true);
-		UINT cw = m_cachedClientW, ch = m_cachedClientH;
-		if (cw >= 320 && ch >= 240) {
-			m_logicalBaseW = cw; m_logicalBaseH = ch;
-			UINT gw = cw, gh = ch; ComputeScaledGameSize(cw, ch, gw, gh);
-			m_presenter.DrainAsync();
-			m_presenter.ResizeSwapChain(cw, ch);
-			if (gw != m_pp.BackBufferWidth || gh != m_pp.BackBufferHeight) {
-				m_pp.BackBufferWidth = gw; m_pp.BackBufferHeight = gh;
-				if (CreateGameTargets(gw, gh)) rebuiltTargets = true;
-			}
-			SyncGtaRenderResolution(gw, gh, true);
-		}
-	} else if (pendingScaleResize) {
-		m_presenter.DrainAsync();
-		m_pp.BackBufferWidth = pendingScaleW; m_pp.BackBufferHeight = pendingScaleH;
-		if (CreateGameTargets(pendingScaleW, pendingScaleH)) {
-			SyncGtaRenderResolution(pendingScaleW, pendingScaleH, !m_borderless);
-			rebuiltTargets = true;
-		}
-	} else if (!m_borderless && !m_isMinimized && !m_inSizeMove && m_pendingWinResizeTick != 0 &&
-	           (nowTick - m_pendingWinResizeTick) >= 120) {
-		m_pendingWinResizeTick = 0;
-		UINT cw = m_cachedClientW, ch = m_cachedClientH;
-		if (cw >= 200 && ch >= 120 && (cw != m_logicalBaseW || ch != m_logicalBaseH)) {
-			m_logicalBaseW = cw; m_logicalBaseH = ch;
-			UINT gw = cw, gh = ch; ComputeScaledGameSize(cw, ch, gw, gh);
-			m_presenter.DrainAsync();
-			m_pp.BackBufferWidth = gw; m_pp.BackBufferHeight = gh;
-			m_presenter.ResizeSwapChain(cw, ch);
-			if (CreateGameTargets(gw, gh)) {
+		// Apply deferred force_windowed / live renderScale / native windowed resize AFTER presenting current frame (0 black-frame flash!)
+		bool rebuiltTargets = false;
+		if (m_pendingForceWindowed) {
+			m_pendingForceWindowed = false;
+			m_borderless = false;
+			m_pp.Windowed = TRUE;
+			ApplyWindowed(m_fullscreenW, m_fullscreenH, true);
+			UINT cw = m_cachedClientW, ch = m_cachedClientH;
+			if (cw >= 320 && ch >= 240) {
+				m_logicalBaseW = cw; m_logicalBaseH = ch;
+				UINT gw = cw, gh = ch; ComputeScaledGameSize(cw, ch, gw, gh);
+				m_presenter.DrainAsync();
+				m_presenter.ResizeSwapChain(cw, ch);
+				if (gw != m_pp.BackBufferWidth || gh != m_pp.BackBufferHeight) {
+					m_pp.BackBufferWidth = gw; m_pp.BackBufferHeight = gh;
+					if (CreateGameTargets(gw, gh)) rebuiltTargets = true;
+				}
 				SyncGtaRenderResolution(gw, gh, true);
+			}
+		} else if (pendingScaleResize) {
+			m_presenter.DrainAsync();
+			m_pp.BackBufferWidth = pendingScaleW; m_pp.BackBufferHeight = pendingScaleH;
+			if (CreateGameTargets(pendingScaleW, pendingScaleH)) {
+				SyncGtaRenderResolution(pendingScaleW, pendingScaleH, !m_borderless);
 				rebuiltTargets = true;
 			}
+		} else if (!m_borderless && !m_isMinimized && !m_inSizeMove && m_pendingWinResizeTick != 0 &&
+		           (nowTick - m_pendingWinResizeTick) >= 120) {
+			m_pendingWinResizeTick = 0;
+			UINT cw = m_cachedClientW, ch = m_cachedClientH;
+			if (cw >= 200 && ch >= 120 && (cw != m_logicalBaseW || ch != m_logicalBaseH)) {
+				m_logicalBaseW = cw; m_logicalBaseH = ch;
+				UINT gw = cw, gh = ch; ComputeScaledGameSize(cw, ch, gw, gh);
+				m_presenter.DrainAsync();
+				m_pp.BackBufferWidth = gw; m_pp.BackBufferHeight = gh;
+				m_presenter.ResizeSwapChain(cw, ch);
+				if (CreateGameTargets(gw, gh)) {
+					SyncGtaRenderResolution(gw, gh, true);
+					rebuiltTargets = true;
+				}
+			}
 		}
-	}
 
-	if (rebuiltTargets) {
-		BoundTexPin pin(this);
-		m_cmdBuf[0].Reset(++m_frameSeq);
-		m_cmdBuf[1].Reset(++m_frameSeq);
-		m_writeSlot = 0;
-		m_frontSlot = 0;
-		if (m_rt0IsBackBuffer) {
-			m_curVp = { 0, 0, m_pp.BackBufferWidth, m_pp.BackBufferHeight, 0.0f, 1.0f };
-			m_curScissor = { 0, 0, (LONG)m_pp.BackBufferWidth, (LONG)m_pp.BackBufferHeight };
+		if (rebuiltTargets) {
+			m_cmdBuf[0].Reset(++m_frameSeq);
+			m_cmdBuf[1].Reset(++m_frameSeq);
+			m_writeSlot = 0;
+			m_frontSlot = 0;
+			if (m_rt0IsBackBuffer) {
+				m_curVp = { 0, 0, m_pp.BackBufferWidth, m_pp.BackBufferHeight, 0.0f, 1.0f };
+				m_curScissor = { 0, 0, (LONG)m_pp.BackBufferWidth, (LONG)m_pp.BackBufferHeight };
+				m_dirtyVp = true;
+				m_dirtyScissor = true;
+				m_dirtyAny |= kDirtyVp | kDirtyScissor;
+			}
+		} else {
+			// Flip to next ping-pong slot and ensure CPU replay of nextSlot finished before resetting its cmd buffer
+			const int nextSlot = slot ^ 1;
+			const int64_t tWait0 = prof ? ProfQpcNow() : 0;
+			m_presenter.WaitForSlotCpu(nextSlot);
+			m_profLastWaitSlotMs = prof ? ((g_cfg.asyncPresent ? subMs : 0.0f) + ProfTicksToMs(ProfQpcNow() - tWait0)) : 0.0f;
+			if (prof) ProfResetSlotMain(nextSlot);
+			m_writeSlot = nextSlot;
+			m_cmdBuf[nextSlot].Reset(++m_frameSeq);
+
+			if (m_mainBBSurf) m_mainBBSurf->UpdateMainTargets(m_colorTex[nextSlot], m_colorRtv[nextSlot], nullptr, m_colorSrv[nextSlot], m_pp.BackBufferWidth, m_pp.BackBufferHeight);
+			if (m_mainDSSurf) m_mainDSSurf->UpdateMainTargets(m_depthTex[nextSlot], nullptr, m_depthDsv[nextSlot], nullptr, m_pp.BackBufferWidth, m_pp.BackBufferHeight);
+			m_dirtyTargets = true;
 			m_dirtyVp = true;
 			m_dirtyScissor = true;
-			m_dirtyAny |= kDirtyVp | kDirtyScissor;
+			m_dirtyAny |= kDirtyTargets | kDirtyVp | kDirtyScissor;
 		}
-	} else {
-		// Flip to next ping-pong slot and ensure CPU replay of nextSlot finished before resetting its cmd buffer
-		const int nextSlot = slot ^ 1;
-		const int64_t tWait0 = prof ? ProfQpcNow() : 0;
-		m_presenter.WaitForSlotCpu(nextSlot);
-		m_profLastWaitSlotMs = prof ? ((g_cfg.asyncPresent ? subMs : 0.0f) + ProfTicksToMs(ProfQpcNow() - tWait0)) : 0.0f;
-		if (prof) ProfResetSlotMain(nextSlot);
-		m_writeSlot = nextSlot;
-		m_cmdBuf[nextSlot].Reset(++m_frameSeq);
-		RetainBoundTextures(m_cmdBuf[nextSlot]);
-
-		if (m_mainBBSurf) m_mainBBSurf->UpdateMainTargets(m_colorTex[nextSlot], m_colorRtv[nextSlot], nullptr, m_colorSrv[nextSlot], m_pp.BackBufferWidth, m_pp.BackBufferHeight);
-		if (m_mainDSSurf) m_mainDSSurf->UpdateMainTargets(m_depthTex[nextSlot], nullptr, m_depthDsv[nextSlot], nullptr, m_pp.BackBufferWidth, m_pp.BackBufferHeight);
-		m_dirtyTargets = true;
-		m_dirtyVp = true;
-		m_dirtyScissor = true;
-		m_dirtyAny |= kDirtyTargets | kDirtyVp | kDirtyScissor;
 	}
 
 	SampTick();
@@ -4630,6 +4908,7 @@ HRESULT D3D11Device9::FinishPresent()
 	m_inputSampledThisFrame = false;
 	m_captured3dThisFrame = false;
 	m_actorCaptured = false;
+	m_curMatTag = 0;
 	m_has3dMaskThisFrame = false;
 	m_hasDepthThisFrame = false;
 	m_hasCameraParamsThisFrame = false;
@@ -4659,6 +4938,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::Reset(D3DPRESENT_PARAMETERS *pPP)
 HRESULT D3D11Device9::ResetInternal(D3DPRESENT_PARAMETERS *pPP)
 {
 	if (!pPP) return D3DERR_INVALIDCALL;
+	ApiLockGuard apiLock(this);
 	m_profLastPresentExitQpc = 0;
 	FlushUpBatch();
 	m_presenter.DrainAsync();
@@ -4703,8 +4983,27 @@ HRESULT D3D11Device9::ResetInternal(D3DPRESENT_PARAMETERS *pPP)
 			m_borderless = !m_borderless;
 		}
 	} else {
-		m_lastCallerWindowed = callerWin;
-		m_borderless = !callerWin;
+		// Launchers such as Arizona RP implement borderless fullscreen by calling startup Reset()
+		// with Windowed=TRUE at full monitor resolution after CreateDevice used Windowed=FALSE.
+		// Keep borderless fullscreen instead of slapping WS_OVERLAPPEDWINDOW + shrinking the window.
+		const bool startupBorderlessReset = !m_hasPresented && inStartup && wasBorderless && callerWin &&
+		    (reqW == 0 || reqW >= monW) && (reqH == 0 || reqH >= monH);
+		if (startupBorderlessReset) {
+			m_startupBorderlessInvert = true;
+			m_lastCallerWindowed = callerWin;
+			m_borderless = true;
+		} else if (m_startupBorderlessInvert) {
+			if (inStartup) {
+				m_lastCallerWindowed = callerWin;
+				m_borderless = true;
+			} else if (callerWin != m_lastCallerWindowed) {
+				m_lastCallerWindowed = callerWin;
+				m_borderless = !m_borderless;
+			}
+		} else {
+			m_lastCallerWindowed = callerWin;
+			m_borderless = !callerWin;
+		}
 	}
 
 	UINT baseW = reqW ? reqW : (m_fullscreenW ? m_fullscreenW : monW);
@@ -5076,7 +5375,8 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 						ss->styleNew = (ss->styleNew & ~(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME | WS_MAXIMIZE))
 						               | WS_POPUP | WS_VISIBLE | WS_MINIMIZEBOX | WS_SYSMENU;
 				} else {
-					ss->styleNew |= WS_VISIBLE;
+					if (self->m_hasPresented)
+						ss->styleNew |= WS_VISIBLE;
 					if (self->m_borderless || (ss->styleNew & WS_POPUP))
 						ss->styleNew |= (WS_MINIMIZEBOX | WS_SYSMENU);
 				}
@@ -5305,7 +5605,27 @@ void D3D11Device9::UnhookWindowProc()
 // Factory & Bridge Accessors
 // ============================================================================
 
+void D3D11Device9::SetEntityMaterialTag(uint8_t tag)
+{
+	if (m_curMatTag == tag) return;
+	FlushUpBatch();
+	m_curMatTag = tag;
+	PaySetMaterialTag p = {};
+	p.tag = tag;
+	m_cmdBuf[m_writeSlot].Emit(CmdOp::SetMaterialTag, p);
+}
+
 D3D11Device9 *GetActiveD3D11Device() { return g_activeD11; }
+
+void SetD11EntityMaterialTag(uint8_t tag)
+{
+	if (g_activeD11) g_activeD11->SetEntityMaterialTag(tag);
+}
+
+uint8_t GetD11EntityMaterialTag()
+{
+	return g_activeD11 ? g_activeD11->EntityMaterialTag() : 0u;
+}
 
 IDirect3DDevice9 *CreateNativeD3D11Device9(IDirect3D9 *parentD3D, HWND gameHwnd,
                                            D3DPRESENT_PARAMETERS *pPP, UINT adapter,

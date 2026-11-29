@@ -48,8 +48,13 @@ struct DisplayConfig {
 	float       bloomStrength   = 0.0f; // 0.00..1.00 3D-only Dual-Kawase HDR Bloom
 	bool        bloomFlare      = false;// Subtle anamorphic lens flare on bright headlights/sun (3D-only)
 	float       fogStrength     = 0.0f; // 0.00..1.00 Volumetric Aerial Perspective / Depth Fog (auto-off in interiors)
+	int         csmQuality      = 0;    // 0 = off, 1 = Med (1024x1024 2-cascade CSM), 2 = High (2048x2048 2-cascade CSM, 0% CPU)
 	float       sunShadows      = 0.0f; // 0.00..1.00 Screen-Space Sun Contact Shadows (0% CPU, auto-off in interiors/night)
 	float       pbrRelief       = 0.0f; // 0.00..1.00 Procedural PBR micro-relief normals + GGX specular highlights
+	float       carPbr          = 0.0f; // 0.00..1.00 Dual-lobe PBR Car Paint Clearcoat + World-Space SSR on vehicle bodies
+	float       sunShafts       = 0.0f; // 0.00..1.00 Volumetric Sun Shafts (3D CSM-occluded god-rays + atmospheric haze)
+	float       winRefl         = 0.0f; // 0.00..1.00 Building glass window reflections (sky, sunset & city Fresnel)
+	float       neonGlow        = 0.0f; // 0.00..1.00 Night Neon Emissive Glow + local colored radiance bounce (3D-only)
 	int         brightness     = 100;   // World brightness in percent
 	float       skyClouds       = 0.0f; // 0.00..1.00 Photographic sky layers with weather and time-of-day lighting
 	float       dynLights       = 0.0f; // 0.00..1.00 Deferred dynamic point lights (headlights, lamps, explosions)
@@ -62,7 +67,8 @@ struct DisplayConfig {
 	bool        deband          = false;// Sky/fog debanding + triangular dithering
 	bool        output10Bit     = false; // 10-bit R10G10B10A2_UNORM swapchain when supported
 	char        lutName[128]    = {};   // Optional .cube 3D LUT file in ModernDisplay/luts
-	float       renderScale     = 1.0f; // 1.00..2.00 SSAA internal supersampling + Catmull-Rom downscale
+	int         dlssMode        = 0;    // 0 = off, 1 = NVIDIA DLAA (100% native Tensor-Core AI AA, Preset K)
+	float       renderScale     = 1.0f; // 1.00..2.00 (1.00 = native, 1.25..2.00 = SSAA supersampling)
 	ScalingMode scaling         = ScalingMode::Stretch;
 	bool        gammaLut        = true;
 	bool        overlay         = false;
@@ -116,4 +122,5 @@ void ConfigNotifyChanged();
 const char *ReflexModeName(ReflexMode m);
 const char *ScalingModeName(ScalingMode m);
 const char *RenderBackendName(RenderBackend b);
+const char *DlssModeName(int m);
 void        FormatFpsLimit(int v, char *buf, size_t cap);

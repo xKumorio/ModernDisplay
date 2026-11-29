@@ -279,10 +279,10 @@ void FinalizeLocked()
 	{
 		HiZStats hs = HiZGetStats(false);
 		if (hs.hookInstalled) {
-			const uint64_t totTested = hs.testedTotal + hs.testedAtomic;
-			const uint64_t totCulled = hs.culledTotal + hs.culledAtomic;
+			const uint64_t totTested = hs.testedTotal + hs.testedAtomic + hs.testedFx;
+			const uint64_t totCulled = hs.culledTotal + hs.culledAtomic + hs.culledFx;
 			double pct = totTested ? (100.0 * (double)totCulled / (double)totTested) : 0.0;
-			Log("Prof HIZ: enabled=%d activeFrames=%u/%u skipMotion=%u | culled=%llu/%llu (%.1f%%) | byType: Bld=%llu/%llu Veh=%llu/%llu Ped=%llu/%llu Obj=%llu/%llu Atom=%llu/%llu | skip: minDist=%llu uninst=%llu nearPl=%llu edge=%llu",
+			Log("Prof HIZ: enabled=%d activeFrames=%u/%u skipMotion=%u | culled=%llu/%llu (%.1f%%) | byType: Bld=%llu/%llu Veh=%llu/%llu Ped=%llu/%llu Obj=%llu/%llu Atom=%llu/%llu Fx=%llu/%llu | skip: minDist=%llu uninst=%llu nearPl=%llu edge=%llu",
 			    g_cfg.hizCull ? 1 : 0, hs.activeFrames, (unsigned)n, hs.skipMotion,
 			    (unsigned long long)totCulled, (unsigned long long)totTested, pct,
 			    (unsigned long long)hs.culledByType[1], (unsigned long long)hs.testedByType[1],
@@ -290,6 +290,7 @@ void FinalizeLocked()
 			    (unsigned long long)hs.culledByType[3], (unsigned long long)hs.testedByType[3],
 			    (unsigned long long)hs.culledByType[4], (unsigned long long)hs.testedByType[4],
 			    (unsigned long long)hs.culledAtomic, (unsigned long long)hs.testedAtomic,
+			    (unsigned long long)hs.culledFx, (unsigned long long)hs.testedFx,
 			    (unsigned long long)hs.skipMinDist, (unsigned long long)hs.skipUninst,
 			    (unsigned long long)hs.skipNearPlane, (unsigned long long)hs.skipNearEdge);
 		}

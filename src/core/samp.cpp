@@ -166,9 +166,12 @@ void __cdecl CmdModernDisplay(const char *params)
 			kAoNames[aoIdx], g_cfg.aoStrength, kAaNames[aaIdx], kSsrNames[ssrIdx],
 			g_cfg.giStrength * 100.0f,
 			g_cfg.bloomStrength * 100.0f, g_cfg.fogStrength * 100.0f, kTmNames[tmIdx]);
-		ChatPrintf("{CCCCCC}SSS: {FFFFFF}%.0f%% {CCCCCC}| PBR: {FFFFFF}%.0f%% {CCCCCC}| Sky: {FFFFFF}%.0f%% {CCCCCC}| Lights: {FFFFFF}%.0f%% {CCCCCC}| RainFX: {FFFFFF}%s",
-			g_cfg.sunShadows * 100.0f, g_cfg.pbrRelief * 100.0f, g_cfg.skyClouds * 100.0f,
-			g_cfg.dynLights * 100.0f, g_cfg.rainFx ? "ON" : "OFF");
+		static const char *kCsmNames[3] = { "OFF", "MED", "HIGH" };
+		int csmIdx = (g_cfg.csmQuality >= 0 && g_cfg.csmQuality <= 2) ? g_cfg.csmQuality : 0;
+		ChatPrintf("{CCCCCC}CSM: {FFFFFF}%s {CCCCCC}| SSS: {FFFFFF}%.0f%% {CCCCCC}| PBR: {FFFFFF}%.0f%% {CCCCCC}| CarPBR: {FFFFFF}%.0f%% {CCCCCC}| DLAA: {FFFFFF}%s {CCCCCC}| Sky: {FFFFFF}%.0f%% {CCCCCC}| Lights: {FFFFFF}%.0f%%",
+			kCsmNames[csmIdx], g_cfg.sunShadows * 100.0f, g_cfg.pbrRelief * 100.0f, g_cfg.carPbr * 100.0f,
+			g_cfg.dlssMode == 1 ? "ON" : "OFF",
+			g_cfg.skyClouds * 100.0f, g_cfg.dynLights * 100.0f);
 		ChatPrintf("{CCCCCC}Render {FFFFFF}%ux%u {CCCCCC}-> output {FFFFFF}%ux%u @ %uHz {CCCCCC}| VSync {FFFFFF}%s {CCCCCC}| Focus {FFFFFF}%s",
 		           t.gameW, t.gameH, t.swapW, t.swapH, t.refreshHz, g_cfg.vsync ? "ON" : "OFF",
 		           IsPresentationForeground(GetActiveGameWindow()) ? "ON" : "OFF");
@@ -418,6 +421,16 @@ void __cdecl CmdModernDisplay(const char *params)
 		ConfigNotifyChanged();
 		ConfigSave();
 		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Volumetric Aerial Fog: {A8FFB0}%.0f%%", g_cfg.fogStrength * 100.0f);
+	} else if (_stricmp(cmd, "csm") == 0) {
+		if (!arg[0]) g_cfg.csmQuality = (g_cfg.csmQuality + 1) % 3;
+		else if (_stricmp(arg, "off") == 0) g_cfg.csmQuality = 0;
+		else if (_stricmp(arg, "med") == 0 || _stricmp(arg, "medium") == 0 || _stricmp(arg, "on") == 0) g_cfg.csmQuality = 1;
+		else if (_stricmp(arg, "high") == 0 || _stricmp(arg, "ultra") == 0) g_cfg.csmQuality = 2;
+		else { int n = atoi(arg); g_cfg.csmQuality = (n < 0) ? 0 : (n > 2 ? 2 : n); }
+		ConfigNotifyChanged();
+		ConfigSave();
+		static const char *kCsmNames[3] = { "OFF", "MEDIUM (1024px 2-Cascade)", "HIGH (2048px 2-Cascade)" };
+		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Cascaded Sun Shadows (CSM): {A8FFB0}%s", kCsmNames[g_cfg.csmQuality]);
 	} else if (_stricmp(cmd, "sss") == 0 || _stricmp(cmd, "sunshadows") == 0 || _stricmp(cmd, "shadows") == 0) {
 		if (!arg[0]) {
 			g_cfg.sunShadows = (g_cfg.sunShadows > 0.01f) ? 0.0f : 0.75f;
@@ -450,6 +463,70 @@ void __cdecl CmdModernDisplay(const char *params)
 		ConfigNotifyChanged();
 		ConfigSave();
 		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Procedural PBR & Specular: {A8FFB0}%.0f%%", g_cfg.pbrRelief * 100.0f);
+	} else if (_stricmp(cmd, "carpbr") == 0 || _stricmp(cmd, "carpaint") == 0 || _stricmp(cmd, "cars") == 0) {
+		if (!arg[0]) {
+			g_cfg.carPbr = (g_cfg.carPbr > 0.01f) ? 0.0f : 0.85f;
+		} else if (_stricmp(arg, "off") == 0) {
+			g_cfg.carPbr = 0.0f;
+		} else if (_stricmp(arg, "on") == 0) {
+			g_cfg.carPbr = 0.85f;
+		} else {
+			for (char *c = arg; *c; ++c) if (*c == ',') *c = '.';
+			float v = (float)atof(arg);
+			if (v > 1.0f) v *= 0.01f;
+			g_cfg.carPbr = (v < 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v);
+		}
+		ConfigNotifyChanged();
+		ConfigSave();
+		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Car Paint PBR & SSR: {A8FFB0}%.0f%%", g_cfg.carPbr * 100.0f);
+	} else if (_stricmp(cmd, "shafts") == 0 || _stricmp(cmd, "godrays") == 0 || _stricmp(cmd, "sunshafts") == 0) {
+		if (!arg[0]) {
+			g_cfg.sunShafts = (g_cfg.sunShafts > 0.01f) ? 0.0f : 0.70f;
+		} else if (_stricmp(arg, "off") == 0) {
+			g_cfg.sunShafts = 0.0f;
+		} else if (_stricmp(arg, "on") == 0) {
+			g_cfg.sunShafts = 0.70f;
+		} else {
+			for (char *c = arg; *c; ++c) if (*c == ',') *c = '.';
+			float v = (float)atof(arg);
+			if (v > 1.0f) v *= 0.01f;
+			g_cfg.sunShafts = (v < 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v);
+		}
+		ConfigNotifyChanged();
+		ConfigSave();
+		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Volumetric Sun Shafts: {A8FFB0}%.0f%%", g_cfg.sunShafts * 100.0f);
+	} else if (_stricmp(cmd, "windows") == 0 || _stricmp(cmd, "winrefl") == 0) {
+		if (!arg[0]) {
+			g_cfg.winRefl = (g_cfg.winRefl > 0.01f) ? 0.0f : 0.70f;
+		} else if (_stricmp(arg, "off") == 0) {
+			g_cfg.winRefl = 0.0f;
+		} else if (_stricmp(arg, "on") == 0) {
+			g_cfg.winRefl = 0.70f;
+		} else {
+			for (char *c = arg; *c; ++c) if (*c == ',') *c = '.';
+			float v = (float)atof(arg);
+			if (v > 1.0f) v *= 0.01f;
+			g_cfg.winRefl = (v < 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v);
+		}
+		ConfigNotifyChanged();
+		ConfigSave();
+		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Building Window Reflections: {A8FFB0}%.0f%%", g_cfg.winRefl * 100.0f);
+	} else if (_stricmp(cmd, "neon") == 0 || _stricmp(cmd, "neonglow") == 0) {
+		if (!arg[0]) {
+			g_cfg.neonGlow = (g_cfg.neonGlow > 0.01f) ? 0.0f : 0.75f;
+		} else if (_stricmp(arg, "off") == 0) {
+			g_cfg.neonGlow = 0.0f;
+		} else if (_stricmp(arg, "on") == 0) {
+			g_cfg.neonGlow = 0.75f;
+		} else {
+			for (char *c = arg; *c; ++c) if (*c == ',') *c = '.';
+			float v = (float)atof(arg);
+			if (v > 1.0f) v *= 0.01f;
+			g_cfg.neonGlow = (v < 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v);
+		}
+		ConfigNotifyChanged();
+		ConfigSave();
+		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Night Neon Glow & Bounce: {A8FFB0}%.0f%%", g_cfg.neonGlow * 100.0f);
 	} else if (_stricmp(cmd, "brightness") == 0 || _stricmp(cmd, "br") == 0) {
 		int percent;
 		if (!arg[0] || !ParseBrightness(arg, percent)) {
@@ -562,6 +639,17 @@ void __cdecl CmdModernDisplay(const char *params)
 			ConfigSave();
 			ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}3D LUT: {A8FFB0}%s", g_cfg.lutName);
 		}
+	} else if (_stricmp(cmd, "dlss") == 0 || _stricmp(cmd, "dlaa") == 0) {
+		bool enable = false;
+		if (!arg[0]) enable = (g_cfg.dlssMode != 1);
+		else if (_stricmp(arg, "dlaa") == 0 || _stricmp(arg, "on") == 0 || strcmp(arg, "1") == 0) enable = true;
+		else if (_stricmp(arg, "off") == 0 || strcmp(arg, "0") == 0) enable = false;
+		else enable = ParseBoolArg(arg, g_cfg.dlssMode == 1);
+		g_cfg.dlssMode = enable ? 1 : 0;
+		if (enable && g_cfg.renderScale > 1.01f) g_cfg.renderScale = 1.0f;
+		ConfigNotifyChanged();
+		ConfigSave();
+		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}NVIDIA DLAA (Native AI AA): {A8FFB0}%s", enable ? "ON" : "OFF");
 	} else if (_stricmp(cmd, "ssaa") == 0 || _stricmp(cmd, "res") == 0) {
 		if (!arg[0]) {
 			g_cfg.renderScale = (g_cfg.renderScale > 1.05f) ? 1.0f : 1.5f;
@@ -571,6 +659,7 @@ void __cdecl CmdModernDisplay(const char *params)
 			if (sc > 10.0f) sc *= 0.01f;
 			g_cfg.renderScale = (sc < 1.0f) ? 1.0f : (sc > 2.0f ? 2.0f : sc);
 		}
+		if (g_cfg.renderScale > 1.01f) g_cfg.dlssMode = 0;
 		ConfigNotifyChanged();
 		ConfigSave();
 		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}SSAA Render Scale: {A8FFB0}%.2fx", g_cfg.renderScale);
@@ -584,9 +673,10 @@ void __cdecl CmdModernDisplay(const char *params)
 			HiZStats hs = HiZGetStats(false);
 			double pct = hs.testedLast ? (100.0 * (double)hs.culledLast / (double)hs.testedLast) : 0.0;
 			double pctTot = hs.testedTotal ? (100.0 * (double)hs.culledTotal / (double)hs.testedTotal) : 0.0;
-			ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Hi-Z Culling: {A8FFB0}%s {CCCCCC}| frame: %u/%u (%.1f%%) | total: %.1f%% (skipMot=%u)",
+			ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Hi-Z Culling: {A8FFB0}%s {CCCCCC}| frame: %u/%u (%.1f%%) | total: %.1f%% | Fx: %llu/%llu (skipMot=%u)",
 			           hs.activeNow ? "ACTIVE" : (g_cfg.hizCull ? "IDLE" : "OFF"),
-			           hs.culledLast, hs.testedLast, pct, pctTot, hs.skipMotion);
+			           hs.culledLast, hs.testedLast, pct, pctTot,
+			           (unsigned long long)hs.culledFx, (unsigned long long)hs.testedFx, hs.skipMotion);
 		} else {
 			g_cfg.hizCull = ParseBoolArg(arg, g_cfg.hizCull);
 			ConfigNotifyChanged();
@@ -660,11 +750,14 @@ void __cdecl CmdModernDisplay(const char *params)
 		const bool anyGfxOn = g_cfg.brightness != 100 ||
 			g_cfg.aoQuality > 0 || g_cfg.aaQuality > 0 || g_cfg.ssrQuality > 0 ||
 			g_cfg.giStrength > 0.001f || g_cfg.rainFx || g_cfg.rainLighting || g_cfg.bloomStrength > 0.001f ||
-			g_cfg.bloomFlare || g_cfg.fogStrength > 0.001f ||
-			g_cfg.sunShadows > 0.001f || g_cfg.pbrRelief > 0.001f || g_cfg.skyClouds > 0.001f || g_cfg.dynLights > 0.001f ||
+			g_cfg.bloomFlare || g_cfg.fogStrength > 0.001f || g_cfg.csmQuality > 0 ||
+			g_cfg.sunShadows > 0.001f || g_cfg.pbrRelief > 0.001f || g_cfg.carPbr > 0.001f ||
+			g_cfg.sunShafts > 0.001f || g_cfg.winRefl > 0.001f || g_cfg.neonGlow > 0.001f ||
+			g_cfg.skyClouds > 0.001f || g_cfg.dynLights > 0.001f ||
 			g_cfg.tonemapMode > 0 ||
 			g_cfg.clarity > 0.001f || g_cfg.sharpness > 0.001f || (g_cfg.vibrance > 0.001f || g_cfg.vibrance < -0.001f) ||
-			g_cfg.anisotropy > 0 || g_cfg.deband || g_cfg.output10Bit || g_cfg.renderScale > 1.01f || g_cfg.lutName[0] != 0;
+			g_cfg.anisotropy > 0 || g_cfg.deband || g_cfg.output10Bit || g_cfg.dlssMode > 0 ||
+			g_cfg.renderScale > 1.01f || g_cfg.lutName[0] != 0;
 		if (anyGfxOn && !g_mdPresetApplied) {
 			g_mdSavedGfx = g_cfg;
 			g_mdHasSavedGfx = true;
@@ -679,8 +772,13 @@ void __cdecl CmdModernDisplay(const char *params)
 		g_cfg.bloomStrength = 0.0f;
 		g_cfg.bloomFlare    = false;
 		g_cfg.fogStrength   = 0.0f;
+		g_cfg.csmQuality    = 0;
 		g_cfg.sunShadows    = 0.0f;
 		g_cfg.pbrRelief     = 0.0f;
+		g_cfg.carPbr        = 0.0f;
+		g_cfg.sunShafts     = 0.0f;
+		g_cfg.winRefl       = 0.0f;
+		g_cfg.neonGlow      = 0.0f;
 		g_cfg.brightness    = 100;
 		g_cfg.skyClouds     = 0.0f;
 		g_cfg.dynLights     = 0.0f;
@@ -691,6 +789,7 @@ void __cdecl CmdModernDisplay(const char *params)
 		g_cfg.anisotropy    = light ? 4 : 0;
 		g_cfg.deband        = false;
 		g_cfg.output10Bit   = false;
+		g_cfg.dlssMode      = 0;
 		g_cfg.renderScale   = 1.0f;
 		g_cfg.lutName[0]    = 0;
 		g_cfg.compareMode   = 0;
@@ -713,8 +812,13 @@ void __cdecl CmdModernDisplay(const char *params)
 			g_cfg.bloomStrength = g_mdSavedGfx.bloomStrength;
 			g_cfg.bloomFlare    = g_mdSavedGfx.bloomFlare;
 			g_cfg.fogStrength   = g_mdSavedGfx.fogStrength;
+			g_cfg.csmQuality    = g_mdSavedGfx.csmQuality;
 			g_cfg.sunShadows    = g_mdSavedGfx.sunShadows;
 			g_cfg.pbrRelief     = g_mdSavedGfx.pbrRelief;
+			g_cfg.carPbr        = g_mdSavedGfx.carPbr;
+			g_cfg.sunShafts     = g_mdSavedGfx.sunShafts;
+			g_cfg.winRefl       = g_mdSavedGfx.winRefl;
+			g_cfg.neonGlow      = g_mdSavedGfx.neonGlow;
 			g_cfg.brightness    = g_mdSavedGfx.brightness;
 			g_cfg.skyClouds     = g_mdSavedGfx.skyClouds;
 			g_cfg.dynLights     = g_mdSavedGfx.dynLights;
@@ -725,6 +829,7 @@ void __cdecl CmdModernDisplay(const char *params)
 			g_cfg.anisotropy    = g_mdSavedGfx.anisotropy;
 			g_cfg.deband        = g_mdSavedGfx.deband;
 			g_cfg.output10Bit   = g_mdSavedGfx.output10Bit;
+			g_cfg.dlssMode      = g_mdSavedGfx.dlssMode;
 			g_cfg.renderScale   = g_mdSavedGfx.renderScale;
 			strncpy_s(g_cfg.lutName, g_mdSavedGfx.lutName, _TRUNCATE);
 		} else {
@@ -736,8 +841,13 @@ void __cdecl CmdModernDisplay(const char *params)
 			g_cfg.rainFx        = true;
 			g_cfg.rainLighting  = true;
 			g_cfg.fogStrength   = 0.18f;
-			g_cfg.sunShadows    = 0.0f;
+			g_cfg.csmQuality    = 2;
+			g_cfg.sunShadows    = 0.65f;
 			g_cfg.pbrRelief     = 0.65f;
+			g_cfg.carPbr        = 0.85f;
+			g_cfg.sunShafts     = 0.70f;
+			g_cfg.winRefl       = 0.70f;
+			g_cfg.neonGlow      = 0.75f;
 			g_cfg.skyClouds     = 0.85f;
 			g_cfg.dynLights     = 0.80f;
 			g_cfg.clarity       = 0.03f;
@@ -795,8 +905,14 @@ void __cdecl CmdModernDisplay(const char *params)
 			g_cfg.bloomStrength = 0.0f;
 			g_cfg.bloomFlare    = false;
 			g_cfg.fogStrength   = 0.0f;
+			g_cfg.csmQuality    = 0;
 			g_cfg.sunShadows    = 0.0f;
 			g_cfg.pbrRelief     = 0.0f;
+			g_cfg.carPbr        = 0.0f;
+			g_cfg.sunShafts     = 0.0f;
+			g_cfg.winRefl       = 0.0f;
+			g_cfg.neonGlow      = 0.0f;
+			g_cfg.dlssMode      = 0;
 			g_cfg.brightness    = 100;
 			g_cfg.skyClouds     = 0.0f;
 			g_cfg.dynLights     = 0.0f;

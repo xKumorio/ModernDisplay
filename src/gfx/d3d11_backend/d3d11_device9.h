@@ -172,6 +172,27 @@ public:
 	bool ReadbackSurfaceToCpu(D11Surface9 *surf);
 	bool ReadbackBufferToCpu(ID3D11Buffer *buf, uint8_t *dst, UINT bytes);
 
+	void SetEntityMaterialTag(uint8_t tag);
+	uint8_t EntityMaterialTag() const { return m_curMatTag; }
+	DWORD MainThreadId() const { return m_mainThreadId; }
+
+	// Recursive device API lock (serializes cross-thread CEF / async asset loader calls against MainThread
+	// command-buffer recording & FinishPresent slot flips; never taken by the D3D11 Render Thread -> zero deadlock).
+	struct ApiLockGuard {
+		CRITICAL_SECTION *cs = nullptr;
+		explicit ApiLockGuard(D3D11Device9 *dev) {
+			if (dev) {
+				cs = &dev->m_apiLock;
+				EnterCriticalSection(cs);
+			}
+		}
+		~ApiLockGuard() {
+			if (cs) LeaveCriticalSection(cs);
+		}
+		ApiLockGuard(const ApiLockGuard &) = delete;
+		ApiLockGuard &operator=(const ApiLockGuard &) = delete;
+	};
+
 	// Persistent 4-slot / 16 MB transient shadow scratch ring for large one-shot texture LockRect/UnlockRect:
 	// eliminates VirtualAlloc/VirtualFree TLB shootdowns AND prevents sync=rbSurf GPU readback stalls when
 	// D3DXFilterTexture / UpdateSurface / RenderWare re-locks a large texture right after UnlockRect!
@@ -284,7 +305,7 @@ private:
 	void UnhookWindowProc();
 	D11VertexDecl9 *GetOrCreateFvfDecl(DWORD fvf);
 
-	static PrePresentResult ExecuteFrameCallback(void *user, int slot, ID3D11DeviceContext *ctx);
+	static PrePresentResult ExecuteFrameCallback(void *user, int slot, ID3D11DeviceContext *ctx, const FrameCameraParams &cam);
 	static LRESULT CALLBACK BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
 	IDirect3D9             *m_parentD3D = nullptr;
@@ -295,6 +316,7 @@ private:
 	DWORD                   m_behaviorFlags = 0;
 	LUID                    m_luid = {};
 	bool                    m_hasLuid = false;
+	DWORD                   m_mainThreadId = 0;
 	volatile LONG           m_ref = 1;
 
 	D3D11Presenter          m_presenter;
@@ -313,6 +335,9 @@ private:
 	ID3D11RenderTargetView   *m_colorRtv[2] = {};
 	ID3D11RenderTargetView   *m_hudWeightRtv[2] = {};
 	ID3D11ShaderResourceView *m_hudWeightSrv[2] = {};
+	ID3D11RenderTargetView   *m_matMaskRtv[2] = {};
+	ID3D11ShaderResourceView *m_matMaskSrv[2] = {};
+	uint8_t                   m_curMatTag = 0;
 	ID3D11ShaderResourceView *m_colorSrv[2] = {};
 	ID3D11Texture2D          *m_world3dTex[2] = {};
 	ID3D11ShaderResourceView *m_world3dSrv[2] = {};
@@ -475,6 +500,7 @@ private:
 	DWORD            m_initTick = 0;
 	bool             m_pendingForceWindowed = false;
 	bool             m_forceWinInverted = false;
+	bool             m_startupBorderlessInvert = false;
 	bool             m_lastCallerWindowed = false;
 	bool             m_hasSavedRwMode = false;
 	int              m_savedRwModeIdx = -1;
@@ -525,6 +551,7 @@ private:
 		ID3D11Buffer *buf = nullptr;
 	};
 	SRWLOCK                m_poolLock = SRWLOCK_INIT;
+	CRITICAL_SECTION       m_apiLock = {};
 	bool                   m_poolShuttingDown = false;
 	std::vector<PooledTex> m_texPool;
 	size_t                 m_texPoolBytes = 0;
@@ -541,6 +568,7 @@ private:
 	};
 	static constexpr int    kTexScratchSlots    = 16;
 	static constexpr size_t kTexScratchMaxBytes = 32u * 1024u * 1024u;
+	SRWLOCK                 m_texScratchLock = SRWLOCK_INIT;
 	TexLockScratchSlot      m_texScratch[kTexScratchSlots];
 	uint32_t                m_texScratchSeq = 0;
 
@@ -557,6 +585,8 @@ private:
 };
 
 D3D11Device9 *GetActiveD3D11Device();
+void SetD11EntityMaterialTag(uint8_t tag);
+uint8_t GetD11EntityMaterialTag();
 void SetD3D11RawWindowFns(SetCursorPos_t setCur, GetClientRect_t getCr,
                           ScreenToClient_t stc = nullptr, ClientToScreen_t cts = nullptr);
 void SetD3D11DetourEntries(void *presentEntry, void *resetEntry, void *endSceneEntry);
