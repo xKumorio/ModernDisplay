@@ -40,6 +40,7 @@ if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E main /Vn kRoadPuddlesPS /Fh build\obj\road_puddles_bc.h src\gfx\shaders\road_puddles.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E main /Vn kAoReusePS /Fh build\obj\ao_reuse_bc.h src\gfx\shaders\ao_reuse.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E main /Vn kDepthPyramidCS /Fh build\obj\depth_pyramid_cs_bc.h src\gfx\shaders\depth_pyramid_cs.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E main /Vn kHiZCullCS /Fh build\obj\hiz_cull_cs_bc.h src\gfx\shaders\hiz_cull_cs.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E main /Vn kWorldLightingPS /Fh build\obj\world_lighting_bc.h src\gfx\shaders\world_lighting.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_ffp_3d /Vn kFfp3dVS /Fh build\obj\ffp_3d_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_ffp_3d_inst /Vn kFfp3dInstVS /Fh build\obj\ffp_3d_inst_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1

@@ -1353,8 +1353,8 @@ public:
 					}
 				}
 			}
-			// Alt+F9 cycles Live Before/After Split-Screen Wipe (OFF -> 50% -> Auto-Sweep -> Mouse Follow)
-			if (msg == WM_SYSKEYDOWN && wp == VK_F9 && !(lp & 0x40000000)) {
+			// Alt+F11 cycles Live Before/After Split-Screen Wipe (OFF -> 50% -> Auto-Sweep -> Mouse Follow; avoids NVIDIA ShadowPlay Alt+F9)
+			if (msg == WM_SYSKEYDOWN && wp == VK_F11 && !(lp & 0x40000000)) {
 				s_swallowSysMenu = true;
 				g_cfg.compareMode = (g_cfg.compareMode + 1) % 4;
 				ConfigNotifyChanged();
@@ -1575,18 +1575,27 @@ public:
 			if (!m_closing && IsWindow(m_gameHwnd)) {
 				LONG st = GetWindowLongA(m_gameHwnd, GWL_STYLE);
 				LONG ex = GetWindowLongA(m_gameHwnd, GWL_EXSTYLE);
-				bool lostVis = ((st & WS_VISIBLE) == 0);
-				bool badEx   = ((ex & WS_EX_TOOLWINDOW) != 0) || ((ex & WS_EX_APPWINDOW) == 0);
-				if (lostVis || badEx) {
+				bool lostVis    = m_hasPresented && ((st & WS_VISIBLE) == 0);
+				bool badEx      = ((ex & WS_EX_TOOLWINDOW) != 0) || ((ex & WS_EX_APPWINDOW) == 0);
+				bool popupNoMin = ((st & WS_POPUP) != 0) &&
+				                  ((st & (WS_MINIMIZEBOX | WS_SYSMENU)) != (WS_MINIMIZEBOX | WS_SYSMENU));
+				if (lostVis || badEx || popupNoMin) {
 					m_inOwnResize = true;
+					if (popupNoMin)
+						SetWindowLongA(m_gameHwnd, GWL_STYLE, st | WS_MINIMIZEBOX | WS_SYSMENU);
 					if (badEx)
 						SetWindowLongA(m_gameHwnd, GWL_EXSTYLE, (ex & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW);
+					if (badEx || popupNoMin) {
+						SetWindowPos(m_gameHwnd, nullptr, 0, 0, 0, 0,
+						             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+					}
 					if (lostVis)
 						ShowWindow(m_gameHwnd, m_isMinimized ? SW_SHOWMINNOACTIVE : SW_SHOWNA);
 					m_inOwnResize = false;
 					EnsureTaskbarTab(m_gameHwnd);
-					Log("Window: recovered missing taskbar state (lostVis=%d, badEx=%d, min=%d)",
-						lostVis ? 1 : 0, badEx ? 1 : 0, m_isMinimized ? 1 : 0);
+					Log("Window: recovered missing taskbar state (lostVis=%d, badEx=%d, popupNoMin=%d, min=%d, fg=%d, st=0x%08lX, ex=0x%08lX)",
+						lostVis ? 1 : 0, badEx ? 1 : 0, popupNoMin ? 1 : 0, m_isMinimized ? 1 : 0, m_isForeground ? 1 : 0,
+						(unsigned long)st, (unsigned long)ex);
 				}
 			}
 		}

@@ -6,6 +6,7 @@
 #include "profiler.h"
 #include "../gfx/async_screenshot.h"
 #include "../gfx/d3d9_proxy.h"
+#include "../gfx/hiz_culler.h"
 #include "../gfx/lut_loader.h"
 
 #include <windows.h>
@@ -578,6 +579,20 @@ void __cdecl CmdModernDisplay(const char *params)
 		ConfigNotifyChanged();
 		ConfigSave();
 		ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Smart Managed Textures: {A8FFB0}%s", g_cfg.smartManaged ? "ON" : "OFF");
+	} else if (_stricmp(cmd, "hiz") == 0 || _stricmp(cmd, "cull") == 0 || _stricmp(cmd, "occlusion") == 0) {
+		if (_stricmp(arg, "stats") == 0 || _stricmp(arg, "stat") == 0 || _stricmp(arg, "info") == 0) {
+			HiZStats hs = HiZGetStats(false);
+			double pct = hs.testedLast ? (100.0 * (double)hs.culledLast / (double)hs.testedLast) : 0.0;
+			double pctTot = hs.testedTotal ? (100.0 * (double)hs.culledTotal / (double)hs.testedTotal) : 0.0;
+			ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Hi-Z Culling: {A8FFB0}%s {CCCCCC}| frame: %u/%u (%.1f%%) | total: %.1f%% (skipMot=%u)",
+			           hs.activeNow ? "ACTIVE" : (g_cfg.hizCull ? "IDLE" : "OFF"),
+			           hs.culledLast, hs.testedLast, pct, pctTot, hs.skipMotion);
+		} else {
+			g_cfg.hizCull = ParseBoolArg(arg, g_cfg.hizCull);
+			ConfigNotifyChanged();
+			ConfigSave();
+			ChatPrintf("{FF6EC7}<" MD_NAME "> {FFFFFF}Hi-Z Occlusion Culling: {A8FFB0}%s", g_cfg.hizCull ? "ON" : "OFF");
+		}
 	} else if (_stricmp(cmd, "depthcas") == 0 || _stricmp(cmd, "2dfix") == 0) {
 		g_cfg.depthCas = ParseBoolArg(arg, g_cfg.depthCas);
 		ConfigNotifyChanged();
@@ -621,14 +636,14 @@ void __cdecl CmdModernDisplay(const char *params)
 		if (g_cfg.compareMode == 0) {
 			ChatMsg("{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}OFF");
 		} else if (g_cfg.compareMode == 1) {
-			ChatPrintf(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}FIXED %.0f%% {CCCCCC}(Alt+Left/Right сдвиг, Alt+F9 режим)",
-			                "{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}FIXED %.0f%% {CCCCCC}(Alt+Left/Right move, Alt+F9 mode)"), g_cfg.comparePos * 100.0f);
+			ChatPrintf(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}FIXED %.0f%% {CCCCCC}(Alt+Left/Right сдвиг, Alt+F11 режим)",
+			                "{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}FIXED %.0f%% {CCCCCC}(Alt+Left/Right move, Alt+F11 mode)"), g_cfg.comparePos * 100.0f);
 		} else if (g_cfg.compareMode == 2) {
-			ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}AUTO-SWEEP {CCCCCC}(Alt+F9 режим)",
-			             "{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}AUTO-SWEEP {CCCCCC}(Alt+F9 mode)"));
+			ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}AUTO-SWEEP {CCCCCC}(Alt+F11 режим)",
+			             "{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}AUTO-SWEEP {CCCCCC}(Alt+F11 mode)"));
 		} else {
-			ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}MOUSE FOLLOW {CCCCCC}(Alt+F9 режим)",
-			             "{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}MOUSE FOLLOW {CCCCCC}(Alt+F9 mode)"));
+			ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}MOUSE FOLLOW {CCCCCC}(Alt+F11 режим)",
+			             "{FF6EC7}<" MD_NAME "> {FFFFFF}Before/After Split: {A8FFB0}MOUSE FOLLOW {CCCCCC}(Alt+F11 mode)"));
 		}
 	} else if (_stricmp(cmd, "vsync") == 0) {
 		g_cfg.vsync = ParseBoolArg(arg, g_cfg.vsync);

@@ -15,50 +15,38 @@ class D11Texture9;
 class D11CubeTexture9;
 
 // Direct3D 9 dual reference counter (matches native d3d9.dll & DXVK):
-// - Low 32 bits:  public COM refcount returned by AddRef() / Release()
-// - High 32 bits: private internal refcount (device bindings, StateBlocks, FrameCmdBuffer, D3D11Executor)
-// Public Release() always returns 0 when the application releases its last reference (required by
-// RenderWare's RwD3D9DeleteVertexDeclaration & texture caches), while the C++ object stays alive
-// until both public and private refcounts reach 0 atomically.
+// - `pub`:   public COM refcount returned by AddRef() / Release()
+// - `total`: pub + private internal refcount (device bindings, StateBlocks, FrameCmdBuffer, D3D11Executor)
+// Using two 32-bit counters gives single-instruction x86 LOCK XADD on AddRefPrivate/ReleasePrivate
+// instead of 64-bit LOCK CMPXCHG8B retry loops, while preserving exact public-Release() == 0 semantics.
 struct DualRefCount {
-	alignas(8) volatile LONG64 packed = 1; // pub = 1, priv = 0
+	volatile LONG pub   = 1;
+	volatile LONG total = 1;
 
 	ULONG AddRefPublic()
 	{
-		LONG64 v = InterlockedIncrement64(&packed);
-		return (ULONG)(v & 0xFFFFFFFFULL);
+		InterlockedIncrement(&total);
+		return (ULONG)InterlockedIncrement(&pub);
 	}
 	ULONG ReleasePublic(bool &shouldDelete)
 	{
-		for (;;) {
-			LONG64 cur = InterlockedCompareExchange64(&packed, 0, 0);
-			uint32_t pub  = (uint32_t)(cur & 0xFFFFFFFFULL);
-			uint32_t priv = (uint32_t)((uint64_t)cur >> 32);
-			if (pub == 0) { shouldDelete = false; return 0; }
-			uint32_t nextPub = pub - 1u;
-			LONG64 next = (LONG64)(((uint64_t)priv << 32) | nextPub);
-			if (InterlockedCompareExchange64(&packed, next, cur) == cur) {
-				shouldDelete = (nextPub == 0 && priv == 0);
-				return nextPub;
-			}
+		LONG nextPub = InterlockedDecrement(&pub);
+		if (nextPub < 0) {
+			InterlockedIncrement(&pub);
+			shouldDelete = false;
+			return 0;
 		}
+		LONG rem = InterlockedDecrement(&total);
+		shouldDelete = (rem == 0);
+		return (ULONG)nextPub;
 	}
 	void AddRefPrivate()
 	{
-		InterlockedExchangeAdd64(&packed, 1LL << 32);
+		InterlockedIncrement(&total);
 	}
 	bool ReleasePrivate()
 	{
-		for (;;) {
-			LONG64 cur = InterlockedCompareExchange64(&packed, 0, 0);
-			uint32_t pub  = (uint32_t)(cur & 0xFFFFFFFFULL);
-			uint32_t priv = (uint32_t)((uint64_t)cur >> 32);
-			if (priv == 0) return false;
-			uint32_t nextPriv = priv - 1u;
-			LONG64 next = (LONG64)(((uint64_t)nextPriv << 32) | pub);
-			if (InterlockedCompareExchange64(&packed, next, cur) == cur)
-				return (pub == 0 && nextPriv == 0);
-		}
+		return InterlockedDecrement(&total) == 0;
 	}
 };
 
@@ -144,12 +132,16 @@ public:
 	bool                      AutogenMips() const { return m_autogenMips; }
 	D11Texture9              *OwnerTex() const { return m_ownerTex; }
 	void                      MarkGpuWritten();
+	void                      SetDirtyCmdSeq(uint32_t seq) { m_dirtyCmdSeq = seq; }
+	uint32_t                  DirtyCmdSeq() const { return m_dirtyCmdSeq; }
 	std::vector<uint8_t>     &CpuBuf() { return m_cpuBuf; }
 	int                       CpuPitch() const { return m_cpuPitch; }
 	void                      EnsureCpuBuf();
 	uint32_t                  m_lastRetainFrame = 0;
+	inline static const void *s_vtbl = nullptr;
 
 private:
+	uint32_t                  m_dirtyCmdSeq = 0;
 	D3D11Device9             *m_dev;
 	IUnknown                 *m_owner; // non-null if owned by Texture/CubeTexture (delegates AddRef/Release)
 	D11Texture9              *m_ownerTex = nullptr;
@@ -227,6 +219,7 @@ public:
 	DWORD                     Usage() const { return m_usage; }
 	bool                      NeedsCpuConv() const { return m_fi.needsCpuConv; }
 	uint32_t                  m_lastRetainFrame = 0;
+	inline static const void *s_vtbl = nullptr;
 
 private:
 	D3D11Device9             *m_dev;
@@ -278,6 +271,7 @@ public:
 	ID3D11Texture2D          *D3DTex() const { return m_tex; }
 	ID3D11ShaderResourceView *Srv() const { return m_srv; }
 	uint32_t                  m_lastRetainFrame = 0;
+	inline static const void *s_vtbl = nullptr;
 
 private:
 	D3D11Device9             *m_dev;
@@ -323,6 +317,7 @@ public:
 	bool           HasPendingUpload() const { return m_pendingStart < m_pendingEnd; }
 	void           SyncPendingUpload(UINT start, UINT end);
 	uint32_t       m_lastRetainFrame = 0;
+	inline static const void *s_vtbl = nullptr;
 
 private:
 	D3D11Device9        *m_dev;
@@ -376,6 +371,7 @@ public:
 	bool           HasPendingUpload() const { return m_pendingStart < m_pendingEnd; }
 	void           SyncPendingUpload();
 	uint32_t       m_lastRetainFrame = 0;
+	inline static const void *s_vtbl = nullptr;
 
 private:
 	D3D11Device9        *m_dev;
@@ -418,6 +414,7 @@ public:
 	uint32_t ComputeUbyte4Mask(const std::vector<D3D9VsInputDecl> &vsInputs) const;
 	uint32_t ComputeShortMask(const std::vector<D3D9VsInputDecl> &vsInputs) const;
 	uint32_t m_lastRetainFrame = 0;
+	inline static const void *s_vtbl = nullptr;
 
 private:
 	D3D11Device9                  *m_dev;
@@ -446,6 +443,7 @@ public:
 
 	const TranspiledShader &Compiled() const { return m_compiled; }
 	uint32_t m_lastRetainFrame = 0;
+	inline static const void *s_vtbl = nullptr;
 
 private:
 	D3D11Device9      *m_dev;
@@ -469,6 +467,7 @@ public:
 
 	const TranspiledShader &Compiled() const { return m_compiled; }
 	uint32_t m_lastRetainFrame = 0;
+	inline static const void *s_vtbl = nullptr;
 
 private:
 	D3D11Device9      *m_dev;
@@ -512,23 +511,23 @@ extern const GUID IID_D11VertexDecl9;
 extern const GUID IID_D11VertexShader9;
 extern const GUID IID_D11PixelShader9;
 
-inline D11Texture9      *AsD11Texture(IDirect3DBaseTexture9 *p) { if (!p) return nullptr; D11Texture9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11Texture9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
-inline D11CubeTexture9  *AsD11Cube(IDirect3DBaseTexture9 *p)    { if (!p) return nullptr; D11CubeTexture9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11CubeTexture9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
-inline D11Surface9      *AsD11Surface(IDirect3DSurface9 *p)     { if (!p) return nullptr; D11Surface9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11Surface9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
-inline D11VertexBuffer9 *AsD11VB(IDirect3DVertexBuffer9 *p)     { if (!p) return nullptr; D11VertexBuffer9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11VertexBuffer9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
-inline D11IndexBuffer9  *AsD11IB(IDirect3DIndexBuffer9 *p)      { if (!p) return nullptr; D11IndexBuffer9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11IndexBuffer9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
-inline D11VertexDecl9   *AsD11VDecl(IDirect3DVertexDeclaration9 *p) { if (!p) return nullptr; D11VertexDecl9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11VertexDecl9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
-inline D11VertexShader9 *AsD11VS(IDirect3DVertexShader9 *p)     { if (!p) return nullptr; D11VertexShader9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11VertexShader9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
-inline D11PixelShader9  *AsD11PS(IDirect3DPixelShader9 *p)      { if (!p) return nullptr; D11PixelShader9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11PixelShader9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
+inline D11Texture9      *AsD11Texture(IDirect3DBaseTexture9 *p) { if (!p) return nullptr; if (*(const void *const *)p == D11Texture9::s_vtbl) return static_cast<D11Texture9 *>(p); D11Texture9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11Texture9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
+inline D11CubeTexture9  *AsD11Cube(IDirect3DBaseTexture9 *p)    { if (!p) return nullptr; if (*(const void *const *)p == D11CubeTexture9::s_vtbl) return static_cast<D11CubeTexture9 *>(p); D11CubeTexture9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11CubeTexture9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
+inline D11Surface9      *AsD11Surface(IDirect3DSurface9 *p)     { if (!p) return nullptr; if (*(const void *const *)p == D11Surface9::s_vtbl) return static_cast<D11Surface9 *>(p); D11Surface9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11Surface9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
+inline D11VertexBuffer9 *AsD11VB(IDirect3DVertexBuffer9 *p)     { if (!p) return nullptr; if (*(const void *const *)p == D11VertexBuffer9::s_vtbl) return static_cast<D11VertexBuffer9 *>(p); D11VertexBuffer9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11VertexBuffer9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
+inline D11IndexBuffer9  *AsD11IB(IDirect3DIndexBuffer9 *p)      { if (!p) return nullptr; if (*(const void *const *)p == D11IndexBuffer9::s_vtbl) return static_cast<D11IndexBuffer9 *>(p); D11IndexBuffer9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11IndexBuffer9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
+inline D11VertexDecl9   *AsD11VDecl(IDirect3DVertexDeclaration9 *p) { if (!p) return nullptr; if (*(const void *const *)p == D11VertexDecl9::s_vtbl) return static_cast<D11VertexDecl9 *>(p); D11VertexDecl9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11VertexDecl9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
+inline D11VertexShader9 *AsD11VS(IDirect3DVertexShader9 *p)     { if (!p) return nullptr; if (*(const void *const *)p == D11VertexShader9::s_vtbl) return static_cast<D11VertexShader9 *>(p); D11VertexShader9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11VertexShader9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
+inline D11PixelShader9  *AsD11PS(IDirect3DPixelShader9 *p)      { if (!p) return nullptr; if (*(const void *const *)p == D11PixelShader9::s_vtbl) return static_cast<D11PixelShader9 *>(p); D11PixelShader9 *r = nullptr; if (SUCCEEDED(p->QueryInterface(IID_D11PixelShader9, (void **)&r)) && r) { r->ReleasePrivate(); return r; } return nullptr; }
 
-// Single-atomic private-ref acquisition (QI already increments private refcount)
-inline D11Texture9      *AcquireD11Texture(IDirect3DBaseTexture9 *p)     { if (!p) return nullptr; D11Texture9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11Texture9, (void **)&r)) && r) ? r : nullptr; }
-inline D11CubeTexture9  *AcquireD11Cube(IDirect3DBaseTexture9 *p)        { if (!p) return nullptr; D11CubeTexture9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11CubeTexture9, (void **)&r)) && r) ? r : nullptr; }
-inline D11VertexBuffer9 *AcquireD11VB(IDirect3DVertexBuffer9 *p)         { if (!p) return nullptr; D11VertexBuffer9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11VertexBuffer9, (void **)&r)) && r) ? r : nullptr; }
-inline D11IndexBuffer9  *AcquireD11IB(IDirect3DIndexBuffer9 *p)          { if (!p) return nullptr; D11IndexBuffer9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11IndexBuffer9, (void **)&r)) && r) ? r : nullptr; }
-inline D11VertexDecl9   *AcquireD11VDecl(IDirect3DVertexDeclaration9 *p) { if (!p) return nullptr; D11VertexDecl9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11VertexDecl9, (void **)&r)) && r) ? r : nullptr; }
-inline D11VertexShader9 *AcquireD11VS(IDirect3DVertexShader9 *p)         { if (!p) return nullptr; D11VertexShader9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11VertexShader9, (void **)&r)) && r) ? r : nullptr; }
-inline D11PixelShader9  *AcquireD11PS(IDirect3DPixelShader9 *p)          { if (!p) return nullptr; D11PixelShader9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11PixelShader9, (void **)&r)) && r) ? r : nullptr; }
+// Single-atomic private-ref acquisition (fast vtable check skips virtual QueryInterface & 16-byte GUID compare)
+inline D11Texture9      *AcquireD11Texture(IDirect3DBaseTexture9 *p)     { if (!p) return nullptr; if (*(const void *const *)p == D11Texture9::s_vtbl) { auto *t = static_cast<D11Texture9 *>(p); t->AddRefPrivate(); return t; } D11Texture9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11Texture9, (void **)&r)) && r) ? r : nullptr; }
+inline D11CubeTexture9  *AcquireD11Cube(IDirect3DBaseTexture9 *p)        { if (!p) return nullptr; if (*(const void *const *)p == D11CubeTexture9::s_vtbl) { auto *t = static_cast<D11CubeTexture9 *>(p); t->AddRefPrivate(); return t; } D11CubeTexture9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11CubeTexture9, (void **)&r)) && r) ? r : nullptr; }
+inline D11VertexBuffer9 *AcquireD11VB(IDirect3DVertexBuffer9 *p)         { if (!p) return nullptr; if (*(const void *const *)p == D11VertexBuffer9::s_vtbl) { auto *t = static_cast<D11VertexBuffer9 *>(p); t->AddRefPrivate(); return t; } D11VertexBuffer9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11VertexBuffer9, (void **)&r)) && r) ? r : nullptr; }
+inline D11IndexBuffer9  *AcquireD11IB(IDirect3DIndexBuffer9 *p)          { if (!p) return nullptr; if (*(const void *const *)p == D11IndexBuffer9::s_vtbl) { auto *t = static_cast<D11IndexBuffer9 *>(p); t->AddRefPrivate(); return t; } D11IndexBuffer9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11IndexBuffer9, (void **)&r)) && r) ? r : nullptr; }
+inline D11VertexDecl9   *AcquireD11VDecl(IDirect3DVertexDeclaration9 *p) { if (!p) return nullptr; if (*(const void *const *)p == D11VertexDecl9::s_vtbl) { auto *t = static_cast<D11VertexDecl9 *>(p); t->AddRefPrivate(); return t; } D11VertexDecl9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11VertexDecl9, (void **)&r)) && r) ? r : nullptr; }
+inline D11VertexShader9 *AcquireD11VS(IDirect3DVertexShader9 *p)         { if (!p) return nullptr; if (*(const void *const *)p == D11VertexShader9::s_vtbl) { auto *t = static_cast<D11VertexShader9 *>(p); t->AddRefPrivate(); return t; } D11VertexShader9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11VertexShader9, (void **)&r)) && r) ? r : nullptr; }
+inline D11PixelShader9  *AcquireD11PS(IDirect3DPixelShader9 *p)          { if (!p) return nullptr; if (*(const void *const *)p == D11PixelShader9::s_vtbl) { auto *t = static_cast<D11PixelShader9 *>(p); t->AddRefPrivate(); return t; } D11PixelShader9 *r = nullptr; return (SUCCEEDED(p->QueryInterface(IID_D11PixelShader9, (void **)&r)) && r) ? r : nullptr; }
 
 inline void PrivAddRef(IDirect3DBaseTexture9 *p)       { if (!p) return; if (auto *t = AsD11Texture(p)) t->AddRefPrivate(); else if (auto *c = AsD11Cube(p)) c->AddRefPrivate(); else p->AddRef(); }
 inline void PrivRelease(IDirect3DBaseTexture9 *p)      { if (!p) return; if (auto *t = AsD11Texture(p)) t->ReleasePrivate(); else if (auto *c = AsD11Cube(p)) c->ReleasePrivate(); else p->Release(); }

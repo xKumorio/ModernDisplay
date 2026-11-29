@@ -12,19 +12,21 @@
 #include <new>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
 constexpr unsigned kStackBytes = 4096;
-constexpr unsigned kMaxSamples = 1024;
+constexpr unsigned kMaxSamples = 8192;
 constexpr DWORD kSampleIntervalMs = 2;
-constexpr uint32_t kGameThresholdMs = 4;
-constexpr unsigned kMaxFrames = 10;
+constexpr uint32_t kGameThresholdMs = 0;
+constexpr unsigned kMaxFrames = 12;
 
 struct StackSample {
 	CONTEXT registers;
 	uint64_t frameId;
 	int64_t ageTicks;
+	int32_t phase;
 	DWORD bytesRead;
 	DWORD stack[kStackBytes / sizeof(DWORD)];
 };
@@ -39,6 +41,7 @@ int64_t g_totalCaptureTicks = 0;
 int64_t g_frequency = 0;
 DWORD g_durationMs = 0;
 volatile LONG g_gameThreadId = 0;
+volatile LONG g_curPhase = kProfPhaseWorld3D;
 alignas(8) volatile LONG64 g_gameFrame = 0;
 alignas(8) volatile LONG64 g_gameFrameQpc = 0;
 ULONG_PTR g_stackLow = 0;
@@ -58,8 +61,10 @@ bool Capture(StackSample &sample, uint64_t frameId, int64_t frameQpc)
 	// Loading images, decoding the stack and writing the log all happen after ResumeThread.
 	bool readable = false;
 	sample.bytesRead = 0;
+	sample.phase = InterlockedCompareExchange(&g_curPhase, 0, 0);
 	if (previous == 0 && InterlockedCompareExchange64(&g_gameFrameQpc, 0, 0) == frameQpc &&
 	    static_cast<uint64_t>(InterlockedCompareExchange64(&g_gameFrame, 0, 0)) == frameId) {
+		sample.phase = InterlockedCompareExchange(&g_curPhase, 0, 0);
 		sample.registers.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
 		if (GetThreadContext(g_gameThread, &sample.registers)) {
 			const ULONG_PTR sp = sample.registers.Esp;
@@ -110,8 +115,7 @@ DWORD WINAPI SampleGameThread(void *)
 			lastFrame = frameId;
 			samplesInFrame = 0;
 		}
-		if (samplesInFrame >= 5 && now - lastSample < g_frequency * 8 / 1000) continue;
-		if (samplesInFrame >= 16) continue;
+		if (samplesInFrame >= 64) continue;
 		++samplesInFrame;
 		lastSample = now;
 		if (!Capture(candidate, frameId, frameQpc)) continue;
@@ -244,6 +248,90 @@ public:
 		return result;
 	}
 
+	std::string ModuleName(DWORD pc)
+	{
+		const DWORD page = pc >> 12;
+		auto it = m_pageModBase.find(page);
+		DWORD base = 0;
+		if (it != m_pageModBase.end()) {
+			base = it->second;
+		} else {
+			base = ModuleBase(pc);
+			m_pageModBase.emplace(page, base);
+		}
+		return base ? m_modules.at(base) : std::string("<dynamic>");
+	}
+
+	const std::string &BucketKey(DWORD pc)
+	{
+		const DWORD cacheKey = pc & ~0x3Ful;
+		auto it = m_bucketCache.find(cacheKey);
+		if (it != m_bucketCache.end()) return it->second;
+		const DWORD page = pc >> 12;
+		auto pit = m_pageModBase.find(page);
+		DWORD base = 0;
+		if (pit != m_pageModBase.end()) {
+			base = pit->second;
+		} else {
+			base = ModuleBase(pc);
+			m_pageModBase.emplace(page, base);
+		}
+		if (!base) {
+			static const std::string kDyn = "<dynamic>";
+			return kDyn;
+		}
+		if (m_ready) {
+			SYMBOL_INFO_PACKAGE symbol = {};
+			symbol.si.SizeOfStruct = sizeof(SYMBOL_INFO);
+			symbol.si.MaxNameLen = MAX_SYM_NAME;
+			DWORD64 displacement = 0;
+			// Only attach symbol name when displacement is tight (<1 KB), so export-only DLLs
+			// without PDBs don't lump 64 KB of unrelated functions under one distant export.
+			if (m_find(this, pc, &displacement, &symbol.si) && displacement < 0x400u) {
+				char buf[160];
+				snprintf(buf, sizeof(buf), "%s!%.96s", m_modules.at(base).c_str(), symbol.si.Name);
+				return m_bucketCache.emplace(cacheKey, buf).first->second;
+			}
+		}
+		char buf[96];
+		snprintf(buf, sizeof(buf), "%s+0x%lX", m_modules.at(base).c_str(), (pc - base) & ~0x3Ful);
+		return m_bucketCache.emplace(cacheKey, buf).first->second;
+	}
+
+	bool IsExecPageCached(DWORD pc)
+	{
+		if (pc < 0x00400000u || pc >= 0x7FFF0000u) return false;
+		const DWORD page = pc >> 12;
+		auto it = m_execPageCache.find(page);
+		if (it != m_execPageCache.end()) return it->second;
+		const bool ok = IsExecutable(pc);
+		m_execPageCache.emplace(page, ok);
+		return ok;
+	}
+
+	bool IsCallReturnSite(DWORD pc)
+	{
+		if (pc < 0x00400007u || pc >= 0x7FFF0000u) return false;
+		auto it = m_callSiteCache.find(pc);
+		if (it != m_callSiteCache.end()) return it->second;
+		bool ok = false;
+		if (IsExecPageCached(pc)) {
+			uint8_t b[7] = {};
+			SIZE_T got = 0;
+			if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void *>(pc - 7u), b, sizeof(b), &got) && got == sizeof(b)) {
+				// b[6]=pc-1, b[5]=pc-2, b[4]=pc-3, b[3]=pc-4, b[2]=pc-5, b[1]=pc-6, b[0]=pc-7
+				if (b[2] == 0xE8) ok = true;                                              // call rel32 (5 bytes)
+				else if (b[1] == 0xFF && (b[2] == 0x15 || (b[2] >= 0x90 && b[2] <= 0x97))) ok = true; // call [imm32] / call [reg+disp32] (6 bytes)
+				else if (b[5] == 0xFF && ((b[6] >= 0xD0 && b[6] <= 0xD7) || (b[6] >= 0x10 && b[6] <= 0x17 && b[6] != 0x14 && b[6] != 0x15))) ok = true; // call reg / [reg] (2 bytes)
+				else if (b[4] == 0xFF && (b[5] >= 0x50 && b[5] <= 0x57 && b[5] != 0x54)) ok = true; // call [reg+disp8] (3 bytes)
+				else if (b[3] == 0xFF && b[4] == 0x54) ok = true;                         // call [sib+disp8] (4 bytes)
+				else if (b[0] == 0xFF && b[1] == 0x94) ok = true;                         // call [sib+disp32] (7 bytes)
+			}
+		}
+		m_callSiteCache.emplace(pc, ok);
+		return ok;
+	}
+
 private:
 	template <typename T>
 	T Load(const char *name)
@@ -318,6 +406,10 @@ private:
 	bool m_ready = false;
 	const StackSample *m_snapshot = nullptr;
 	std::unordered_map<DWORD, std::string> m_modules;
+	std::unordered_map<DWORD, DWORD>       m_pageModBase;
+	std::unordered_map<DWORD, std::string> m_bucketCache;
+	std::unordered_map<DWORD, bool>        m_execPageCache;
+	std::unordered_map<DWORD, bool>        m_callSiteCache;
 	decltype(&::SymInitializeW) m_init = nullptr;
 	decltype(&::SymCleanup) m_cleanup = nullptr;
 	decltype(&::SymLoadModuleExW) m_load = nullptr;
@@ -377,7 +469,7 @@ DWORD WINAPI PrintStacks(void *argument)
 	AcquireSRWLockExclusive(&g_symbolLock);
 	{
 		LocalSymbols symbols(*report);
-		for (size_t frame = 0; frame < report->frameCount; ++frame) {
+		for (size_t frame = 0; frame < report->frameCount && frame < 5; ++frame) {
 			const StackSample *first = nullptr;
 			const StackSample *last = nullptr;
 			unsigned matches = 0;
@@ -399,6 +491,117 @@ DWORD WINAPI PrintStacks(void *argument)
 		const auto end = report->frameIds.begin() + report->frameCount;
 		if (std::find(report->frameIds.begin(), end, slowest->frameId) == end)
 			PrintTrace(symbols, *slowest, 0);
+
+		// Aggregate unbiased full-frame CPU hotspot breakdown (leaf + FPO-safe inclusive + per-phase)
+		if (report->count >= 4) {
+			struct LeafStat {
+				unsigned total = 0;
+				unsigned byPhase[kProfPhaseCount] = {};
+			};
+			unsigned phaseTotals[kProfPhaseCount] = {};
+			std::unordered_map<std::string, unsigned> modCounts;
+			std::unordered_map<std::string, LeafStat> leafCounts;
+			std::unordered_map<std::string, unsigned> inclCounts;
+			std::unordered_map<std::string, unsigned> phaseIncl[kProfPhaseCount];
+			std::vector<const std::string *> seen;
+			seen.reserve(48);
+
+			for (unsigned i = 0; i < report->count; ++i) {
+				const StackSample &s = report->stacks[i];
+				const int ph = (s.phase >= 0 && s.phase < kProfPhaseCount) ? s.phase : kProfPhaseWorld3D;
+				++phaseTotals[ph];
+				++modCounts[symbols.ModuleName(s.registers.Eip)];
+
+				const std::string &leafKey = symbols.BucketKey(s.registers.Eip);
+				auto &ls = leafCounts[leafKey];
+				++ls.total;
+				++ls.byPhase[ph];
+
+				seen.clear();
+				auto addIncl = [&](const std::string &k) {
+					for (const std::string *p : seen) {
+						if (*p == k) return;
+					}
+					seen.push_back(&k);
+					++inclCounts[k];
+					++phaseIncl[ph][k];
+				};
+				addIncl(leafKey);
+
+				// Fast EBP chain walk (0 syscalls) + FPO-proof verified CALL return-address scan
+				if (s.bytesRead >= 2 * sizeof(DWORD)) {
+					DWORD bp = s.registers.Ebp;
+					const DWORD sp = s.registers.Esp;
+					for (int depth = 0; depth < 16 && bp >= sp && (bp - sp) % sizeof(DWORD) == 0 &&
+					     bp - sp <= s.bytesRead - 2 * sizeof(DWORD); ++depth) {
+						const unsigned idx = (bp - sp) / sizeof(DWORD);
+						const DWORD next = s.stack[idx];
+						const DWORD pc = s.stack[idx + 1];
+						if (!symbols.IsExecPageCached(pc)) break;
+						addIncl(symbols.BucketKey(pc));
+						if (next <= bp) break;
+						bp = next;
+					}
+				}
+				const size_t words = (std::min<size_t>)(s.bytesRead / sizeof(DWORD), 256);
+				for (size_t w = 0; w < words && seen.size() < 40; ++w) {
+					const DWORD pc = s.stack[w];
+					if (symbols.IsCallReturnSite(pc))
+						addIncl(symbols.BucketKey(pc));
+				}
+			}
+
+			auto sortU = [](const std::unordered_map<std::string, unsigned> &m) {
+				std::vector<std::pair<std::string, unsigned>> v(m.begin(), m.end());
+				std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+				return v;
+			};
+			const double inv = 100.0 / (double)report->count;
+			Log("Prof STACK PHASES (%u samples): preIn=%.1f%% (%u) | world3d=%.1f%% (%u) | ui2d=%.1f%% (%u) | pres=%.1f%% (%u)",
+			    report->count,
+			    phaseTotals[kProfPhasePreInput] * inv, phaseTotals[kProfPhasePreInput],
+			    phaseTotals[kProfPhaseWorld3D]  * inv, phaseTotals[kProfPhaseWorld3D],
+			    phaseTotals[kProfPhaseUi2D]     * inv, phaseTotals[kProfPhaseUi2D],
+			    phaseTotals[kProfPhasePresent]  * inv, phaseTotals[kProfPhasePresent]);
+
+			auto mods = sortU(modCounts);
+			std::string modLine;
+			for (size_t i = 0; i < mods.size() && i < 12; ++i) {
+				char buf[96];
+				snprintf(buf, sizeof(buf), "%s%s %.1f%%", i ? " | " : "", mods[i].first.c_str(), mods[i].second * inv);
+				modLine += buf;
+			}
+			Log("Prof STACK MODULES: %s", modLine.c_str());
+
+			std::vector<std::pair<std::string, LeafStat>> leaves(leafCounts.begin(), leafCounts.end());
+			std::sort(leaves.begin(), leaves.end(), [](const auto &a, const auto &b) { return a.second.total > b.second.total; });
+			for (size_t i = 0; i < leaves.size() && i < 20; ++i) {
+				const auto &st = leaves[i].second;
+				Log("Prof STACK LEAF #%02u: %5.1f%% (%u | pre:%u 3d:%u 2d:%u) %s",
+				    static_cast<unsigned>(i + 1), st.total * inv, st.total,
+				    st.byPhase[kProfPhasePreInput], st.byPhase[kProfPhaseWorld3D], st.byPhase[kProfPhaseUi2D],
+				    leaves[i].first.c_str());
+			}
+
+			auto incls = sortU(inclCounts);
+			for (size_t i = 0; i < incls.size() && i < 25; ++i) {
+				Log("Prof STACK INCL #%02u: %5.1f%% (%u) %s",
+				    static_cast<unsigned>(i + 1), incls[i].second * inv, incls[i].second, incls[i].first.c_str());
+			}
+
+			static const char *const kPhaseNames[3] = { "PRE_INPUT", "WORLD_3D", "UI_2D" };
+			static const size_t kPhaseLimits[3] = { 6, 8, 8 };
+			for (int ph = 0; ph < 3; ++ph) {
+				if (phaseTotals[ph] < 4) continue;
+				const double pInv = 100.0 / (double)phaseTotals[ph];
+				auto topP = sortU(phaseIncl[ph]);
+				for (size_t i = 0; i < topP.size() && i < kPhaseLimits[ph]; ++i) {
+					Log("Prof STACK [%s] #%02u: %5.1f%% of phase (%5.1f%% total) %s",
+					    kPhaseNames[ph], static_cast<unsigned>(i + 1),
+					    topP[i].second * pInv, topP[i].second * inv, topP[i].first.c_str());
+				}
+			}
+		}
 	}
 	ReleaseSRWLockExclusive(&g_symbolLock);
 	return 0;
@@ -434,12 +637,19 @@ void ProfStackStart(uint32_t durationMs)
 	InterlockedExchange(&g_gameThreadId, static_cast<LONG>(GetCurrentThreadId()));
 }
 
-void ProfStackFrameBegin(uint64_t frameId, int64_t inputQpc)
+void ProfStackFrameBegin(uint64_t frameId, int64_t inputQpc, ProfPhase phase)
 {
 	if (InterlockedCompareExchange(&g_gameThreadId, 0, 0) != static_cast<LONG>(GetCurrentThreadId())) return;
+	InterlockedExchange(&g_curPhase, static_cast<LONG>(phase));
 	InterlockedExchange64(&g_gameFrameQpc, 0);
 	InterlockedExchange64(&g_gameFrame, static_cast<LONG64>(frameId));
 	InterlockedExchange64(&g_gameFrameQpc, inputQpc);
+}
+
+void ProfStackSetPhase(ProfPhase phase)
+{
+	if (InterlockedCompareExchange(&g_gameThreadId, 0, 0) == static_cast<LONG>(GetCurrentThreadId()))
+		InterlockedExchange(&g_curPhase, static_cast<LONG>(phase));
 }
 
 void ProfStackFrameEnd()
@@ -492,6 +702,7 @@ void ProfStackReport(const uint64_t *frameIds, size_t frameCount)
 			if (report->frameCount) std::copy_n(frameIds, report->frameCount, report->frameIds.begin());
 			report->stacks = std::move(g_stacks);
 			if (HANDLE worker = CreateThread(nullptr, 0, PrintStacks, report, 0, nullptr)) {
+				WaitForSingleObject(worker, 3000);
 				CloseHandle(worker);
 			} else {
 				delete report;

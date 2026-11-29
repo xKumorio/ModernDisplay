@@ -3,6 +3,7 @@
 #include "profiler_stack.h"
 #include "config.h"
 #include "log.h"
+#include "../gfx/hiz_culler.h"
 
 #include <algorithm>
 #include <stdio.h>
@@ -75,11 +76,19 @@ void FinalizeLocked()
 	const size_t k1Pct  = (n + 99u) / 100u;
 	const size_t k01Pct = std::max<size_t>(1u, (n + 999u) / 1000u);
 
-	double sumDt = 0, sumGame = 0, sumRes = 0, sumSync = 0, sumPace = 0, sumReflex = 0;
+	double sumDt = 0, sumGame = 0, sumPreIn = 0, sumW3d = 0, sumUi2d = 0;
+	double sumRes = 0, sumSync = 0, sumPace = 0, sumReflex = 0;
 	double sumSubmit = 0, sumWait = 0, sumMisc = 0, sumExec = 0, sumPost = 0, sumPres = 0;
-	double sumDraws = 0, sumUpBuf = 0, sumUpTex = 0, sumCbMap = 0, sumArena = 0;
+	double sumGpu = 0, sumPcLat = 0;
+	size_t numGpu = 0;
+	double sumDraws = 0, sumUpBuf = 0, sumUpTex = 0, sumCbMap = 0, sumArena = 0, sumCmdKB = 0;
+	double sumD9Drw3d = 0, sumD9Drw2d = 0, sumD9Prm3d = 0, sumD9Prm2d = 0;
+	double sumD9Dip = 0, sumD9Dp = 0, sumD9Dpup = 0;
+	double sumD9Tex = 0, sumD9Rs = 0, sumD9Xf = 0, sumD9Vsc = 0, sumD9Sb = 0, sumD9Lock = 0;
+	double sumVisEnt = 0, sumVisLod = 0, sumInvis = 0, sumPeds = 0, sumVehs = 0, sumObjs = 0;
+	uint32_t maxVisEnt = 0, maxPeds = 0, maxVehs = 0, maxObjs = 0;
 	uint32_t totSyncCnt = 0, totResCnt = 0, totPsoCnt = 0, allSyncReasons = 0;
-	float maxGame = 0, maxRes = 0, maxSync = 0, maxPace = 0, maxReflex = 0;
+	float maxGame = 0, maxPreIn = 0, maxW3d = 0, maxUi2d = 0, maxRes = 0, maxSync = 0, maxPace = 0, maxReflex = 0;
 	float maxSubmit = 0, maxWait = 0, maxMisc = 0, maxExec = 0, maxPost = 0, maxPres = 0;
 	uint32_t maxDraws = 0, maxArena = 0, maxUpTex = 0, maxCbMap = 0;
 	size_t spikes6 = 0, spikes12 = 0, spikes20 = 0;
@@ -89,9 +98,17 @@ void FinalizeLocked()
 	for (const auto &s : g_samples) {
 		sumDt     += s.dtMs;
 		sumGame   += s.gameMs;
+		sumPreIn  += s.preInputMs;
+		sumW3d    += s.world3dMs;
+		sumUi2d   += s.ui2dMs;
 		if (s.betweenPresentsMs >= 0) {
 			sumBetween += s.betweenPresentsMs;
 			++numBetween;
+		}
+		if (s.gpuMs > 0.0f) {
+			sumGpu += s.gpuMs;
+			sumPcLat += s.pcLatMs;
+			++numGpu;
 		}
 		sumRes    += s.resCreateMs;
 		sumSync   += s.syncFlushMs;
@@ -108,12 +125,39 @@ void FinalizeLocked()
 		sumUpTex  += s.upTex;
 		sumCbMap  += s.cbMaps;
 		sumArena  += s.arenaKB;
+		sumCmdKB  += s.cmdKB;
+		sumD9Drw3d += s.d9Draws3d;
+		sumD9Drw2d += s.d9Draws2d;
+		sumD9Prm3d += s.d9Prims3d;
+		sumD9Prm2d += s.d9Prims2d;
+		sumD9Dip   += s.d9Dip;
+		sumD9Dp    += s.d9Dp;
+		sumD9Dpup  += s.d9Dpup;
+		sumD9Tex   += s.d9SetTex;
+		sumD9Rs    += s.d9SetRs;
+		sumD9Xf    += s.d9SetXform;
+		sumD9Vsc   += s.d9SetVsConst;
+		sumD9Sb    += s.d9SbApply;
+		sumD9Lock  += s.d9LockBuf;
+		sumVisEnt  += s.sceneVisEnt;
+		sumVisLod  += s.sceneVisLod;
+		sumInvis   += s.sceneInvis;
+		sumPeds    += s.scenePeds;
+		sumVehs    += s.sceneVehs;
+		sumObjs    += s.sceneObjs;
+		if (s.sceneVisEnt > maxVisEnt) maxVisEnt = s.sceneVisEnt;
+		if (s.scenePeds   > maxPeds)   maxPeds   = s.scenePeds;
+		if (s.sceneVehs   > maxVehs)   maxVehs   = s.sceneVehs;
+		if (s.sceneObjs   > maxObjs)   maxObjs   = s.sceneObjs;
 		totSyncCnt += s.syncFlushCnt;
 		totResCnt  += s.resCreateCnt;
 		totPsoCnt  += s.psoCreates;
 		allSyncReasons |= s.syncReasons;
 
 		if (s.gameMs       > maxGame)   maxGame   = s.gameMs;
+		if (s.preInputMs   > maxPreIn)  maxPreIn  = s.preInputMs;
+		if (s.world3dMs    > maxW3d)    maxW3d    = s.world3dMs;
+		if (s.ui2dMs       > maxUi2d)   maxUi2d   = s.ui2dMs;
 		if (s.resCreateMs  > maxRes)    maxRes    = s.resCreateMs;
 		if (s.syncFlushMs  > maxSync)   maxSync   = s.syncFlushMs;
 		if (s.paceMs       > maxPace)   maxPace   = s.paceMs;
@@ -133,12 +177,16 @@ void FinalizeLocked()
 		if (s.dtMs >= 20.0f) ++spikes20;
 	}
 
-	double w1Dt = 0, w1Game = 0, w1Res = 0, w1Sync = 0, w1Pace = 0, w1Reflex = 0;
+	double w1Dt = 0, w1Game = 0, w1PreIn = 0, w1W3d = 0, w1Ui2d = 0;
+	double w1Res = 0, w1Sync = 0, w1Pace = 0, w1Reflex = 0;
 	double w1Submit = 0, w1Wait = 0, w1Misc = 0, w1Exec = 0, w1Post = 0, w1Pres = 0;
 	for (size_t i = 0; i < k1Pct; ++i) {
 		const auto &s = g_samples[order[i]];
 		w1Dt     += s.dtMs;
 		w1Game   += s.gameMs;
+		w1PreIn  += s.preInputMs;
+		w1W3d    += s.world3dMs;
+		w1Ui2d   += s.ui2dMs;
 		if (s.betweenPresentsMs >= 0) {
 			worstBetween += s.betweenPresentsMs;
 			++numWorstBetween;
@@ -213,9 +261,39 @@ void FinalizeLocked()
 	    w1Submit * invW1, w1Wait * invW1, w1Misc * invW1, w1Exec * invW1, w1Post * invW1, w1Pres * invW1);
 	Log("Prof MAX(ms):  game=%.2f (res=%.2f sync=%.2f) pace=%.2f reflex=%.2f submit=%.2f waitSlot=%.2f misc=%.2f | rt: exec=%.2f post=%.2f pres=%.2f",
 	    maxGame, maxRes, maxSync, maxPace, maxReflex, maxSubmit, maxWait, maxMisc, maxExec, maxPost, maxPres);
-	Log("Prof WORK: avg draws=%.0f(max %u) upBuf=%.1f upTex=%.1f(max %u) cbMap=%.0f(max %u) arena=%.0fKB(max %uKB) | tot: sync=%u(%s) res=%u pso=%u",
+	Log("Prof PHASE(ms): avg preIn=%.2f world3d=%.2f ui2d=%.2f | 1%%W preIn=%.2f world3d=%.2f ui2d=%.2f | max preIn=%.2f world3d=%.2f ui2d=%.2f | gpu=%.2f pcLat=%.2f",
+	    sumPreIn * invN, sumW3d * invN, sumUi2d * invN,
+	    w1PreIn * invW1, w1W3d * invW1, w1Ui2d * invW1,
+	    maxPreIn, maxW3d, maxUi2d,
+	    numGpu ? (sumGpu / (double)numGpu) : 0.0, numGpu ? (sumPcLat / (double)numGpu) : 0.0);
+	Log("Prof D3D9: avg draws3d=%.0f draws2d=%.0f (prims3d=%.0f prims2d=%.0f) | dip=%.0f dp=%.0f dpup=%.0f | tex=%.0f rs=%.0f xf=%.0f vsc=%.0f sb=%.0f lock=%.0f",
+	    sumD9Drw3d * invN, sumD9Drw2d * invN, sumD9Prm3d * invN, sumD9Prm2d * invN,
+	    sumD9Dip * invN, sumD9Dp * invN, sumD9Dpup * invN,
+	    sumD9Tex * invN, sumD9Rs * invN, sumD9Xf * invN, sumD9Vsc * invN, sumD9Sb * invN, sumD9Lock * invN);
+	Log("Prof SCENE: avg visEnt=%.0f(max %u) visLod=%.0f invis=%.0f | pools: peds=%.0f(max %u) vehs=%.0f(max %u) objs=%.0f(max %u)",
+	    sumVisEnt * invN, maxVisEnt, sumVisLod * invN, sumInvis * invN,
+	    sumPeds * invN, maxPeds, sumVehs * invN, maxVehs, sumObjs * invN, maxObjs);
+	Log("Prof WORK: avg draws=%.0f(max %u) upBuf=%.1f upTex=%.1f(max %u) cbMap=%.0f(max %u) arena=%.0fKB(max %uKB) cmd=%.0fKB | tot: sync=%u(%s) res=%u pso=%u",
 	    sumDraws * invN, maxDraws, sumUpBuf * invN, sumUpTex * invN, maxUpTex,
-	    sumCbMap * invN, maxCbMap, sumArena * invN, maxArena, totSyncCnt, reasonsBuf, totResCnt, totPsoCnt);
+	    sumCbMap * invN, maxCbMap, sumArena * invN, maxArena, sumCmdKB * invN, totSyncCnt, reasonsBuf, totResCnt, totPsoCnt);
+	{
+		HiZStats hs = HiZGetStats(false);
+		if (hs.hookInstalled) {
+			const uint64_t totTested = hs.testedTotal + hs.testedAtomic;
+			const uint64_t totCulled = hs.culledTotal + hs.culledAtomic;
+			double pct = totTested ? (100.0 * (double)totCulled / (double)totTested) : 0.0;
+			Log("Prof HIZ: enabled=%d activeFrames=%u/%u skipMotion=%u | culled=%llu/%llu (%.1f%%) | byType: Bld=%llu/%llu Veh=%llu/%llu Ped=%llu/%llu Obj=%llu/%llu Atom=%llu/%llu | skip: minDist=%llu uninst=%llu nearPl=%llu edge=%llu",
+			    g_cfg.hizCull ? 1 : 0, hs.activeFrames, (unsigned)n, hs.skipMotion,
+			    (unsigned long long)totCulled, (unsigned long long)totTested, pct,
+			    (unsigned long long)hs.culledByType[1], (unsigned long long)hs.testedByType[1],
+			    (unsigned long long)hs.culledByType[2], (unsigned long long)hs.testedByType[2],
+			    (unsigned long long)hs.culledByType[3], (unsigned long long)hs.testedByType[3],
+			    (unsigned long long)hs.culledByType[4], (unsigned long long)hs.testedByType[4],
+			    (unsigned long long)hs.culledAtomic, (unsigned long long)hs.testedAtomic,
+			    (unsigned long long)hs.skipMinDist, (unsigned long long)hs.skipUninst,
+			    (unsigned long long)hs.skipNearPlane, (unsigned long long)hs.skipNearEdge);
+		}
+	}
 
 	const size_t topSpikes = std::min<size_t>(15u, n);
 	uint64_t spikeFrames[15] = {};
@@ -275,6 +353,7 @@ void ProfStart(int durationSec)
 	g_durationMs = (DWORD)durationSec * 1000u;
 	g_chatLine1[0] = 0;
 	g_chatLine2[0] = 0;
+	(void)HiZGetStats(true);
 	ProfStackStart(g_durationMs);
 	InterlockedExchange(&g_profHasReport, 0);
 	InterlockedExchange(&g_profActive, 1);
@@ -301,6 +380,9 @@ void ProfResetSlotMain(int slot)
 	FrameProfSample &s = g_slots[slot & 1];
 	s.frameId = 0;
 	s.gameMs = 0.0f;
+	s.preInputMs = 0.0f;
+	s.world3dMs = 0.0f;
+	s.ui2dMs = 0.0f;
 	s.betweenPresentsMs = -1.0f;
 	s.resCreateMs = 0.0f;
 	s.resCreateCnt = 0;
@@ -312,6 +394,25 @@ void ProfResetSlotMain(int slot)
 	s.submitMs = 0.0f;
 	s.waitSlotMs = 0.0f;
 	s.presentMiscMs = 0.0f;
+	s.d9Draws3d = 0;
+	s.d9Draws2d = 0;
+	s.d9Prims3d = 0;
+	s.d9Prims2d = 0;
+	s.d9Dip = 0;
+	s.d9Dp = 0;
+	s.d9Dpup = 0;
+	s.d9SetTex = 0;
+	s.d9SetRs = 0;
+	s.d9SetXform = 0;
+	s.d9SetVsConst = 0;
+	s.d9SbApply = 0;
+	s.d9LockBuf = 0;
+	s.sceneVisEnt = 0;
+	s.sceneVisLod = 0;
+	s.sceneInvis = 0;
+	s.scenePeds = 0;
+	s.sceneVehs = 0;
+	s.sceneObjs = 0;
 }
 
 void ProfResetSlotRender(int slot)
@@ -327,6 +428,8 @@ void ProfResetSlotRender(int slot)
 	s.cmdKB = 0;
 	s.postMs = 0.0f;
 	s.presMs = 0.0f;
+	s.gpuMs = 0.0f;
+	s.pcLatMs = 0.0f;
 	s.displayPresentCount = 0;
 	s.displayRefreshCount = 0;
 	s.dtMs = 0.0f;

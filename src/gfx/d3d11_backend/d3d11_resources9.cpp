@@ -469,6 +469,7 @@ D11Surface9::D11Surface9(D3D11Device9 *dev, IUnknown *ownerContainer, ID3D11Text
 	  m_subresource(subresource), m_desc(desc), m_needsCpuConv(needsCpuConv),
 	  m_isMainBB(isMainBB), m_isMainDS(isMainDS), m_gpuWritten(isMainBB)
 {
+	if (!s_vtbl) s_vtbl = *(const void *const *)this;
 	if (m_tex && !isMainBB && !isMainDS) m_tex->AddRef();
 	if (m_rtv && !isMainBB && !isMainDS) m_rtv->AddRef();
 	if (m_dsv && !isMainBB && !isMainDS) m_dsv->AddRef();
@@ -904,6 +905,7 @@ D11Texture9::D11Texture9(D3D11Device9 *dev, UINT w, UINT h, UINT levels, UINT gp
 	: m_dev(dev), m_w(w), m_h(h), m_levels(levels), m_gpuMips(gpuMips), m_usage(usage), m_fmt(fmt), m_pool(pool),
 	  m_fi(fi), m_autogenMips(autogenMips), m_poolable(poolable), m_tex(d3dTex), m_srv(srv)
 {
+	if (!s_vtbl) s_vtbl = *(const void *const *)this;
 	m_surfaces.resize(m_levels, nullptr);
 }
 
@@ -1043,6 +1045,7 @@ D11CubeTexture9::D11CubeTexture9(D3D11Device9 *dev, UINT edge, UINT levels, DWOR
 	: m_dev(dev), m_edge(edge), m_levels(levels), m_usage(usage), m_fmt(fmt), m_pool(pool),
 	  m_fi(fi), m_tex(d3dTex), m_srv(srv)
 {
+	if (!s_vtbl) s_vtbl = *(const void *const *)this;
 	m_surfaces.resize((size_t)m_levels * 6u, nullptr);
 }
 
@@ -1197,7 +1200,10 @@ static void TrimVertexUpload(const uint8_t *cpu, const uint8_t *baseline, UINT k
 }
 
 D11VertexBuffer9::D11VertexBuffer9(D3D11Device9 *dev, UINT length, DWORD usage, DWORD fvf, D3DPOOL pool, ID3D11Buffer *buf)
-	: m_dev(dev), m_length(length), m_usage(usage), m_fvf(fvf), m_pool(pool), m_buf(buf) {}
+	: m_dev(dev), m_length(length), m_usage(usage), m_fvf(fvf), m_pool(pool), m_buf(buf)
+{
+	if (!s_vtbl) s_vtbl = *(const void *const *)this;
+}
 
 D11VertexBuffer9::~D11VertexBuffer9()
 {
@@ -1331,7 +1337,10 @@ HRESULT STDMETHODCALLTYPE D11VertexBuffer9::GetDesc(D3DVERTEXBUFFER_DESC *pDesc)
 }
 
 D11IndexBuffer9::D11IndexBuffer9(D3D11Device9 *dev, UINT length, DWORD usage, D3DFORMAT fmt, D3DPOOL pool, ID3D11Buffer *buf)
-	: m_dev(dev), m_length(length), m_usage(usage), m_fmt(fmt), m_pool(pool), m_buf(buf), m_cpuBuf(length, 0) {}
+	: m_dev(dev), m_length(length), m_usage(usage), m_fmt(fmt), m_pool(pool), m_buf(buf), m_cpuBuf(length, 0)
+{
+	if (!s_vtbl) s_vtbl = *(const void *const *)this;
+}
 
 D11IndexBuffer9::~D11IndexBuffer9()
 {
@@ -1495,6 +1504,7 @@ void FvfToVertexElements(DWORD fvf, std::vector<D3DVERTEXELEMENT9> &out)
 
 D11VertexDecl9::D11VertexDecl9(D3D11Device9 *dev, const D3DVERTEXELEMENT9 *elems) : m_dev(dev)
 {
+	if (!s_vtbl) s_vtbl = *(const void *const *)this;
 	if (elems) {
 		for (int i = 0; i < 64 && elems[i].Stream != 0xFF; ++i)
 			m_elems.push_back(elems[i]);
@@ -1593,7 +1603,10 @@ HRESULT STDMETHODCALLTYPE D11VertexDecl9::GetDeclaration(D3DVERTEXELEMENT9 *pEle
 // ============================================================================
 
 D11VertexShader9::D11VertexShader9(D3D11Device9 *dev, const DWORD *func, size_t dwords, TranspiledShader &&compiled)
-	: m_dev(dev), m_origCode(func, func + dwords), m_compiled(std::move(compiled)) {}
+	: m_dev(dev), m_origCode(func, func + dwords), m_compiled(std::move(compiled))
+{
+	if (!s_vtbl) s_vtbl = *(const void *const *)this;
+}
 
 D11VertexShader9::~D11VertexShader9() { SafeRel(m_compiled.vs); SafeRel(m_compiled.ps); }
 
@@ -1633,7 +1646,10 @@ HRESULT STDMETHODCALLTYPE D11VertexShader9::GetFunction(void *pData, UINT *pSize
 }
 
 D11PixelShader9::D11PixelShader9(D3D11Device9 *dev, const DWORD *func, size_t dwords, TranspiledShader &&compiled)
-	: m_dev(dev), m_origCode(func, func + dwords), m_compiled(std::move(compiled)) {}
+	: m_dev(dev), m_origCode(func, func + dwords), m_compiled(std::move(compiled))
+{
+	if (!s_vtbl) s_vtbl = *(const void *const *)this;
+}
 
 D11PixelShader9::~D11PixelShader9() { SafeRel(m_compiled.vs); SafeRel(m_compiled.ps); }
 

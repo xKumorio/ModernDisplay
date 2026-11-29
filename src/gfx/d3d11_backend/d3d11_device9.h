@@ -264,6 +264,7 @@ private:
 	void ReadGtaCameraParams(FrameCameraParams &out) const;
 	void ApplyBorderless(bool force);
 	void ApplyWindowed(UINT gameW, UINT gameH, bool forceStyle);
+	void RecoverTaskbarPresence(bool forceAddTab = false);
 	void ApplyD3DCursor(bool forceIgnorePos = false);
 	void HookWindowProc();
 	void UnhookWindowProc();
@@ -357,6 +358,32 @@ private:
 	D3DGAMMARAMP              m_gamma = {};
 
 	// Dirty state tracking (lazy commit: only emits changed state to CmdBuffer right before Draw!)
+	enum DirtyBit : uint32_t {
+		kDirtyTargets   = 1u << 0,
+		kDirtyVp        = 1u << 1,
+		kDirtyScissor   = 1u << 2,
+		kDirtyRS        = 1u << 3,
+		kDirtyTSS       = 1u << 4,
+		kDirtySS        = 1u << 5,
+		kDirtyTex       = 1u << 6,
+		kDirtyTransform = 1u << 7,
+		kDirtyMat       = 1u << 8,
+		kDirtyLight     = 1u << 9,
+		kDirtyLightEn   = 1u << 10,
+		kDirtyVS        = 1u << 11,
+		kDirtyPS        = 1u << 12,
+		kDirtyVsConstF  = 1u << 13,
+		kDirtyPsConstF  = 1u << 14,
+		kDirtyVsI       = 1u << 15,
+		kDirtyVsB       = 1u << 16,
+		kDirtyPsI       = 1u << 17,
+		kDirtyPsB       = 1u << 18,
+		kDirtyVDecl     = 1u << 19,
+		kDirtyStream    = 1u << 20,
+		kDirtyIB        = 1u << 21,
+		kDirtyUpSkip    = kDirtyStream | kDirtyIB,
+	};
+	uint32_t m_dirtyAny = 0;
 	uint64_t m_dirtyRs[4] = {};
 	uint64_t m_dirtyTss[8] = {};
 	uint32_t m_dirtySs[16] = {};
@@ -376,8 +403,9 @@ private:
 	bool     m_dirtyTargets = true;
 	bool     m_dirtyVp = true;
 	bool     m_dirtyScissor = true;
-	int      m_vsConstFMin = 256, m_vsConstFMax = -1;
-	int      m_psConstFMin = 256, m_psConstFMax = -1;
+	int      m_vsConstFLoMin = 16,  m_vsConstFLoMax = -1; // c0..c15 (per-object / viewproj / lights)
+	int      m_vsConstFHiMin = 256, m_vsConstFHiMax = -1; // c16..c255 (skinning bones / custom)
+	int      m_psConstFMin = 256,   m_psConstFMax = -1;
 	bool     m_dirtyVsI = false, m_dirtyPsI = false;
 	bool     m_dirtyVsB = false, m_dirtyPsB = false;
 
@@ -443,6 +471,7 @@ private:
 	uint64_t         m_curFrameId = 0;
 	int64_t          m_curInputQpc = 0;
 	int64_t          m_profFrameStartQpc = 0;
+	int64_t          m_profBefore2dQpc = 0;
 	int64_t          m_profLastPresentExitQpc = 0;
 	float            m_profLastWaitSlotMs = 0.0f;
 	bool             m_inputSampledThisFrame = false;
@@ -454,6 +483,8 @@ private:
 	bool             m_hasDepthThisFrame = false;
 	bool             m_hasCameraParamsThisFrame = false;
 	bool             m_hasSceneMats = false;
+	bool             m_hasSceneViewThisFrame = false;
+	bool             m_hizBegunThisFrame = false;
 	D3DMATRIX        m_sceneViewMat = {};
 	D3DMATRIX        m_sceneProjMat = {};
 	FrameCameraParams m_curCamParams = {};
@@ -493,10 +524,18 @@ private:
 		uint32_t     lruSeq = 0;
 		bool         inUse = false;
 	};
-	static constexpr int    kTexScratchSlots    = 4;
-	static constexpr size_t kTexScratchMaxBytes = 16u * 1024u * 1024u;
+	static constexpr int    kTexScratchSlots    = 16;
+	static constexpr size_t kTexScratchMaxBytes = 32u * 1024u * 1024u;
 	TexLockScratchSlot      m_texScratch[kTexScratchSlots];
 	uint32_t                m_texScratchSeq = 0;
+
+	// Pooled staging textures for fast zero-allocation ReadbackSurfaceToCpu (owned/used strictly on Render Thread)
+	struct PooledStagingTex {
+		UINT             w = 0, h = 0;
+		DXGI_FORMAT      fmt = DXGI_FORMAT_UNKNOWN;
+		ID3D11Texture2D *tex = nullptr;
+	};
+	std::vector<PooledStagingTex> m_stagingPool;
 };
 
 D3D11Device9 *GetActiveD3D11Device();

@@ -10,6 +10,7 @@
 
 #include "nvapi_reflex.h"
 #include "road_surface.h"
+#include "hiz_culler.h"
 #include "../core/config.h"
 
 void ComputeDisplayViewport(UINT gameW, UINT gameH, UINT swapW, UINT swapH, ScalingMode mode,
@@ -164,6 +165,9 @@ private:
 	                         float dynLightStr, float compareSplitNorm, const FrameCameraParams &cam,
 	                         const double *sharedInvVpD, const float *sharedCamPosW);
 	void UpdateLutIfChanged();
+	bool CreateHiZPipeline();
+	void ReleaseHiZPipeline();
+	void DispatchHiZCapture(uint64_t frameId, const FrameCameraParams &cam);
 	bool CreateHudPipeline();
 	bool AcquireBackBuffer();
 	void ReleaseBackBuffer();
@@ -393,6 +397,18 @@ private:
 	ID3D11VertexShader       *m_hudVS = nullptr;
 	ID3D11PixelShader        *m_hudPS = nullptr;
 	ID3D11InputLayout        *m_hudLayout = nullptr;
+
+	// Autonomous GPU->CPU Hi-Z Occlusion Culling (128x72 max-Z CS + 3-slot async staging ring)
+	static constexpr UINT     kHiZRing = 3;
+	ID3D11ComputeShader      *m_hizCS = nullptr;
+	ID3D11Buffer             *m_hizCB = nullptr;
+	ID3D11Texture2D          *m_hizTex = nullptr;
+	ID3D11UnorderedAccessView *m_hizUav = nullptr;
+	ID3D11Texture2D          *m_hizStaging[kHiZRing] = {};
+	HiZFrameMeta              m_hizMeta[kHiZRing] = {};
+	UINT                      m_hizWriteIdx = 0;
+	UINT                      m_lastHizW = 0;
+	UINT                      m_lastHizH = 0;
 	ID3D11Buffer             *m_hudCB = nullptr;
 	ID3D11Buffer             *m_hudVB = nullptr;
 	ID3D11Texture2D          *m_fontTex = nullptr;

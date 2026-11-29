@@ -31,6 +31,7 @@ struct DisplayConfig {
 	bool        stateCache      = true;
 	bool        smartManaged    = true;
 	bool        compressedMipCache = false;
+	bool        hizCull         = true; // GPU->CPU conservative Hi-Z occlusion culling (skips hidden buildings/objects)
 	bool        asyncScreenshot = true;
 	int         fpsLimit        = 0;    // 0 = off, -1 = auto (Hz - 3 for VRR), >0 = exact FPS cap
 	int         bgFpsLimit      = 30;   // 0 = off, >0 = FPS cap when unfocused / minimized

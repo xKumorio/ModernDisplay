@@ -201,7 +201,10 @@ void ConfigSave()
 			";   0 - disabled (classic full texture upload on every UnlockRect)\n"
 			"smart_managed=%d\n"
 			"; Compressed DXT mip-level cache. Takes effect on next launch.\n"
-			"compressed_mip_cache=%d\n\n"
+			"compressed_mip_cache=%d\n"
+			"; Autonomous GPU->CPU Hi-Z Occlusion Culling (skips buildings/objects/peds/cars hidden behind walls).\n"
+			"; In-game: /md hiz <0|1|stats> (big CPU FPS boost in dense cities, Arizona RP, and custom mapping).\n"
+			"hiz_cull=%d\n\n"
 
 			"; Instant F8 screenshots in SA-MP with zero freeze (background PNG compression via Windows WIC).\n"
 			"; Captures in <1 ms instead of 250-600 ms freeze and encodes PNG on a background thread.\n"
@@ -417,6 +420,7 @@ void ConfigSave()
 			g_cfg.stateCache ? 1 : 0,
 			g_cfg.smartManaged ? 1 : 0,
 			g_cfg.compressedMipCache ? 1 : 0,
+			g_cfg.hizCull ? 1 : 0,
 			g_cfg.asyncScreenshot ? 1 : 0,
 			fpsStr,
 			g_cfg.bgFpsLimit,
@@ -519,7 +523,10 @@ void ConfigSave()
 		";   0 — выключено (классическая полная заливка текстуры на каждый UnlockRect)\n"
 		"smart_managed=%d\n"
 		"; Кэш сжатых DXT mip-уровней. Включается при следующем запуске.\n"
-		"compressed_mip_cache=%d\n\n"
+		"compressed_mip_cache=%d\n"
+		"; Автономный GPU->CPU Hi-Z Occlusion Culling (не рисует здания, объекты, машины и педов за стенами).\n"
+		"; Команда в игре: /md hiz <0|1|stats> (даёт сильный прирост CPU FPS в плотном городе, на ЦР и Аризоне).\n"
+		"hiz_cull=%d\n\n"
 
 		"; Мгновенные F8-скриншоты в SA-MP без фриза игры (фоновое сжатие PNG через Windows WIC).\n"
 		"; Снимает кадр за <1 мс вместо 250-600 мс заморозки и сжимает PNG в фоновом потоке.\n"
@@ -735,6 +742,7 @@ void ConfigSave()
 		g_cfg.stateCache ? 1 : 0,
 		g_cfg.smartManaged ? 1 : 0,
 		g_cfg.compressedMipCache ? 1 : 0,
+		g_cfg.hizCull ? 1 : 0,
 		g_cfg.asyncScreenshot ? 1 : 0,
 		fpsStr,
 		g_cfg.bgFpsLimit,
@@ -863,6 +871,8 @@ void ConfigLoad()
 			hasSmartManaged = true;
 		} else if (_stricmp(k, "compressed_mip_cache") == 0) {
 			g_cfg.compressedMipCache = (atoi(v) != 0);
+		} else if (_stricmp(k, "hiz_cull") == 0) {
+			g_cfg.hizCull = (atoi(v) != 0);
 		} else if (_stricmp(k, "async_screenshot") == 0) {
 			g_cfg.asyncScreenshot = (atoi(v) != 0);
 			hasAsyncShot = true;
@@ -1022,8 +1032,8 @@ void ConfigLoad()
 	char fpsStr[16];
 	FormatFpsLimit(g_cfg.fpsLimit, fpsStr, sizeof(fpsStr));
 	Log("Config: path='%s'", path);
-	Log("Config: backend=%s, reflex=%s, async=%d, cache=%d, managed=%d, shot=%d, fps=%s, bgfps=%d, ao=%d(%.2f), aa=%d, ssr=%d, gi=%.2f, rainfx=%d, bloom=%.2f(flare=%d), fog=%.2f, tm=%d, clarity=%.2f, cas=%.2f(3d=%d), af=%dx, vib=%.2f, deband=%d, 10b=%d, lut='%s', ssaa=%.2f, scale=%s, gamma=%d, hud=%d, win=%d",
-		RenderBackendName(g_cfg.backend), ReflexModeName(g_cfg.reflex), g_cfg.asyncPresent ? 1 : 0, g_cfg.stateCache ? 1 : 0, g_cfg.smartManaged ? 1 : 0,
+	Log("Config: backend=%s, reflex=%s, async=%d, cache=%d, managed=%d, hiz=%d, shot=%d, fps=%s, bgfps=%d, ao=%d(%.2f), aa=%d, ssr=%d, gi=%.2f, rainfx=%d, bloom=%.2f(flare=%d), fog=%.2f, tm=%d, clarity=%.2f, cas=%.2f(3d=%d), af=%dx, vib=%.2f, deband=%d, 10b=%d, lut='%s', ssaa=%.2f, scale=%s, gamma=%d, hud=%d, win=%d",
+		RenderBackendName(g_cfg.backend), ReflexModeName(g_cfg.reflex), g_cfg.asyncPresent ? 1 : 0, g_cfg.stateCache ? 1 : 0, g_cfg.smartManaged ? 1 : 0, g_cfg.hizCull ? 1 : 0,
 		g_cfg.asyncScreenshot ? 1 : 0, fpsStr, g_cfg.bgFpsLimit,
 		g_cfg.aoQuality, g_cfg.aoStrength, g_cfg.aaQuality, g_cfg.ssrQuality,
 		g_cfg.giStrength, g_cfg.rainFx ? 1 : 0,

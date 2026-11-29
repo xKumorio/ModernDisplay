@@ -82,13 +82,22 @@ public:
 	void Reset(uint32_t newSeq)
 	{
 		ReleaseRetained();
+		const size_t prevBytes = m_arenaBytes;
 		m_cmdBytes = 0;
 		m_arenaBytes = 0;
-		if (m_arenaCap > 32u * 1024u * 1024u) {
-			free(m_arena);
-			m_arenaCap = 4u * 1024u * 1024u;
-			m_arena = (uint8_t *)malloc(m_arenaCap);
-			if (!m_arena) m_arenaCap = 0;
+		if (prevBytes > 16u * 1024u * 1024u) {
+			m_arenaIdleFrames = 0;
+		} else if (m_arenaCap > 16u * 1024u * 1024u) {
+			// Keep expanded arena across periodic texture-streaming bursts (avoids repeated 8->16->32->64 MB
+			// realloc + OS page-fault spikes), shrinking back to 8 MB after sustained calm (~8-10 s) or >64 MB.
+			++m_arenaIdleFrames;
+			if (m_arenaCap > 64u * 1024u * 1024u || m_arenaIdleFrames >= 1200u) {
+				free(m_arena);
+				m_arenaCap = 8u * 1024u * 1024u;
+				m_arena = (uint8_t *)malloc(m_arenaCap);
+				if (!m_arena) m_arenaCap = 0;
+				m_arenaIdleFrames = 0;
+			}
 		}
 		if (m_cmds.capacity() > 8u * 1024u * 1024u) {
 			std::vector<uint8_t>().swap(m_cmds);
@@ -139,7 +148,13 @@ public:
 	{
 		if (needBytes <= m_arenaCap) return;
 		size_t newCap = m_arenaCap ? m_arenaCap : (4u * 1024u * 1024u);
-		while (newCap < needBytes) newCap *= 2u;
+		if (needBytes <= 16u * 1024u * 1024u) {
+			while (newCap < needBytes) newCap *= 2u;
+		} else {
+			// Above 16 MB grow in 8 MB steps (capped smoothly to 32-bit VAS) instead of doubling 32 -> 64 MB.
+			constexpr size_t kStep = 8u * 1024u * 1024u;
+			newCap = (needBytes + kStep - 1u) & ~(kStep - 1u);
+		}
 		uint8_t *p = (uint8_t *)realloc(m_arena, newCap);
 		if (p) {
 			m_arena = p;
@@ -200,6 +215,7 @@ private:
 	uint8_t                 *m_arena = nullptr;
 	size_t                   m_arenaBytes = 0;
 	size_t                   m_arenaCap = 0;
+	uint32_t                 m_arenaIdleFrames = 0;
 	std::vector<RetainedRef> m_retained;
 	uint32_t                 m_frameSeq = 1;
 };

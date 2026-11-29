@@ -7,6 +7,7 @@
 #include "road_puddles_bc.h"
 #include "ao_reuse_bc.h"
 #include "depth_pyramid_cs_bc.h"
+#include "hiz_cull_cs_bc.h"
 #include "world_lighting_bc.h"
 #include "lut_loader.h"
 #include "../core/log.h"
@@ -527,6 +528,7 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	bool taaReady   = CreateTaaPipeline();   // Non-fatal
 	bool wlReady    = CreateWorldLightingPipeline(); // Non-fatal
 	bool hudReady   = CreateHudPipeline();   // Non-fatal
+	(void)CreateHiZPipeline();               // Non-fatal
 	UpdateLutIfChanged();
 
 	D3D11_QUERY_DESC qd = {};
@@ -582,6 +584,7 @@ void D3D11Presenter::Shutdown()
 	ReleaseAoTargets();
 	ReleaseDepthPyramid();
 	ReleaseSmaaTargets();
+	ReleaseHiZPipeline();
 	ReleaseBackBuffer();
 
 	SafeRelease(m_lutSrv);
@@ -738,6 +741,137 @@ bool D3D11Presenter::CreatePostPipeline()
 	if (FAILED(m_dev->CreateShaderResourceView(m_gammaTex, nullptr, &m_gammaSrv))) return false;
 
 	return true;
+}
+
+bool D3D11Presenter::CreateHiZPipeline()
+{
+	if (!m_dev || m_dev->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return false;
+	if (FAILED(m_dev->CreateComputeShader(kHiZCullCS, sizeof(kHiZCullCS), nullptr, &m_hizCS)) || !m_hizCS)
+		return false;
+
+	D3D11_BUFFER_DESC cbd = {};
+	cbd.ByteWidth = 16u;
+	cbd.Usage = D3D11_USAGE_DYNAMIC;
+	cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+	if (FAILED(m_dev->CreateBuffer(&cbd, nullptr, &m_hizCB)) || !m_hizCB) {
+		ReleaseHiZPipeline();
+		return false;
+	}
+
+	D3D11_TEXTURE2D_DESC td = {};
+	td.Width = kHiZBaseW;
+	td.Height = kHiZBaseH;
+	td.MipLevels = 1;
+	td.ArraySize = 1;
+	td.Format = DXGI_FORMAT_R32_FLOAT;
+	td.SampleDesc.Count = 1;
+	td.Usage = D3D11_USAGE_DEFAULT;
+	td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+	if (FAILED(m_dev->CreateTexture2D(&td, nullptr, &m_hizTex)) || !m_hizTex) {
+		ReleaseHiZPipeline();
+		return false;
+	}
+	if (FAILED(m_dev->CreateUnorderedAccessView(m_hizTex, nullptr, &m_hizUav)) || !m_hizUav) {
+		ReleaseHiZPipeline();
+		return false;
+	}
+
+	D3D11_TEXTURE2D_DESC sd = td;
+	sd.Usage = D3D11_USAGE_STAGING;
+	sd.BindFlags = 0;
+	sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	for (UINT i = 0; i < kHiZRing; ++i) {
+		if (FAILED(m_dev->CreateTexture2D(&sd, nullptr, &m_hizStaging[i])) || !m_hizStaging[i]) {
+			ReleaseHiZPipeline();
+			return false;
+		}
+		m_hizMeta[i] = {};
+	}
+	m_hizWriteIdx = 0;
+	m_lastHizW = 0;
+	m_lastHizH = 0;
+	return true;
+}
+
+void D3D11Presenter::ReleaseHiZPipeline()
+{
+	HiZInvalidate();
+	for (UINT i = 0; i < kHiZRing; ++i) {
+		SafeRelease(m_hizStaging[i]);
+		m_hizMeta[i] = {};
+	}
+	SafeRelease(m_hizUav);
+	SafeRelease(m_hizTex);
+	SafeRelease(m_hizCB);
+	SafeRelease(m_hizCS);
+	m_hizWriteIdx = 0;
+	m_lastHizW = 0;
+	m_lastHizH = 0;
+}
+
+void D3D11Presenter::DispatchHiZCapture(uint64_t frameId, const FrameCameraParams &cam)
+{
+	if (!m_hizCS || !m_hizCB || !m_hizTex || !m_hizUav || !m_activeDepthSrv || m_gameW == 0 || m_gameH == 0)
+		return;
+
+	// 1. Non-blocking readback of the oldest staging slot (2 frames behind -> GPU long finished, 0 stalls)
+	const UINT readIdx = (m_hizWriteIdx + 1u) % kHiZRing;
+	if (m_hizMeta[readIdx].valid && m_hizStaging[readIdx]) {
+		D3D11_MAPPED_SUBRESOURCE ms = {};
+		HRESULT hr = m_ctx->Map(m_hizStaging[readIdx], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms);
+		if (SUCCEEDED(hr) && ms.pData) {
+			HiZPublishBase(reinterpret_cast<const float *>(ms.pData), ms.RowPitch, m_hizMeta[readIdx]);
+			m_ctx->Unmap(m_hizStaging[readIdx], 0);
+			m_hizMeta[readIdx].valid = false;
+		}
+	}
+
+	// 2. Dispatch 128x72 conservative max-Z reduction on GPU (~0.02ms)
+	if (m_lastHizW != m_gameW || m_lastHizH != m_gameH) {
+		D3D11_MAPPED_SUBRESOURCE ms = {};
+		if (SUCCEEDED(m_ctx->Map(m_hizCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+			uint32_t words[4] = { m_gameW, m_gameH, kHiZBaseW, kHiZBaseH };
+			memcpy(ms.pData, words, sizeof(words));
+			m_ctx->Unmap(m_hizCB, 0);
+			m_lastHizW = m_gameW;
+			m_lastHizH = m_gameH;
+		}
+	}
+
+	ID3D11RenderTargetView *nullRtv = nullptr;
+	m_ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+	m_ctx->CSSetShader(m_hizCS, nullptr, 0);
+	m_ctx->CSSetConstantBuffers(0, 1, &m_hizCB);
+	m_ctx->CSSetShaderResources(0, 1, &m_activeDepthSrv);
+	m_ctx->CSSetUnorderedAccessViews(0, 1, &m_hizUav, nullptr);
+	m_ctx->Dispatch((kHiZBaseW + 7u) / 8u, (kHiZBaseH + 7u) / 8u, 1u);
+
+	ID3D11UnorderedAccessView *nullUav = nullptr;
+	ID3D11ShaderResourceView  *nullSrv = nullptr;
+	m_ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+	m_ctx->CSSetShaderResources(0, 1, &nullSrv);
+	m_ctx->CSSetShader(nullptr, nullptr, 0);
+
+	// 3. Queue async copy into current staging slot & stamp exact frame camera metadata
+	if (m_hizStaging[m_hizWriteIdx]) {
+		m_ctx->CopyResource(m_hizStaging[m_hizWriteIdx], m_hizTex);
+		HiZFrameMeta &meta = m_hizMeta[m_hizWriteIdx];
+		meta.frameId = frameId;
+		memcpy(meta.viewProj, cam.viewProj, sizeof(meta.viewProj));
+		const float *vm = cam.viewMat;
+		meta.camPos[0] = -(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]);
+		meta.camPos[1] = -(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]);
+		meta.camPos[2] = -(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]);
+		meta.camFwd[0] = vm[2];
+		meta.camFwd[1] = vm[6];
+		meta.camFwd[2] = vm[10];
+		meta.nearZ = cam.nearZ;
+		meta.farZ  = cam.farZ;
+		meta.inInterior = cam.inInterior;
+		meta.valid = true;
+		m_hizWriteIdx = (m_hizWriteIdx + 1u) % kHiZRing;
+	}
 }
 
 bool D3D11Presenter::CreateAoPipeline()
@@ -3200,6 +3334,12 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 
 	bool depthPyrReady = wantDepthPyr && BuildDepthPyramid(slot, qf.cam);
 
+	if (g_cfg.hizCull && hasDepth && qf.cam.hasViewProj && !qf.cam.inInterior && !qf.frontEnd && m_hizCS && m_activeDepthSrv) {
+		DispatchHiZCapture(qf.frameId, qf.cam);
+	} else {
+		HiZInvalidate();
+	}
+
 	// Compute shared exact 64-bit inverse ViewProj and camera world pos ONCE for WorldLighting, SSR, and Temporal passes
 	double currVP[16] = {};
 	double invCurrVP[16] = {};
@@ -3497,6 +3637,10 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		hr = m_swapChain->Present(0, 0);
 	}
 	m_reflex.MarkFrame(qf.frameId, RM_PRESENT_END);
+	// Clear all D3D11 pipeline bindings after Present so third-party DXGI overlays
+	// (NVIDIA App/ShadowPlay recording toasts, Discord, Steam, RTSS) can never leak
+	// dirty GS/HS/DS/CS/SO/SRV/RTV state into the next frame's command stream replay.
+	m_ctx->ClearState();
 	const int64_t tPres1 = prof ? ProfQpcNow() : 0;
 	if (hr == S_OK && m_lastSyncInterval != syncInterval) {
 		m_lastSyncInterval = syncInterval;
@@ -3547,6 +3691,9 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		auto &ps = ProfSlot(slot);
 		ps.postMs = ProfTicksToMs(tPres0 - tPostStart);
 		ps.presMs = ProfTicksToMs(tPres1 - tPres0);
+		ReflexStats rs = m_reflex.GetStats();
+		ps.gpuMs   = rs.gpuMs;
+		ps.pcLatMs = rs.pcLatMs;
 		DXGI_FRAME_STATISTICS statistics = {};
 		if (hr == S_OK && SUCCEEDED(m_swapChain->GetFrameStatistics(&statistics))) {
 			ps.displayPresentCount = statistics.PresentCount;
