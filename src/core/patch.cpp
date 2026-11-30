@@ -159,9 +159,15 @@ bool HookInlineFn(void *target, void *detour, void **trampolineOut)
 	if (!target || !detour || !trampolineOut) return false;
 	BYTE *p = (BYTE *)target;
 
-	// Never overwrite an already-detoured entry point (would put us above the other mod).
-	if (p[0] == 0xE9 || p[0] == 0xEB)
+	// If another mod already installed a Microsoft hotpatch (EB F9 + E9 rel32 at p-5),
+	// its trampoline jumps to p+2 (right after the 2-byte mov edi, edi NOP) with untouched stack.
+	// Hooking at p+2 places our detour cleanly BELOW the existing mod in the call chain!
+	if (p[0] == 0xEB && p[1] == 0xF9 && p[-5] == 0xE9) {
+		p += 2;
+	} else if (p[0] == 0xE9 || p[0] == 0xEB) {
+		// Direct JMP already installed at entry; caller must use a post-prologue bottom chain.
 		return false;
+	}
 
 	// Prefer official Microsoft hotpatching (E9 rel32 at p-5 + EB F9 at p) when target has
 	// 8B FF (mov edi, edi) and 5 bytes of 0x90/0xCC padding before it (Win7/8/10/11 d3d9!Present & Reset).
