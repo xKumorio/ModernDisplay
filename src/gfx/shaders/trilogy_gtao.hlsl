@@ -258,7 +258,7 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 					float3 delta = sPos - viewPos;
 					float dist = length(delta);
 					if (dist > 1e-4) {
-						float hCos = dot(delta, viewVec) / dist - aoBias * 0.25;
+						float hCos = dot(delta, viewVec) / dist - max(aoBias * 0.85, 0.032);
 						float w = saturate((dist - falloffStart) * invFalloff);
 						float thickFade = saturate((dist - falloffEnd) / max(aoRadius * (0.25 + aoThickness * 1.25), 0.05));
 						float atten = saturate(w * w * (0.75 + 0.25 * aoThickness) + thickFade);
@@ -276,7 +276,7 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 					float3 delta = sPos - viewPos;
 					float dist = length(delta);
 					if (dist > 1e-4) {
-						float hCos = dot(delta, viewVec) / dist - aoBias * 0.25;
+						float hCos = dot(delta, viewVec) / dist - max(aoBias * 0.85, 0.032);
 						float w = saturate((dist - falloffStart) * invFalloff);
 						float thickFade = saturate((dist - falloffEnd) / max(aoRadius * (0.25 + aoThickness * 1.25), 0.05));
 						float atten = saturate(w * w * (0.75 + 0.25 * aoThickness) + thickFade);
@@ -331,15 +331,16 @@ void cs_denoise(uint3 tid : SV_DispatchThreadID)
 	const float2 centerUV = (float2(tid.xy) + 0.5) * g_sizeInv.zw;
 	const float2 dir = g_passDir.xy; // (1,0) for H pass, (0,1) for V pass
 	const float  stepScale = (g_passDir.z > 0.5) ? 2.0 : 1.0; // wider stride when upsampling from half-res
-	const float  invDepthSigma = 1.0 / max(centerZ * 0.022, 0.025);
+	// Smooth slope-tolerant depth sigma dissolves IGN stipple on curved close-up peds while keeping hard silhouettes razor-sharp!
+	const float  invDepthSigma = 1.0 / max(centerZ * 0.055, 0.075);
 
-	static const float kGauss[5] = { 0.1201, 0.2339, 0.2920, 0.2339, 0.1201 };
+	static const float kGauss7[7] = { 0.06136, 0.11900, 0.19300, 0.25328, 0.19300, 0.11900, 0.06136 };
 
 	float sumAO = 0.0;
 	float sumW  = 0.0;
 
 	[unroll]
-	for (int i = -2; i <= 2; ++i) {
+	for (int i = -3; i <= 3; ++i) {
 		float2 offPx = dir * ((float)i * stepScale);
 		int2 sPix = clamp(int2(tid.xy) + int2(offPx), int2(0, 0), int2((int)fullW - 1, (int)fullH - 1));
 		float sZ = t_fullDepth.Load(int3(sPix, 0));
@@ -347,7 +348,7 @@ void cs_denoise(uint3 tid : SV_DispatchThreadID)
 		float sAO = t_aoSrc.SampleLevel(s_linearClamp, saturate(sUV), 0);
 
 		float depthDiff = abs(sZ - centerZ);
-		float w = kGauss[i + 2] * exp(-depthDiff * invDepthSigma);
+		float w = kGauss7[i + 3] * exp(-depthDiff * invDepthSigma);
 		sumAO += sAO * w;
 		sumW  += w;
 	}

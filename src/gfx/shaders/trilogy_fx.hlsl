@@ -97,36 +97,45 @@ float3 ReconstructWorldPos(float2 uv, float hwDepth)
 	return worldP.xyz / max(abs(worldP.w), 1e-6f);
 }
 
+// Smooth depth-weighted plane normal (matches trilogy_world.hlsl — zero 1px quantization noise on peds!)
 float3 ReconstructNormalFromDepth(int2 pix, float3 posW)
 {
 	int2 maxP = int2(sizeInv.xy) - 1;
-	int2 pL = clamp(pix + int2(-1, 0), 0, maxP);
-	int2 pR = clamp(pix + int2( 1, 0), 0, maxP);
-	int2 pU = clamp(pix + int2( 0,-1), 0, maxP);
-	int2 pD = clamp(pix + int2( 0, 1), 0, maxP);
-
 	float dC = g_linDepth.Load(int3(pix, 0));
-	float dL = g_linDepth.Load(int3(pL, 0));
-	float dR = g_linDepth.Load(int3(pR, 0));
-	float dU = g_linDepth.Load(int3(pU, 0));
-	float dD = g_linDepth.Load(int3(pD, 0));
+	float invZTol = 1.0f / max(dC * 0.022f, 0.06f);
 
-	float zThr = max(dC * 0.03f, 0.15f);
-	float dDiffR = abs(dR - dC), dDiffL = abs(dC - dL);
-	float dDiffD = abs(dD - dC), dDiffU = abs(dC - dU);
-	if (min(dDiffR, dDiffL) > zThr || min(dDiffD, dDiffU) > zThr)
-		return float3(0.0f, 0.0f, 1.0f);
+	int2 pL1 = clamp(pix + int2(-1, 0), 0, maxP);
+	int2 pR1 = clamp(pix + int2( 1, 0), 0, maxP);
+	int2 pU1 = clamp(pix + int2( 0,-1), 0, maxP);
+	int2 pD1 = clamp(pix + int2( 0, 1), 0, maxP);
+	int2 pL2 = clamp(pix + int2(-2, 0), 0, maxP);
+	int2 pR2 = clamp(pix + int2( 2, 0), 0, maxP);
+	int2 pU2 = clamp(pix + int2( 0,-2), 0, maxP);
+	int2 pD2 = clamp(pix + int2( 0, 2), 0, maxP);
 
-	float3 posL = ReconstructWorldPos((float2(pL) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL, 0)));
-	float3 posR = ReconstructWorldPos((float2(pR) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR, 0)));
-	float3 posU = ReconstructWorldPos((float2(pU) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU, 0)));
-	float3 posD = ReconstructWorldPos((float2(pD) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD, 0)));
+	float wL1 = exp(-abs(g_linDepth.Load(int3(pL1, 0)) - dC) * invZTol);
+	float wR1 = exp(-abs(g_linDepth.Load(int3(pR1, 0)) - dC) * invZTol);
+	float wU1 = exp(-abs(g_linDepth.Load(int3(pU1, 0)) - dC) * invZTol);
+	float wD1 = exp(-abs(g_linDepth.Load(int3(pD1, 0)) - dC) * invZTol);
+	float wL2 = exp(-abs(g_linDepth.Load(int3(pL2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
+	float wR2 = exp(-abs(g_linDepth.Load(int3(pR2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
+	float wU2 = exp(-abs(g_linDepth.Load(int3(pU2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
+	float wD2 = exp(-abs(g_linDepth.Load(int3(pD2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
 
-	float3 dX = (dDiffR < dDiffL) ? (posR - posW) : (posW - posL);
-	float3 dY = (dDiffD < dDiffU) ? (posD - posW) : (posW - posU);
+	float3 posL1 = ReconstructWorldPos((float2(pL1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL1, 0)));
+	float3 posR1 = ReconstructWorldPos((float2(pR1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR1, 0)));
+	float3 posU1 = ReconstructWorldPos((float2(pU1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU1, 0)));
+	float3 posD1 = ReconstructWorldPos((float2(pD1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD1, 0)));
+	float3 posL2 = ReconstructWorldPos((float2(pL2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL2, 0)));
+	float3 posR2 = ReconstructWorldPos((float2(pR2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR2, 0)));
+	float3 posU2 = ReconstructWorldPos((float2(pU2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU2, 0)));
+	float3 posD2 = ReconstructWorldPos((float2(pD2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD2, 0)));
+
+	float3 dX = (posR1 - posW) * wR1 + (posW - posL1) * wL1 + (posR2 - posW) * (wR2 * 0.5f) + (posW - posL2) * (wL2 * 0.5f);
+	float3 dY = (posD1 - posW) * wD1 + (posW - posU1) * wU1 + (posD2 - posW) * (wD2 * 0.5f) + (posW - posU2) * (wU2 * 0.5f);
 	float3 n = cross(dY, dX);
 	float nl = dot(n, n);
-	if (nl < 1e-10f) return float3(0.0f, 0.0f, 1.0f);
+	if (nl < 1e-10f) return normalize(camPosW.xyz - posW);
 	n *= rsqrt(nl);
 	if (dot(n, camPosW.xyz - posW) < 0.0f) n = -n;
 	return n;

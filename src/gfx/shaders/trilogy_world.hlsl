@@ -99,36 +99,46 @@ float3 ReconstructWorldPos(float2 uv, float hwDepth)
 	return worldP.xyz / max(abs(worldP.w), 1e-6f);
 }
 
+// Smooth depth-weighted plane normal (averages ±1px and ±2px tangents with discontinuity rejection)
+// Eliminates D24_UNORM 1px quantization noise & hard (0,0,1) flips on curved close-up skinned peds!
 float3 ReconstructNormalFromDepth(int2 pix, float3 posW)
 {
 	int2 maxP = int2(sizeInv.xy) - 1;
-	int2 pL = clamp(pix + int2(-1, 0), 0, maxP);
-	int2 pR = clamp(pix + int2( 1, 0), 0, maxP);
-	int2 pU = clamp(pix + int2( 0,-1), 0, maxP);
-	int2 pD = clamp(pix + int2( 0, 1), 0, maxP);
-
 	float dC = g_linDepth.Load(int3(pix, 0));
-	float dL = g_linDepth.Load(int3(pL, 0));
-	float dR = g_linDepth.Load(int3(pR, 0));
-	float dU = g_linDepth.Load(int3(pU, 0));
-	float dD = g_linDepth.Load(int3(pD, 0));
+	float invZTol = 1.0f / max(dC * 0.022f, 0.06f);
 
-	float zThr = max(dC * 0.03f, 0.15f);
-	float dDiffR = abs(dR - dC), dDiffL = abs(dC - dL);
-	float dDiffD = abs(dD - dC), dDiffU = abs(dC - dU);
-	if (min(dDiffR, dDiffL) > zThr || min(dDiffD, dDiffU) > zThr)
-		return float3(0.0f, 0.0f, 1.0f);
+	int2 pL1 = clamp(pix + int2(-1, 0), 0, maxP);
+	int2 pR1 = clamp(pix + int2( 1, 0), 0, maxP);
+	int2 pU1 = clamp(pix + int2( 0,-1), 0, maxP);
+	int2 pD1 = clamp(pix + int2( 0, 1), 0, maxP);
+	int2 pL2 = clamp(pix + int2(-2, 0), 0, maxP);
+	int2 pR2 = clamp(pix + int2( 2, 0), 0, maxP);
+	int2 pU2 = clamp(pix + int2( 0,-2), 0, maxP);
+	int2 pD2 = clamp(pix + int2( 0, 2), 0, maxP);
 
-	float3 posL = ReconstructWorldPos((float2(pL) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL, 0)));
-	float3 posR = ReconstructWorldPos((float2(pR) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR, 0)));
-	float3 posU = ReconstructWorldPos((float2(pU) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU, 0)));
-	float3 posD = ReconstructWorldPos((float2(pD) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD, 0)));
+	float wL1 = exp(-abs(g_linDepth.Load(int3(pL1, 0)) - dC) * invZTol);
+	float wR1 = exp(-abs(g_linDepth.Load(int3(pR1, 0)) - dC) * invZTol);
+	float wU1 = exp(-abs(g_linDepth.Load(int3(pU1, 0)) - dC) * invZTol);
+	float wD1 = exp(-abs(g_linDepth.Load(int3(pD1, 0)) - dC) * invZTol);
+	float wL2 = exp(-abs(g_linDepth.Load(int3(pL2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
+	float wR2 = exp(-abs(g_linDepth.Load(int3(pR2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
+	float wU2 = exp(-abs(g_linDepth.Load(int3(pU2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
+	float wD2 = exp(-abs(g_linDepth.Load(int3(pD2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
 
-	float3 dX = (dDiffR < dDiffL) ? (posR - posW) : (posW - posL);
-	float3 dY = (dDiffD < dDiffU) ? (posD - posW) : (posW - posU);
+	float3 posL1 = ReconstructWorldPos((float2(pL1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL1, 0)));
+	float3 posR1 = ReconstructWorldPos((float2(pR1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR1, 0)));
+	float3 posU1 = ReconstructWorldPos((float2(pU1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU1, 0)));
+	float3 posD1 = ReconstructWorldPos((float2(pD1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD1, 0)));
+	float3 posL2 = ReconstructWorldPos((float2(pL2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL2, 0)));
+	float3 posR2 = ReconstructWorldPos((float2(pR2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR2, 0)));
+	float3 posU2 = ReconstructWorldPos((float2(pU2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU2, 0)));
+	float3 posD2 = ReconstructWorldPos((float2(pD2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD2, 0)));
+
+	float3 dX = (posR1 - posW) * wR1 + (posW - posL1) * wL1 + (posR2 - posW) * (wR2 * 0.5f) + (posW - posL2) * (wL2 * 0.5f);
+	float3 dY = (posD1 - posW) * wD1 + (posW - posU1) * wU1 + (posD2 - posW) * (wD2 * 0.5f) + (posW - posU2) * (wU2 * 0.5f);
 	float3 n = cross(dY, dX);
 	float nl = dot(n, n);
-	if (nl < 1e-10f) return float3(0.0f, 0.0f, 1.0f);
+	if (nl < 1e-10f) return normalize(camPosW.xyz - posW);
 	n *= rsqrt(nl);
 	if (dot(n, camPosW.xyz - posW) < 0.0f) n = -n;
 	return n;
@@ -156,7 +166,7 @@ static const float2 kPoisson8[8] = {
 	float2( 0.519456f,  0.767022f), float2( 0.185461f, -0.893124f)
 };
 
-float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 pix)
+float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 pix, uint matTag)
 {
 	float result = 1.0f;
 	int numCasc = (int)(csmSplitDist.w + 0.5f);
@@ -171,8 +181,10 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 		else if (numCasc >= 2 && viewZ > csmSplitDist.x) c = 1;
 
 		float texelW = (c == 0) ? csmWorldTexel.x : ((c == 1) ? csmWorldTexel.y : csmWorldTexel.z);
-		float slopeBias = (1.0f - saturate(ndotl)) * 1.15f + 0.45f;
-		float3 biasedP = posW + normW * (texelW * slopeBias) + sunDirW.xyz * (texelW * 0.25f);
+		float pedMul = (matTag == 2u) ? 2.4f : 1.0f;
+		float slopeBias = ((1.0f - saturate(ndotl)) * 1.35f + 0.65f) * pedMul;
+		float sunOff = (matTag == 2u) ? 1.65f : 0.35f;
+		float3 biasedP = posW + normW * (texelW * slopeBias) + sunDirW.xyz * (texelW * sunOff);
 		float4 lp = (c == 0) ? mul(float4(biasedP, 1.0f), mCsmVP0)
 		          : ((c == 1) ? mul(float4(biasedP, 1.0f), mCsmVP1)
 		                      : mul(float4(biasedP, 1.0f), mCsmVP2));
@@ -183,7 +195,7 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 		if ((uv.x < 0.008f || uv.x > 0.992f || uv.y < 0.008f || uv.y > 0.992f) && (c + 1 < numCasc)) {
 			c = c + 1;
 			texelW = (c == 1) ? csmWorldTexel.y : csmWorldTexel.z;
-			biasedP = posW + normW * (texelW * slopeBias) + sunDirW.xyz * (texelW * 0.25f);
+			biasedP = posW + normW * (texelW * slopeBias) + sunDirW.xyz * (texelW * sunOff);
 			lp = (c == 1) ? mul(float4(biasedP, 1.0f), mCsmVP1) : mul(float4(biasedP, 1.0f), mCsmVP2);
 			uv = float2(lp.x * 0.5f + 0.5f, 0.5f - lp.y * 0.5f);
 			z = lp.z;
@@ -195,7 +207,7 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 			sincos(rotAng, s, cs);
 			float radiusPx = (c == 0) ? 1.85f : ((c == 1) ? 1.55f : 1.25f);
 			float stepUv = radiusPx * shadowParams.z;
-			float cmpZ = z - (c == 0 ? 0.00010f : (c == 1 ? 0.00018f : 0.00028f));
+			float cmpZ = z - (c == 0 ? 0.00026f : (c == 1 ? 0.00045f : 0.00070f)) - ((matTag == 2u) ? 0.00038f : 0.0f);
 
 			float sum = 0.0f;
 			[unroll]
@@ -406,7 +418,7 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float csmVis = 1.0f;
 	[branch]
 	if (camPosW.w < 0.5f && shadowParams.x > 0.5f && matTag != 3u) {
-		csmVis = EvalCsmShadow(posW, N, viewZ, max(ndotlGeom, 0.05f), float2(pix));
+		csmVis = EvalCsmShadow(posW, N, viewZ, max(ndotlGeom, 0.05f), float2(pix), matTag);
 		if (shadowParams.w > 0.5f && matTag != 2u) {
 			csmVis = min(csmVis, EvalContactShadow(posW, viewZ, sunDirW.xyz, float2(pix)));
 		}
@@ -414,11 +426,12 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 
 	float3 lit = colorLin;
 
-	// 2) Trilogy UE4 GTAO Multi-Bounce (honors live INI ao_power & ao_strength!)
+	// 2) Trilogy UE4 GTAO Multi-Bounce (honors live INI ao_power & ao_strength; softer on peds like UE4 character shaders!)
 	float aoRaw = (featureFlags.x > 0.5f && matTag != 3u) ? g_aoTex.Load(int3(pix, 0)) : 1.0f;
 	float aoVal = (featureFlags.x > 0.5f && matTag != 3u)
 		? saturate(1.0f - (1.0f - pow(saturate(aoRaw), max(lightMeta.y, 0.1f))) * featureFlags.w)
 		: 1.0f;
+	if (matTag == 2u) aoVal = lerp(1.0f, aoVal, 0.50f);
 	float aoFinal = lerp(aoVal, 1.0f, emissiveProtect * 0.72f);
 	float3 aoMul = (featureFlags.y > 0.5f) ? GtaoMultiBounce(aoFinal, saturate(colorLin)) : float3(aoFinal, aoFinal, aoFinal);
 	lit *= aoMul;
@@ -447,12 +460,19 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		lit += skyReflCol.rgb * (fresWorld * saturate(N.z) * 0.10f * aoFinal * atm);
 	}
 
-	// Universal Ground Bounce (Trilogy GlobalParams) & SkyLight Hemisphere
-	float upFactor = saturate(-N.z * 0.65f + 0.35f) * (1.0f - saturate(N.z * 0.8f));
-	float3 groundBounce = float3(0.035f, 0.0317f, 0.028f) * 1.8f + uplightCol.rgb * 0.09f;
+	// Universal Ground Bounce (Trilogy GlobalParams) & SkyLight Lower-Hemisphere Uplighting
+	// Keeps daytime architectural undersides (parking canopies, overhangs, arches) readable dark concrete instead of crushed black!
+	float upFactor = saturate(-N.z * 0.70f + 0.30f) * (1.0f - saturate(N.z * 0.85f));
+	float3 groundBounce = float3(0.035f, 0.0317f, 0.028f) * 2.1f + uplightCol.rgb * 0.11f;
 	lit += colorLin * groundBounce * (upFactor * atm * rainDamp);
+	if (matTag == 0u && camPosW.w < 0.5f && N.z < 0.15f && origLuma > 0.0004f) {
+		float underVis = saturate(-N.z * 0.85f + 0.15f) * (1.0f - lightMeta.w * 0.82f) * atm * aoFinal;
+		float3 bounceCol = lerp(float3(0.42f, 0.43f, 0.45f), saturate(uplightCol.rgb * 0.55f + skylightCol.rgb * 0.45f), 0.55f);
+		float floorAmt = lerp(0.013f, 0.004f, saturate(origLuma * 18.0f));
+		lit += bounceCol * (floorAmt * underVis * (0.45f + 0.55f * rainDamp));
+	}
 	float3 hemiTint = lerp(float3(0.125f, 0.1187f, 0.10f), skylightCol.rgb, saturate(N.z * 0.5f + 0.5f));
-	lit += colorLin * hemiTint * (0.075f * atm * aoFinal * (1.0f - emissiveProtect));
+	lit += colorLin * hemiTint * (0.085f * atm * aoFinal * (1.0f - emissiveProtect));
 
 	// 5-7) Material-specific PBR (weighted by exact 4x MSAA tagCov -> ZERO 1x jagged car/ped outlines!)
 	[branch]
@@ -477,9 +497,9 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 			float skinMask = smoothstep(0.08f, 0.28f, rawSrgb.r - rawSrgb.b) * smoothstep(0.04f, 0.65f, origLuma) * tagCov;
 			float wrapNdotL = saturate((dot(N, sunDirW.xyz) + 0.35f) / 1.35f);
 			float sssBand = saturate(wrapNdotL - ndotl) * csmVis * rainDamp * skinMask;
-			lit += colorLin * float3(0.38f, 0.15f, 0.08f) * (sssBand * 0.28f * (1.0f - lightMeta.w * 0.7f));
-			float peach = pow(1.0f - ndotv, 4.2f) * (0.25f + 0.75f * wrapNdotL) * tagCov;
-			lit += skylightCol.rgb * colorLin * (peach * 0.14f);
+			lit += colorLin * float3(0.38f, 0.15f, 0.08f) * (sssBand * 0.26f * (1.0f - lightMeta.w * 0.7f));
+			float peach = pow(1.0f - ndotv, 3.2f) * (0.25f + 0.75f * wrapNdotL) * tagCov;
+			lit += skylightCol.rgb * colorLin * (peach * 0.07f);
 		}
 	} else if (matTag == 0u) {
 		if (featureFlags2.z > 0.5f && camPosW.w < 0.5f && lightMeta.w < 0.65f) {

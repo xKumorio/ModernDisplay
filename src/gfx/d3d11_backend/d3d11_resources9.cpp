@@ -330,6 +330,10 @@ void ConvertSurfaceRectToBgra8(D3DFORMAT srcFmt, const uint8_t *src, int srcPitc
 			for (UINT x = 0; x < w; ++x)
 				dRow[x] = PackBgra(sRow[x * 3 + 2], sRow[x * 3 + 1], sRow[x * 3 + 0], 255u);
 			break;
+		case D3DFMT_X8R8G8B8:
+			for (UINT x = 0; x < w; ++x)
+				dRow[x] = PackBgra(sRow[x * 4 + 2], sRow[x * 4 + 1], sRow[x * 4 + 0], 255u);
+			break;
 		case D3DFMT_X8B8G8R8:
 			for (UINT x = 0; x < w; ++x)
 				dRow[x] = PackBgra(sRow[x * 4 + 0], sRow[x * 4 + 1], sRow[x * 4 + 2], 255u);
@@ -423,6 +427,15 @@ void ConvertBgra8ToSurfaceRect(D3DFORMAT dstFmt, const uint8_t *srcBgra, int src
 				dRow[x * 3 + 0] = (uint8_t)(p & 0xFFu);
 				dRow[x * 3 + 1] = (uint8_t)((p >> 8) & 0xFFu);
 				dRow[x * 3 + 2] = (uint8_t)((p >> 16) & 0xFFu);
+			}
+			break;
+		case D3DFMT_X8R8G8B8:
+			for (UINT x = 0; x < w; ++x) {
+				uint32_t p = sRow[x];
+				dRow[x * 4 + 0] = (uint8_t)(p & 0xFFu);
+				dRow[x * 4 + 1] = (uint8_t)((p >> 8) & 0xFFu);
+				dRow[x * 4 + 2] = (uint8_t)((p >> 16) & 0xFFu);
+				dRow[x * 4 + 3] = 255u;
 			}
 			break;
 		case D3DFMT_X8B8G8R8:
@@ -632,7 +645,7 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 		!(Flags & (D3DLOCK_READONLY | D3DLOCK_NO_DIRTY_UPDATE)) &&
 		!(m_desc.Usage & D3DUSAGE_DYNAMIC) &&
 		m_desc.Pool != D3DPOOL_SYSTEMMEM && m_desc.Pool != D3DPOOL_SCRATCH &&
-		!(m_needsCpuConv && fi.isBlockCompressed) &&
+		!(m_needsCpuConv && fi.isBlockCompressed && ((m_desc.Width & 3u) != 0 || (m_desc.Height & 3u) != 0)) &&
 		m_dev != nullptr && m_tex != nullptr;
 
 	if (m_borrowedBuf && m_dev) {
@@ -854,7 +867,7 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 	// to eliminate synchronous GPU readback stalls (sync=rbSurf) when re-locked later.
 	if (!m_keepCpuShadow && !m_hasLockRect && !m_dc && m_cpuBuf.size() > keepLimit &&
 	    !(m_desc.Usage & D3DUSAGE_DYNAMIC) && !(m_desc.Usage & D3DUSAGE_RENDERTARGET) &&
-	    !(m_needsCpuConv && fi.isBlockCompressed)) {
+	    !(m_needsCpuConv && fi.isBlockCompressed && ((m_desc.Width & 3u) != 0 || (m_desc.Height & 3u) != 0))) {
 		std::vector<uint8_t>().swap(m_cpuBuf);
 	}
 	return S_OK;

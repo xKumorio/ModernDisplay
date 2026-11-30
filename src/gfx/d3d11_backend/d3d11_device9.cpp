@@ -1599,17 +1599,46 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::CreateTexture(UINT Width, UINT Height, U
 	}
 	const bool isRT = (Usage & D3DUSAGE_RENDERTARGET) != 0;
 	const bool isDS = (Usage & D3DUSAGE_DEPTHSTENCIL) != 0;
+	const bool isDynamic = (Usage & D3DUSAGE_DYNAMIC) != 0;
 	const bool autogenReq = (Usage & D3DUSAGE_AUTOGENMIPMAP) != 0;
 	const bool isSysMem = (Pool == D3DPOOL_SYSTEMMEM || Pool == D3DPOOL_SCRATCH);
 	FormatInfo fi = GetFormatInfo(Format, isRT || autogenReq, Width, Height);
 	const bool isDepthTex = isDS || fi.isDepth;
-	bool autogen = !isSysMem && !fi.isBlockCompressed && !isDepthTex &&
-	               (autogenReq && mipCnt > 1) && fi.rtvFmt != DXGI_FORMAT_UNKNOWN;
+
+	// Upgrade unmipped static power-of-two textures (Levels == 1, e.g. SA-MP modpack HD roads/hedges/cars)
+	// to full GPU mip chains so 16x Anisotropic Filtering has real mips and 0% texture sparkling/shimmering!
+	const bool isDxtFmt = (Format == D3DFMT_DXT1 || Format == D3DFMT_DXT2 || Format == D3DFMT_DXT3 ||
+	                       Format == D3DFMT_DXT4 || Format == D3DFMT_DXT5);
+	const bool isStdColor = (Format == D3DFMT_A8R8G8B8 || Format == D3DFMT_X8R8G8B8 || Format == D3DFMT_A8B8G8R8 ||
+	                         Format == D3DFMT_X8B8G8R8 || Format == D3DFMT_R5G6B5   || Format == D3DFMT_A1R5G5B5 ||
+	                         Format == D3DFMT_X1R5G5B5 || Format == D3DFMT_A4R4G4B4 || Format == D3DFMT_X4R4G4B4 ||
+	                         Format == D3DFMT_R8G8B8);
+	const bool isPow2 = (Width >= 32u && Height >= 32u && Width <= 2048u && Height <= 2048u &&
+	                     (Width & (Width - 1u)) == 0u && (Height & (Height - 1u)) == 0u);
+	const bool upgradeUnmipped = g_cfg.trilogyEnabled && !isSysMem && !isRT && !isDepthTex && !isDynamic &&
+	                             !(pSharedHandle && *pSharedHandle != nullptr) &&
+	                             (Levels == 1u) && isPow2 && (isDxtFmt || isStdColor);
 
 	ID3D11Texture2D *tex = nullptr;
 	ID3D11ShaderResourceView *srv = nullptr;
 	bool poolable = false;
 	UINT gpuMips = mipCnt;
+	bool autogen = !isSysMem && !fi.isBlockCompressed && !isDepthTex &&
+	               (autogenReq && mipCnt > 1) && fi.rtvFmt != DXGI_FORMAT_UNKNOWN;
+
+	if (upgradeUnmipped) {
+		UINT dim = (Width > Height) ? Width : Height;
+		gpuMips = 1;
+		while (dim > 1) { dim >>= 1; ++gpuMips; }
+		if (isDxtFmt) {
+			fi.texFmt = fi.srvFmt = fi.rtvFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+			fi.needsCpuConv = true;
+		} else if (Format == D3DFMT_X8R8G8B8) {
+			fi.texFmt = fi.srvFmt = fi.rtvFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+			fi.needsCpuConv = true;
+		}
+		autogen = (gpuMips > 1u && fi.rtvFmt != DXGI_FORMAT_UNKNOWN);
+	}
 
 	if (!isSysMem) {
 		ID3D11Device *dev = m_presenter.Device();

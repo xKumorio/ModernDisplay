@@ -396,7 +396,7 @@ float4 ps_edge_aa(FullscreenIn inp) : SV_TARGET0
 	float range = rangeMax - rangeMin;
 
 	// Skip non-edge interior texture pixels (preserves 100% of road/brick/sign sharpness!)
-	if (range < max(0.055f, rangeMax * 0.125f)) {
+	if (range < max(0.042f, rangeMax * 0.105f)) {
 		return float4(rgbyM.rgb, 1.0f);
 	}
 
@@ -466,11 +466,11 @@ float4 ps_edge_aa(FullscreenIn inp) : SV_TARGET0
 	bool correctVar = ((isDir1 ? end1 : end2) < 0.0f) != isMltAvg;
 	float finalOff = correctVar ? pixelOffset : 0.0f;
 
-	// Conservative subpixel AA (0.35 max -> eliminates thin-wire/fence shimmer WITHOUT softening textures!)
+	// Conservative subpixel AA (0.48 max -> eliminates thin-wire/fence shimmer WITHOUT softening textures!)
 	float lumaAvg = (1.0f / 12.0f) * (2.0f * (lumaNS + lumaWE) + lumaNWSW + lumaNENE);
 	float sub1 = clamp(abs(lumaAvg - lumaM) / max(range, 1e-4f), 0.0f, 1.0f);
 	float sub2 = (-2.0f * sub1 + 3.0f) * sub1 * sub1;
-	float subOff = sub2 * sub2 * 0.35f;
+	float subOff = sub2 * sub2 * 0.48f;
 	finalOff = max(finalOff, subOff);
 
 	float2 finalUv = uv;
