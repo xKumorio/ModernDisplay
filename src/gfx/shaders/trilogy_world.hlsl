@@ -597,34 +597,46 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 				float3 R = reflect(-V, N);
 				float rz = R.z;
 				float dayClock = 1.0f - lightMeta.w;
-				float skyLuma = Luma(skyUpper.rgb + skyLower.rgb) * 0.5f;
-				float hdrBoost = lerp(1.0f, clamp(0.48f / max(skyLuma, 0.05f), 1.0f, 3.0f), dayClock);
-				float3 upHdr  = skyUpper.rgb * hdrBoost;
-				float3 lowHdr = skyLower.rgb * hdrBoost;
-				float3 refHdr = skyReflCol.rgb * hdrBoost;
-				float3 skyDome = lerp(lowHdr * 1.28f, upHdr * 0.95f, pow(saturate(rz), 0.68f));
-				skyDome = lerp(skyDome, refHdr * 1.15f, 0.22f);
+				// Photographic Mie/Rayleigh reflection calibration (matches EvalCityEnvDual across ALL 23+ weathers!)
+				float3 upRaw = skyUpper.rgb;
+				float upL = max(Luma(upRaw), 1e-3f);
+				float upMx = max(upRaw.r, max(upRaw.g, upRaw.b));
+				float upSat = (upMx > 1e-4f) ? ((upMx - min(upRaw.r, min(upRaw.g, upRaw.b))) / upMx) : 0.0f;
+				float3 upBal = lerp(float3(upL, upL, upL), upRaw, (upSat > 0.42f) ? (0.42f / upSat) : 1.0f);
+				float upBalL = max(Luma(upBal), 1e-3f);
+				float3 upHdr = upBal * clamp(lerp(upBalL, lerp(upBalL, 0.18f, 0.75f), dayClock) / upBalL, 0.35f, 3.2f);
+
+				float3 loRaw = skyLower.rgb;
+				float loL = max(Luma(loRaw), 1e-3f);
+				float loMx = max(loRaw.r, max(loRaw.g, loRaw.b));
+				float loSat = (loMx > 1e-4f) ? ((loMx - min(loRaw.r, min(loRaw.g, loRaw.b))) / loMx) : 0.0f;
+				float3 loBal = lerp(float3(loL, loL, loL), loRaw, (loSat > 0.28f) ? (0.28f / loSat) : 1.0f);
+				float loBalL = max(Luma(loBal), 1e-3f);
+				float3 lowHdr = loBal * clamp(lerp(loBalL, lerp(loBalL, 0.72f, 0.75f), dayClock) / loBalL, 0.35f, 3.2f);
+
+				float3 skyDome = lerp(lowHdr * 1.15f, upHdr, pow(saturate(rz), 0.62f));
 				if (rz > 0.02f && cloudLower.w > 0.5f && dayClock > 0.05f) {
 					float2 cUv = R.xy / (rz + 0.22f) * 1.15f + float2(depthTime.z * 0.004f, depthTime.z * 0.0015f);
 					float cn = Fbm3(cUv);
-					float cc = smoothstep(0.46f, 0.78f, cn) * smoothstep(0.02f, 0.18f, rz);
-					skyDome = lerp(skyDome, cloudUpper.rgb * hdrBoost * 1.15f, cc * 0.62f * dayClock);
+					float cc = smoothstep(0.45f, 0.76f, cn) * smoothstep(0.02f, 0.18f, rz);
+					float3 cloudCol = lerp(lowHdr * 1.18f, float3(0.94f, 0.94f, 0.93f), 0.52f);
+					skyDome = lerp(skyDome, cloudCol, cc * 0.65f * dayClock);
 				}
 				float horizBand = exp(-pow((rz - 0.055f) * 12.0f, 2.0f)) * dayClock;
-				skyDome += lerp(lowHdr, float3(0.95f, 0.95f, 0.98f), 0.30f) * (horizBand * 0.52f);
+				skyDome += lerp(lowHdr, float3(0.96f, 0.95f, 0.94f), 0.45f) * (horizBand * 0.54f);
 				float az = atan2(R.y, R.x);
 				float bH = 0.032f + 0.042f * saturate(0.5f + 0.5f * sin(az * 7.0f + 0.8f) * cos(az * 13.0f - 0.4f));
 				float skySil = smoothstep(-0.02f, 0.008f, rz) * (1.0f - smoothstep(bH * 0.5f, bH + 0.025f, rz));
-				float3 bldgCol = lerp(float3(0.045f, 0.050f, 0.060f) * (0.35f + 0.65f * dayClock), float3(0.24f, 0.15f, 0.07f), lightMeta.w);
-				skyDome = lerp(skyDome, bldgCol, skySil * 0.74f);
-				float3 gNear = float3(0.20f, 0.19f, 0.175f) * dayClock + float3(0.014f, 0.015f, 0.019f);
+				float3 bldgCol = lerp(float3(0.042f, 0.046f, 0.054f) * (0.25f + 0.75f * dayClock), float3(0.24f, 0.15f, 0.07f), lightMeta.w);
+				skyDome = lerp(skyDome, bldgCol, skySil * 0.78f);
+				float3 gNear = float3(0.20f, 0.195f, 0.185f) * dayClock + float3(0.014f, 0.015f, 0.019f);
 				float3 gDeep = float3(0.038f, 0.040f, 0.045f) * dayClock + float3(0.005f, 0.006f, 0.009f);
 				float3 groundBounceCar = lerp(gNear, gDeep, saturate(-rz * 2.0f));
 				float3 sharpEnv = lerp(groundBounceCar, skyDome, smoothstep(-0.045f, 0.030f, rz));
 				// Broad Metallic Basecoat IBL (bent direction lets curved upper doors catch sky wrap!)
 				float3 bDir = normalize(lerp(R, N, 0.35f));
-				float3 skyAvg = lerp(lowHdr, upHdr, saturate(bDir.z * 0.8f + 0.2f));
-				float3 broadEnv = lerp(gNear * 0.90f, skyAvg * 1.35f, smoothstep(-0.35f, 0.40f, bDir.z));
+				float3 skyAvg = lerp(lowHdr * 1.05f, upHdr * 1.25f, saturate(bDir.z * 0.8f + 0.2f));
+				float3 broadEnv = lerp(gNear * 0.90f, skyAvg * 1.25f, smoothstep(-0.35f, 0.40f, bDir.z));
 				float pLuma = Luma(colorLin);
 				float f0Scale = lerp(2.1f, 0.72f, saturate(pLuma * 2.4f));
 				float3 metalF0 = saturate(colorLin * f0Scale);
@@ -635,7 +647,7 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 			}
 
 			if (camPosW.w < 0.5f) {
-				// 3) Exact UE4 MSM_ClearCoat Dual-Lobe sun specular (ClearCoatRoughness=0.14, BaseRoughness=0.34):
+				// 3) Exact UE4 MSM_ClearCoat Dual-Lobe sun specular (crisp warm-white glints on ALL sunny weathers!):
 				float coatRough = clamp(0.14f + saturate(viewZ * 0.0020f) * 0.12f, 0.14f, 0.26f);
 				float baseRough = clamp(0.34f + saturate(viewZ * 0.0025f) * 0.16f, 0.34f, 0.50f);
 				float3 hSun = normalize(V + sunDirW.xyz);
@@ -643,10 +655,14 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 				float fSpecCoat = 0.05f + 0.45f * pow(1.0f - vdoth, 5.0f);
 				float coatSpec = EvalGgxSpec(N, V, sunDirW.xyz, coatRough);
 				float baseSpec = EvalGgxSpec(N, V, sunDirW.xyz, baseRough);
+				float sunPeak = max(sunColor.r, max(sunColor.g, sunColor.b));
+				float3 sunNorm = (sunPeak > 0.08f) ? (sunColor.rgb / sunPeak) : float3(1.0f, 0.94f, 0.86f);
+				// Keep crisp sparkling warm-white lacquer glints at midday across W00/W01/W05/W17 (golden at sunset!)
+				float3 sunSpecCol = lerp(sunNorm, float3(1.0f, 0.95f, 0.88f), 0.58f * (1.0f - goldenHour * 0.65f));
 				float3 paintTint = lerp(float3(1.0f, 1.0f, 1.0f), saturate(colorLin * 4.5f + 0.15f), 0.70f);
 				float specVis = csmVis * glossMask * underGuard * rainDamp * lerp(1.0f, 0.28f, lightMeta.w);
-				lit += sunColor.rgb * min(coatSpec * fSpecCoat * 1.35f, 2.20f) * specVis;
-				lit += sunColor.rgb * paintTint * min(baseSpec * 0.24f, 0.55f) * specVis;
+				lit += sunSpecCol * min(coatSpec * fSpecCoat * 1.35f, 2.20f) * specVis;
+				lit += sunSpecCol * paintTint * min(baseSpec * 0.24f, 0.55f) * specVis;
 			}
 		}
 	} else if (matTag == 4u) {
@@ -666,8 +682,11 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 				lit = lit * (1.0f - fGlass * 0.50f) + skyRef * fGlass;
 			}
 			float glassSpec = EvalGgxSpec(N, V, sunDirW.xyz, 0.09f);
+			float sunPeak = max(sunColor.r, max(sunColor.g, sunColor.b));
+			float3 sunNorm = (sunPeak > 0.08f) ? (sunColor.rgb / sunPeak) : float3(1.0f, 0.94f, 0.86f);
+			float3 sunSpecCol = lerp(sunNorm, float3(1.0f, 0.96f, 0.90f), 0.65f);
 			float specVis = csmVis * glossMask * underGuard * rainDamp * lerp(1.0f, 0.30f, lightMeta.w);
-			lit += sunColor.rgb * min(glassSpec * 0.22f, 2.40f) * specVis;
+			lit += sunSpecCol * min(glassSpec * 0.22f, 2.40f) * specVis;
 		}
 	} else if (matTag == 2u) {
 		// Native UE4-style character shading powered by TRUE per-vertex skinned world-space normals!
