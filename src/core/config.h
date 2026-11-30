@@ -76,6 +76,11 @@ struct DisplayConfig {
 	float         dynLights           = 1.00f; // 0.0..1.5 live CPointLights, IES headlights & analytical coronas
 	bool          foliageSss          = true;  // foliage backlit transmission & ped skin SSS
 	bool          weatherFx           = true;  // desert/LV heat haze & sandstorm / Hunter Quarry dust
+	bool          envCubemap          = true;  // 1-face/frame 128x128 HDR 360 dynamic cubemap (cars, glass, metal, puddles)
+	bool          autoNormals         = true;  // 1-time GPU auto-generated normal & roughness maps on texture load
+	bool          ssgiEnabled         = true;  // half-res temporal SSGI indirect color bounce
+	float         ssgiStrength        = 0.85f; // 0.0..1.5 SSGI color bounce strength
+	bool          vehicleLights       = true;  // live CVehicle dual IES headlights, brake lights, sirens & weapon muzzle flashes
 
 	// Runtime-only live renderer debug toggles (/md debug ...)
 	bool          dbgOpaqueBatch      = true;

@@ -1017,6 +1017,8 @@ D11Texture9::D11Texture9(D3D11Device9 *dev, UINT w, UINT h, UINT levels, UINT gp
 
 D11Texture9::~D11Texture9()
 {
+	SafeRel(m_normRoughSrv);
+	SafeRel(m_normRoughTex);
 	for (D11Surface9 *s : m_surfaces) delete s;
 	m_surfaces.clear();
 	if (m_poolable && m_tex && m_srv && m_dev && m_dev == GetActiveD3D11Device() &&

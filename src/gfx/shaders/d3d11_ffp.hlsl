@@ -284,7 +284,7 @@ VsToPs EvalFfp3d(FfpVsIn inp, row_major float4x4 worldM, row_major float4x4 wvM,
 	o.tex1 = EvalTexStageCoord(1u, inp, posV, normV);
 	o.tex2 = EvalTexStageCoord(2u, inp, posV, normV);
 	o.tex3 = EvalTexStageCoord(3u, inp, posV, normV);
-	o.tex4 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+	o.tex4 = float4(posW - camPosWorld.xyz, 1.0f); // camera-relative world pos for derivative tangent frame (0 float32 cancellation!)
 	o.tex5 = float4(0.0f, 0.0f, 0.0f, 1.0f);
 	o.tex6 = float4(0.0f, 0.0f, 0.0f, 1.0f);
 	o.tex7 = float4(smoothN, 1.0f);
@@ -369,6 +369,7 @@ Texture2D    g_tex4 : register(t4);
 Texture2D    g_tex5 : register(t5);
 Texture2D    g_tex6 : register(t6);
 Texture2D    g_tex7 : register(t7);
+Texture2D    g_tex8 : register(t8); // GPU auto-generated Tangent-Space Normal + Roughness + Cavity map!
 SamplerState g_smp0 : register(s0);
 SamplerState g_smp1 : register(s1);
 SamplerState g_smp2 : register(s2);
@@ -514,17 +515,64 @@ struct FfpPixelOutput {
 	float4 coverage : SV_TARGET4;
 };
 
-FfpPixelOutput MakeFfpOutput(float4 cur, float3 smoothN)
+// Exact Christian Schuler derivative cotangent frame (MikkTSpace-free tangent-space normal mapping!)
+float3 PerturbNormalCotangent(float3 N, float3 posRelW, float2 uv, float2 mapXY, float strength)
+{
+	float3 dp1 = ddx(posRelW);
+	float3 dp2 = ddy(posRelW);
+	float2 duv1 = ddx(uv);
+	float2 duv2 = ddy(uv);
+	float3 dp2perp = cross(dp2, N);
+	float3 dp1perp = cross(N, dp1);
+	float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+	float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+	float invMax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-10f));
+	float2 nxy = (mapXY * 2.0f - 1.0f) * strength;
+	float  nz  = sqrt(max(1.0f - dot(nxy, nxy), 0.15f));
+	return normalize(T * (invMax * nxy.x) + B * (invMax * nxy.y) + N * nz);
+}
+
+FfpPixelOutput MakeFfpOutput(float4 cur, float3 smoothN, float3 posRelW, float2 uv0)
 {
 	FfpPixelOutput o;
-	o.color = cur;
-	if (psFlags.x & (1u << 23u)) {
-		uint matTag = (psFlags.x >> 24u) & 0x7u;
-		float nl2 = dot(smoothN, smoothN);
-		float3 encN = (nl2 > 0.01f) ? (smoothN * rsqrt(nl2) * 0.5f + 0.5f) : float3(0.5f, 0.5f, 0.5f);
-		// Top 3 bits = matTag (0=world, 1=car_paint, 2=ped, 3=water, 4=car_glass), bottom 5 bits = tagCov (31 = 1.0)
-		o.coverage = float4(encN, (float)((matTag << 5u) | 31u) / 255.0f);
+	uint rough7 = 0u;
+	float3 finalN = smoothN;
+	float nl2 = dot(finalN, finalN);
+	if (nl2 > 0.01f) {
+		finalN *= rsqrt(nl2);
+	}
+	if ((psFlags.x & (1u << 23u)) != 0u) {
+		uint matTag = (psFlags.x >> 24u) & 0xFu;
+		// GPU Auto-Generated Normal + Roughness + Micro-Cavity Map (bound to t8 when bit 14 set!)
+		if ((psFlags.x & (1u << 14u)) != 0u) {
+			float4 nr = g_tex8.Sample(g_smp0, uv0);
+			float dist = length(posRelW);
+			float distFade = 1.0f - smoothstep(14.0f, 46.0f, dist);
+			if (distFade > 0.01f) {
+				if (nl2 <= 0.01f) {
+					float3 fn = cross(ddy(posRelW), ddx(posRelW));
+					float fl2 = dot(fn, fn);
+					if (fl2 > 1e-10f) {
+						finalN = fn * rsqrt(fl2);
+						if (dot(finalN, -posRelW) < 0.0f) finalN = -finalN;
+						nl2 = 1.0f;
+					}
+				}
+				if (nl2 > 0.01f) {
+					finalN = PerturbNormalCotangent(finalN, posRelW, uv0, nr.rg, 0.85f * distFade);
+				}
+				// Subtle mortar / groove micro-cavity adds genuine 3D tactile depth on bricks, asphalt & guns!
+				cur.rgb *= lerp(1.0f, nr.a, 0.30f * distFade);
+			}
+			rough7 = clamp((uint)(saturate(nr.b) * 127.0f + 0.5f), 1u, 127u);
+		}
+		float3 encN = (nl2 > 0.01f) ? (finalN * 0.5f + 0.5f) : float3(0.5f, 0.5f, 0.5f);
+		// Lossless 16-bit A16 G-Buffer packing: [15..12] = matTag (0..15), [11..7] = tagCov (31=1.0), [6..0] = rough7 (0..127)
+		uint packed16 = ((matTag & 0xFu) << 12u) | (31u << 7u) | (rough7 & 0x7Fu);
+		o.color = cur;
+		o.coverage = float4(encN, (float)packed16 / 65535.0f);
 	} else {
+		o.color = cur;
 		o.coverage = cur;
 	}
 	return o;
@@ -644,7 +692,7 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 		}
 	}
 
-	return MakeFfpOutput(cur, inp.tex7.xyz);
+	return MakeFfpOutput(cur, inp.tex7.xyz, inp.tex4.xyz, inp.tex0.xy);
 }
 
 // Fast specialized FFP pixel shaders (~95% of GTA:SA + SA-MP pixels; bit-identical to ps_ffp):
@@ -656,7 +704,7 @@ FfpPixelOutput ps_ffp_1tex_fast(VsToPs inp)
 	uint aOp = stageOps[0].z;
 	float outA = (aOp == 4u) ? (diffIn.a * texCol.a) : ((aOp == 2u) ? texCol.a : diffIn.a);
 	float4 cur = float4(diffIn.rgb * texCol.rgb, outA);
-	return MakeFfpOutput(cur, inp.tex7.xyz);
+	return MakeFfpOutput(cur, inp.tex7.xyz, inp.tex4.xyz, inp.tex0.xy);
 }
 
 // 2) Single-stage MODULATE(TEX, DIFFUSE) + fog + optional alpha-test (no specular)
@@ -689,7 +737,7 @@ FfpPixelOutput ps_ffp_1tex_fog_at(VsToPs inp)
 			DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
 		}
 	}
-	return MakeFfpOutput(cur, inp.tex7.xyz);
+	return MakeFfpOutput(cur, inp.tex7.xyz, inp.tex4.xyz, inp.tex0.xy);
 }
 
 // 3) Untextured diffuse-only (no bound tex or 0 stages), no specular, optional fog + alpha-test
@@ -711,7 +759,7 @@ FfpPixelOutput ps_ffp_notex(VsToPs inp)
 	if (alphaFunc != 0u) {
 		DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
 	}
-	return MakeFfpOutput(cur, inp.tex7.xyz);
+	return MakeFfpOutput(cur, inp.tex7.xyz, inp.tex4.xyz, inp.tex0.xy);
 }
 
 // 4) Multi-texture 2D RHW batch pixel shader (up to 8 distinct textures per draw call!)

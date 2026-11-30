@@ -11,6 +11,8 @@
 namespace d11 {
 void SetD11EntityMaterialTag(uint8_t tag);
 uint8_t GetD11EntityMaterialTag();
+void TagD11TextureByName(void *d3d9Tex, const char *rwName);
+void NotifyGtaGunshot(float x, float y, float z, float dx, float dy, float dz);
 } // namespace d11
 
 namespace {
@@ -46,6 +48,10 @@ BYTE              *g_trampoline = nullptr;
 BYTE              *g_atomicTrampoline = nullptr;
 BYTE              *g_vehTrampoline = nullptr;
 BYTE              *g_waterTrampoline = nullptr;
+BYTE              *g_weaponTrampoline = nullptr;
+BYTE              *g_gunshotTrampoline = nullptr;
+BYTE              *g_rwTexNameTrampoline = nullptr;
+BYTE              *g_rwSetTexTrampoline = nullptr;
 
 // Active main-thread per-frame culling state (touched strictly on the GTA main thread).
 const HiZPyramid *g_activePyr       = nullptr;
@@ -69,6 +75,10 @@ bool              g_atomicHooked    = false;
 bool              g_fxHooked        = false;
 bool              g_vehHooked       = false;
 bool              g_waterHooked     = false;
+bool              g_weaponHooked    = false;
+bool              g_gunshotHooked   = false;
+bool              g_rwTexNameHooked = false;
+bool              g_rwSetTexHooked  = false;
 bool              g_loggedActive    = false;
 
 // Counters (main thread writes, UI/profiler reads).
@@ -111,6 +121,18 @@ VehicleRender_t g_origVehicleRender = nullptr;
 
 typedef void(__cdecl *RenderWater_t)();
 RenderWater_t g_origRenderWater = nullptr;
+
+typedef void *(__cdecl *RenderWeaponCB_t)(void *atomic);
+RenderWeaponCB_t g_origRenderWeaponCB = nullptr;
+
+typedef void(__thiscall *TriggerGunshot_t)(void *fx, void *entity, const float *pos, const float *dir, bool doFlash);
+TriggerGunshot_t g_origTriggerGunshot = nullptr;
+
+typedef void *(__cdecl *RwTextureSetName_t)(void *rwTex, const char *name);
+RwTextureSetName_t g_origRwTextureSetName = nullptr;
+
+typedef int(__cdecl *RwD3D9SetTexture_t)(void *rwTex, uint32_t stage);
+RwD3D9SetTexture_t g_origRwD3D9SetTexture = nullptr;
 
 static bool IsGtaSaUs10()
 {
@@ -852,6 +874,61 @@ static void __cdecl hkRenderWater()
 	d11::SetD11EntityMaterialTag(prevTag);
 }
 
+static void *__cdecl hkRenderWeaponCB(void *atomic)
+{
+	const uint8_t prevTag = d11::GetD11EntityMaterialTag();
+	d11::SetD11EntityMaterialTag(0x10u); // bit 4: held/pickup weapon metallic PBR tag
+	void *res = g_origRenderWeaponCB ? g_origRenderWeaponCB(atomic) : atomic;
+	d11::SetD11EntityMaterialTag(prevTag);
+	return res;
+}
+
+static void __fastcall hkTriggerGunshot(void *fx, void * /*edx*/, void *entity, const float *pos, const float *dir, bool doFlash)
+{
+	if (pos && g_cfg.trilogyEnabled && g_cfg.vehicleLights) {
+		__try {
+			const float px = pos[0], py = pos[1], pz = pos[2];
+			const float dx = dir ? dir[0] : 0.0f;
+			const float dy = dir ? dir[1] : 0.0f;
+			const float dz = dir ? dir[2] : 0.0f;
+			if (IsFiniteFloat(px) && IsFiniteFloat(py) && IsFiniteFloat(pz))
+				d11::NotifyGtaGunshot(px, py, pz, dx, dy, dz);
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+		}
+	}
+	if (g_origTriggerGunshot) g_origTriggerGunshot(fx, entity, pos, dir, doFlash);
+}
+
+static inline void TagRwTextureSafe(void *rwTex, const char *nameOverride)
+{
+	if (!rwTex) return;
+	__try {
+		const BYTE *t = reinterpret_cast<const BYTE *>(rwTex);
+		const BYTE *raster = *reinterpret_cast<const BYTE *const *>(t + 0x00);
+		if (!raster) return;
+		const int32_t extOff = *reinterpret_cast<const int32_t *>(0x00B4E9E0);
+		if (extOff < 0x20 || extOff > 0x200) return;
+		void *d3dTex = *reinterpret_cast<void *const *>(raster + extOff);
+		if (!d3dTex) return;
+		const char *nm = nameOverride ? nameOverride : reinterpret_cast<const char *>(t + 0x10);
+		if (nm && nm[0]) d11::TagD11TextureByName(d3dTex, nm);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
+}
+
+static void *__cdecl hkRwTextureSetName(void *rwTex, const char *name)
+{
+	void *res = g_origRwTextureSetName ? g_origRwTextureSetName(rwTex, name) : rwTex;
+	if (rwTex && name && name[0]) TagRwTextureSafe(rwTex, name);
+	return res;
+}
+
+static int __cdecl hkRwD3D9SetTexture(void *rwTex, uint32_t stage)
+{
+	if (rwTex && stage == 0u) TagRwTextureSafe(rwTex, nullptr);
+	return g_origRwD3D9SetTexture ? g_origRwD3D9SetTexture(rwTex, stage) : 1;
+}
+
 static uint8_t ReadEntityMatTagSafe(const void *entity)
 {
 	if (!entity) return 0u;
@@ -1017,7 +1094,25 @@ void HiZInstallHook()
 	g_waterHooked = InstallHook5Byte(0x006EF650, kExpectWaterRender, (void *)hkRenderWater,
 	                                 reinterpret_cast<void **>(&g_origRenderWater), &g_waterTrampoline,
 	                                 "CWaterLevel::RenderWater");
-	Log("HiZ: vehTag=%d, waterTag=%d", g_vehHooked ? 1 : 0, g_waterHooked ? 1 : 0);
+	static const BYTE kExpectWeaponCB[6] = { 0x8B, 0x0D, 0x90, 0x60, 0x8D, 0x00 };
+	g_weaponHooked = InstallHookNBytes(0x00733670, kExpectWeaponCB, sizeof(kExpectWeaponCB), (void *)hkRenderWeaponCB,
+	                                   reinterpret_cast<void **>(&g_origRenderWeaponCB), &g_weaponTrampoline,
+	                                   "CVisibilityPlugins::RenderWeaponCB");
+	static const BYTE kExpectGunshot[5] = { 0xA1, 0x3C, 0xF0, 0xB6, 0x00 };
+	g_gunshotHooked = InstallHook5Byte(0x004A0DE0, kExpectGunshot, (void *)hkTriggerGunshot,
+	                                   reinterpret_cast<void **>(&g_origTriggerGunshot), &g_gunshotTrampoline,
+	                                   "Fx_c::TriggerGunshot");
+	static const BYTE kExpectRwTexName[9] = { 0x83, 0xEC, 0x08, 0x8B, 0x0D, 0x24, 0x7B, 0xC9, 0x00 };
+	g_rwTexNameHooked = InstallHookNBytes(0x007F38A0, kExpectRwTexName, sizeof(kExpectRwTexName), (void *)hkRwTextureSetName,
+	                                      reinterpret_cast<void **>(&g_origRwTextureSetName), &g_rwTexNameTrampoline,
+	                                      "RwTextureSetName");
+	static const BYTE kExpectRwSetTex[5] = { 0x53, 0x8B, 0x5C, 0x24, 0x08 };
+	g_rwSetTexHooked = InstallHook5Byte(0x007FDE70, kExpectRwSetTex, (void *)hkRwD3D9SetTexture,
+	                                    reinterpret_cast<void **>(&g_origRwD3D9SetTexture), &g_rwSetTexTrampoline,
+	                                    "RwD3D9SetTexture");
+	Log("HiZ: vehTag=%d, waterTag=%d, weaponTag=%d, gunshot=%d, rwTexName=%d, rwSetTex=%d",
+	    g_vehHooked ? 1 : 0, g_waterHooked ? 1 : 0, g_weaponHooked ? 1 : 0,
+	    g_gunshotHooked ? 1 : 0, g_rwTexNameHooked ? 1 : 0, g_rwSetTexHooked ? 1 : 0);
 }
 
 void HiZPublishBase(const float *srcRows, UINT rowPitchBytes, const HiZFrameMeta &meta)

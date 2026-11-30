@@ -34,10 +34,11 @@ cbuffer TrilogyWorldCB : register(b0) {
 	row_major float4x4 mCsmVP0;
 	row_major float4x4 mCsmVP1;
 	row_major float4x4 mCsmVP2;
-	float4 lightPosRad[32];
-	float4 lightDirType[32];
-	float4 lightColInt[32];
+	float4 lightPosRad[64];
+	float4 lightDirType[64];
+	float4 lightColInt[64];
 	float4 lightMeta;        // x = numLights, y = aoPower, z = taaEnabled, w = nightBlend
+	float4 envCubeMeta;      // x = envCubeValid (0/1), y = ssgiStrength, z = 0, w = 0
 };
 
 Texture2D<float4>       g_colorTex   : register(t0);
@@ -46,6 +47,7 @@ Texture2D<float>        g_linDepth   : register(t2);
 Texture2D<float4>       g_matMask    : register(t3);
 Texture2D<float>        g_aoTex      : register(t4);
 Texture2DArray<float>   g_csmTex     : register(t5);
+TextureCube<float4>     g_envCube    : register(t6);
 
 SamplerState            g_smpPoint   : register(s0);
 SamplerState            g_smpLinear  : register(s1);
@@ -475,9 +477,10 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float3 V       = -rayDir;
 
 	float4 matEnc = g_matMask.Load(int3(pix, 0));
-	uint packedMat = (uint)(matEnc.a * 255.0f + 0.5f);
-	uint matTag = packedMat >> 5u;
-	float tagCov = saturate((float)(packedMat & 31u) / 31.0f);
+	uint packedMat = (uint)(matEnc.a * 65535.0f + 0.5f);
+	uint matTag    = packedMat >> 12u;
+	float tagCov   = saturate((float)((packedMat >> 7u) & 31u) / 31.0f);
+	float matRough = (float)(packedMat & 127u) / 127.0f;
 	if (weatherParams.z < 0.5f) tagCov = 1.0f;
 
 	float3 encN = matEnc.rgb * 2.0f - 1.0f;
@@ -538,21 +541,26 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 
 	// 4) Classic Lighting Direct Sun Warmth, Golden-Hour Glow, Subtle 3D Micro-Relief & SkyLight Hemisphere
 	float microRoughDelta = 0.0f;
-	float3 Nshade = (matTag == 0u) ? EvalWorldMicroRelief(pix, relPosW, N, V, viewZ, rawSrgb, emissiveProtect, microRoughDelta) : N;
+	bool isWorldOrRoad = (matTag == 0u || matTag == 5u);
+	// When GPU auto-normal map was active (matRough > 0.01), N already contains true tangent-space normal mapping!
+	float3 Nshade = (isWorldOrRoad && matRough <= 0.01f) ? EvalWorldMicroRelief(pix, relPosW, N, V, viewZ, rawSrgb, emissiveProtect, microRoughDelta) : N;
 	float ndotlShade = saturate(dot(Nshade, sunDirW.xyz));
-	float atm = (camPosW.w < 0.5f && matTag != 3u && matTag != 4u) ? skylightCol.w : 0.0f;
+	float atm = (camPosW.w < 0.5f && matTag != 3u && matTag != 4u && matTag != 8u) ? skylightCol.w : 0.0f;
 	float goldenHour = smoothstep(0.46f, 0.14f, sunDirW.z) * smoothstep(0.02f, 0.10f, sunDirW.z) * (1.0f - lightMeta.w) * rainDamp;
 	float sunDirect = ndotlShade * csmVis * rainDamp * (lerp(0.38f, 0.12f, lightMeta.w) + goldenHour * 0.20f);
 	float highlightGuard = 1.0f - smoothstep(0.42f, 0.88f, origLuma) * 0.60f;
 	lit += lit * sunColor.rgb * (sunDirect * atm * highlightGuard * (1.0f - emissiveProtect * 0.75f));
 
-	// Shimmer-free Tokuyoshi-clamped broad world sheen on sunlit asphalt/stone/brick/roofs
-	if (matTag == 0u && camPosW.w < 0.5f && lightMeta.w < 0.75f && atm > 0.05f) {
+	// Shimmer-free Tokuyoshi-clamped broad world sheen on sunlit asphalt/stone/brick/roofs (uses GPU auto-roughness!)
+	if (isWorldOrRoad && camPosW.w < 0.5f && lightMeta.w < 0.75f && atm > 0.05f) {
 		float dayF = 1.0f - smoothstep(0.35f, 0.75f, lightMeta.w);
-		float surfRough = clamp(lerp(0.62f, 0.82f, saturate(origLuma * 1.4f)) + microRoughDelta + saturate(viewZ * 0.004f) * 0.16f, 0.50f, 0.96f);
+		float baseR = (matRough > 0.01f) ? matRough : lerp(0.62f, 0.82f, saturate(origLuma * 1.4f));
+		if (matTag == 5u) baseR = min(baseR, 0.68f); // Asphalt catches crisp low-angle sunlit road sheen!
+		float surfRough = clamp(baseR + microRoughDelta + saturate(viewZ * 0.004f) * 0.16f, 0.42f, 0.96f);
 		float worldSpec = EvalGgxSpec(Nshade, V, sunDirW.xyz, surfRough) * csmVis * rainDamp * dayF;
 		float fresWorld = 0.02f + 0.10f * pow(1.0f - ndotv, 4.0f);
-		lit += sunColor.rgb * min(worldSpec * (0.18f + goldenHour * 0.20f + fresWorld * 0.65f), 0.55f) * atm * (1.0f - emissiveProtect);
+		float specGain = (matTag == 5u) ? 0.24f : 0.18f;
+		lit += sunColor.rgb * min(worldSpec * (specGain + goldenHour * 0.20f + fresWorld * 0.65f), 0.58f) * atm * (1.0f - emissiveProtect);
 		lit += skyReflCol.rgb * (fresWorld * saturate(Nshade.z) * 0.09f * aoFinal * atm);
 	}
 
@@ -704,6 +712,58 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 			float peach = pow(1.0f - ndotv, 3.5f) * (0.35f + 0.65f * wrapNdotL) * tagCov;
 			float3 rimCol = lerp(hemiSky, sunColor.rgb, saturate(ndotl * csmVis * rainDamp * 0.45f));
 			lit += rimCol * (colorLin + 0.012f) * (peach * rimStrength * dayWeight);
+		}
+	} else if (matTag == 6u) {
+		// True Metallic & Held Weapon PBR (RenderWeaponCB Deagle/M4/AK + Chrome/Steel/Hydrants/Bridges!):
+		// Gleaming blued steel / chrome with Live 360 HDR Cubemap reflection + crisp GGX metallic specular!
+		if (featureFlags2.x > 0.5f && camPosW.w < 0.5f) {
+			float roughM = (matRough > 0.01f) ? clamp(matRough * 0.82f, 0.16f, 0.42f) : 0.24f;
+			float3 R = reflect(-V, N);
+			float3 envM = lerp(skyLower.rgb, skyUpper.rgb, pow(saturate(R.z), 0.7f)) * (1.0f - lightMeta.w * 0.72f);
+			if (envCubeMeta.x > 0.5f) {
+				float mipM = lerp(0.8f, 3.2f, saturate((roughM - 0.14f) / 0.30f));
+				float3 liveCube = g_envCube.SampleLevel(g_smpLinear, float3(R.x, R.z, R.y), mipM).rgb;
+				envM = lerp(envM, liveCube, 0.85f);
+			}
+			float3 metalF0 = lerp(float3(0.54f, 0.56f, 0.60f), saturate(colorLin * 2.4f + 0.06f), 0.75f);
+			float3 metalFres = lerp(metalF0, float3(0.95f, 0.96f, 0.98f), pow(1.0f - ndotv, 4.5f));
+			lit = lit * 0.62f + envM * metalFres * (0.72f * tagCov * aoFinal);
+			float mSpec = EvalGgxSpec(N, V, sunDirW.xyz, roughM) * csmVis * rainDamp * lerp(1.0f, 0.25f, lightMeta.w);
+			lit += sunColor.rgb * metalF0 * min(mSpec * 0.95f, 2.0f) * tagCov;
+		}
+	} else if (matTag == 7u) {
+		// Architectural Building Glass & Shopfronts (CBaseModelInfo glass + RwTexture windows):
+		// Live 360 HDR Cubemap reflections + crisp sun glint + warm interior golden glow at night!
+		if (featureFlags2.x > 0.5f && camPosW.w < 0.5f) {
+			float3 R = reflect(-V, N);
+			float3 envG = lerp(skyLower.rgb, skyUpper.rgb, pow(saturate(R.z), 0.65f)) * (1.0f - lightMeta.w * 0.75f);
+			if (envCubeMeta.x > 0.5f) {
+				envG = lerp(envG, g_envCube.SampleLevel(g_smpLinear, float3(R.x, R.z, R.y), 0.6f).rgb, 0.85f);
+			}
+			float fWin = (0.06f + 0.64f * pow(1.0f - ndotv, 4.2f)) * tagCov;
+			if (ssrFlags.x <= 0.5f) {
+				lit = lit * (1.0f - fWin * 0.55f) + envG * fWin;
+			}
+			float gSpec = EvalGgxSpec(N, V, sunDirW.xyz, 0.10f) * csmVis * rainDamp * lerp(1.0f, 0.25f, lightMeta.w);
+			lit += sunColor.rgb * min(gSpec * 0.28f, 2.2f) * tagCov;
+			// Subtle warm interior amber glow on lit skyscraper windows at night
+			if (lightMeta.w > 0.25f && origLuma > 0.08f) {
+				lit += colorLin * float3(1.15f, 0.88f, 0.55f) * (smoothstep(0.08f, 0.35f, origLuma) * lightMeta.w * 0.65f * tagCov);
+			}
+		}
+	} else if (matTag == 8u) {
+		// Exact Emissive Neon, Lit Windows, Traffic Signals, Casino Signs & Vehicle Light Lenses:
+		// True HDR Emissive radiance strictly on luminous pixels so ONLY real lights trigger HDR Bloom!
+		float peak = max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b));
+		float emitMask = smoothstep(0.42f, 0.82f, peak) * tagCov;
+		float emitGain = lerp(0.95f, 3.20f, lightMeta.w);
+		lit += colorLin * (emitMask * emitGain);
+	} else if (matTag == 9u) {
+		// Exact Foliage & Palm Leaves (CBaseModelInfo tree/palm + RwTexture leaves/bushes):
+		// Authentic sunlit backlit subsurface transmission strictly on real foliage (0 false positives on green clothes/cars!)
+		if (featureFlags2.z > 0.5f && camPosW.w < 0.5f && lightMeta.w < 0.65f) {
+			float backLit = pow(saturate(dot(-V, sunDirW.xyz)), 2.6f) * 0.72f + 0.28f * saturate(sunDirW.z);
+			lit += saturate(colorLin * 1.4f + float3(0.08f, 0.14f, 0.03f)) * sunColor.rgb * (backLit * csmVis * rainDamp * 0.42f * tagCov);
 		}
 	} else if (matTag == 0u) {
 		if (featureFlags2.z > 0.5f && camPosW.w < 0.5f && lightMeta.w < 0.65f) {

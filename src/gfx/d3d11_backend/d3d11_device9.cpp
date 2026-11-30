@@ -2030,7 +2030,7 @@ void D3D11Device9::RecordUploadTex2D(D11Surface9 *owner, ID3D11Texture2D *tex, I
 	if (arenaOff == ~0u) return;
 	cb.Retain(owner);
 	if (owner) owner->SetDirtyCmdSeq(m_frameSeq);
-	PayUploadTex2D p = { tex, srv, subres, x, y, w, h, rowPitch, arenaOff,
+	PayUploadTex2D p = { tex, srv, owner ? owner->OwnerTex() : nullptr, subres, x, y, w, h, rowPitch, arenaOff,
 	                     (uint8_t)(genMips ? 1 : 0), (uint8_t)(fullSubres ? 1 : 0), gpuDxtFmt, 0 };
 	cb.Emit(CmdOp::UploadTex2D, p);
 }
@@ -3943,13 +3943,13 @@ void D3D11Device9::CommitDirtyStateBeforeDraw(bool isUpDraw)
 		uint32_t m = m_dirtyTex; m_dirtyTex = 0;
 		while (m) {
 			unsigned long s = 0; _BitScanForward(&s, m); m &= m - 1u;
-			PaySetTexture pt = { (uint32_t)s, nullptr, nullptr };
+			PaySetTexture pt = { (uint32_t)s, nullptr, nullptr, nullptr };
 			if (D11Texture9 *t2 = m_texNative2D[s]) {
 				cb.Retain(t2);
-				pt.tex = t2->D3DTex(); pt.srv = t2->Srv();
+				pt.tex = t2->D3DTex(); pt.srv = t2->Srv(); pt.texObj = t2;
 			} else if (D11CubeTexture9 *tc = m_texNativeCube[s]) {
 				cb.Retain(tc);
-				pt.tex = tc->D3DTex(); pt.srv = tc->Srv();
+				pt.tex = tc->D3DTex(); pt.srv = tc->Srv(); pt.texObj = nullptr;
 			}
 			cb.Emit(CmdOp::SetTexture, pt);
 		}
@@ -4485,15 +4485,28 @@ PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11
 	csmIn.inInterior    = cam.inInterior;
 	csmIn.frontEnd      = self->m_frontEndFrame;
 	csmIn.isMoonLight   = isNight;
-	csmIn.rain          = cam.rain;
-	csmIn.wind          = cam.wind;
-	csmIn.timeSec       = cam.timeSec;
-	csmIn.fogStart      = cam.fogStart;
-	csmIn.farZ          = cam.farZ;
-	csmIn.renderW       = self->m_pp.BackBufferWidth;
-	csmIn.renderH       = self->m_pp.BackBufferHeight;
-	csmIn.planarEnabled = false;
-	csmIn.jitterPhases  = (trilogyOn && g_cfg.taaQuality > 0 && !g_cfg.aoDebug) ? 4 : 0;
+	csmIn.rain           = cam.rain;
+	csmIn.wind           = cam.wind;
+	csmIn.timeSec        = cam.timeSec;
+	csmIn.clockHours     = cam.clockHours;
+	csmIn.fogStart       = cam.fogStart;
+	csmIn.farZ           = cam.farZ;
+	csmIn.renderW        = self->m_pp.BackBufferWidth;
+	csmIn.renderH        = self->m_pp.BackBufferHeight;
+	csmIn.planarEnabled  = false;
+	csmIn.envCubeEnabled = trilogyOn && g_cfg.envCubemap && !g_cfg.aoDebug && !self->m_frontEndFrame && !cam.inInterior;
+	csmIn.jitterPhases   = (trilogyOn && g_cfg.taaQuality > 0 && !g_cfg.aoDebug) ? 4 : 0;
+	memcpy(csmIn.skyTop, cam.skyTop, sizeof(csmIn.skyTop));
+	memcpy(csmIn.skyBot, cam.skyBot, sizeof(csmIn.skyBot));
+	if (cam.hasPlayerPos) {
+		csmIn.probePos[0] = cam.playerPos[0];
+		csmIn.probePos[1] = cam.playerPos[1];
+		csmIn.probePos[2] = cam.playerPos[2] + 1.30f;
+	} else {
+		csmIn.probePos[0] = cam.camPos[0];
+		csmIn.probePos[1] = cam.camPos[1];
+		csmIn.probePos[2] = cam.camPos[2];
+	}
 	if (isNight) {
 		csmIn.sunDirWorld[0] = -0.35f; csmIn.sunDirWorld[1] = 0.55f; csmIn.sunDirWorld[2] = 0.76f;
 	} else {
@@ -4559,6 +4572,201 @@ void D3D11Device9::MarkInputSampled()
 	m_curFrameId = m_presenter.Reflex().NextFrameId();
 	m_presenter.Reflex().MarkFrame(m_curFrameId, RM_INPUT_SAMPLE);
 	if (prof) ProfStackFrameBegin(m_curFrameId, qpcNow.QuadPart, kProfPhaseWorld3D);
+}
+
+struct GtaGunshotFlash {
+	float    pos[3];
+	float    dir[3];
+	uint32_t startMs;
+	uint32_t active;
+};
+static constexpr int kMaxGunFlashes = 16;
+static GtaGunshotFlash g_gunFlashes[kMaxGunFlashes] = {};
+static volatile LONG   g_gunFlashIdx = 0;
+
+void NotifyGtaGunshot(float x, float y, float z, float dx, float dy, float dz)
+{
+	const uint32_t nowMs = GetTickCount();
+	const int slot = (int)(InterlockedIncrement(&g_gunFlashIdx) & (kMaxGunFlashes - 1));
+	GtaGunshotFlash &gf = g_gunFlashes[slot];
+	gf.pos[0] = x; gf.pos[1] = y; gf.pos[2] = z;
+	gf.dir[0] = dx; gf.dir[1] = dy; gf.dir[2] = dz;
+	gf.startMs = nowMs;
+	gf.active = 1u;
+}
+
+static void CollectGtaGunshotLights(const float camPos[3], GtaPointLight *outLights, int &outCnt, int maxLights)
+{
+	const uint32_t nowMs = GetTickCount();
+	static constexpr uint32_t kFlashLifeMs = 95u;
+	for (int i = 0; i < kMaxGunFlashes && outCnt < maxLights; ++i) {
+		GtaGunshotFlash &gf = g_gunFlashes[i];
+		if (!gf.active) continue;
+		const uint32_t age = nowMs - gf.startMs;
+		if (age >= kFlashLifeMs) {
+			gf.active = 0u;
+			continue;
+		}
+		const float dx = gf.pos[0] - camPos[0];
+		const float dy = gf.pos[1] - camPos[1];
+		const float dz = gf.pos[2] - camPos[2];
+		if (dx * dx + dy * dy + dz * dz > 95.0f * 95.0f) continue;
+		const float t = 1.0f - (float)age / (float)kFlashLifeMs;
+		const float decay = t * t;
+		GtaPointLight &dst = outLights[outCnt++];
+		dst.pos[0] = gf.pos[0]; dst.pos[1] = gf.pos[1]; dst.pos[2] = gf.pos[2];
+		dst.dir[0] = gf.dir[0]; dst.dir[1] = gf.dir[1]; dst.dir[2] = gf.dir[2];
+		dst.radius = 14.5f;
+		dst.type   = 0.0f;
+		dst.color[0] = 1.00f; dst.color[1] = 0.62f; dst.color[2] = 0.20f;
+		dst.intensity = 3.10f * decay;
+	}
+	// Supplement with CPedPool (0xB74490, stride 0x7C4) m_nGunFlashBlendAmount (+0x504) for rifles / drive-by
+	const BYTE *pedPool = *reinterpret_cast<const BYTE *const *>(0x00B74490);
+	if (pedPool && reinterpret_cast<uintptr_t>(pedPool) >= 0x00100000u) {
+		const BYTE *objs = *reinterpret_cast<const BYTE *const *>(pedPool + 0x00u);
+		const uint8_t *bmap = *reinterpret_cast<const uint8_t *const *>(pedPool + 0x04u);
+		const int32_t sz = *reinterpret_cast<const int32_t *>(pedPool + 0x08u);
+		if (objs && bmap && sz > 0 && sz <= 4096) {
+			for (int32_t i = 0; i < sz && outCnt < maxLights; ++i) {
+				if ((bmap[i] & 0x80u) != 0u) continue;
+				const BYTE *ped = objs + (size_t)i * 0x7C4u;
+				const int16_t blend1 = *reinterpret_cast<const int16_t *>(ped + 0x504u);
+				const int16_t blend2 = *reinterpret_cast<const int16_t *>(ped + 0x508u);
+				const int16_t bMax = (blend1 > blend2) ? blend1 : blend2;
+				if (bMax <= 1200) continue;
+				const BYTE *matPtr = *reinterpret_cast<const BYTE *const *>(ped + 0x14u);
+				if (!matPtr || reinterpret_cast<uintptr_t>(matPtr) < 0x00100000u) continue;
+				const float *m = reinterpret_cast<const float *>(matPtr);
+				const float px = m[12] + m[4] * 0.65f;
+				const float py = m[13] + m[5] * 0.65f;
+				const float pz = m[14] + m[6] * 0.65f + 0.42f;
+				const float dx = px - camPos[0], dy = py - camPos[1], dz = pz - camPos[2];
+				if (dx * dx + dy * dy + dz * dz > 85.0f * 85.0f) continue;
+				bool dup = false;
+				for (int j = 0; j < outCnt; ++j) {
+					const float ex = px - outLights[j].pos[0];
+					const float ey = py - outLights[j].pos[1];
+					const float ez = pz - outLights[j].pos[2];
+					if (ex * ex + ey * ey + ez * ez < 4.0f) { dup = true; break; }
+				}
+				if (dup) continue;
+				const float norm = (float)bMax * (1.0f / 10000.0f);
+				GtaPointLight &dst = outLights[outCnt++];
+				dst.pos[0] = px; dst.pos[1] = py; dst.pos[2] = pz;
+				dst.dir[0] = m[4]; dst.dir[1] = m[5]; dst.dir[2] = m[6];
+				dst.radius = 13.5f;
+				dst.type   = 0.0f;
+				dst.color[0] = 1.00f; dst.color[1] = 0.62f; dst.color[2] = 0.20f;
+				dst.intensity = 2.85f * norm * norm;
+			}
+		}
+	}
+}
+
+static bool HasSubstrCi(const char *hay, const char *needle)
+{
+	if (!hay || !needle || !*needle) return false;
+	const size_t nlen = strlen(needle);
+	for (const char *p = hay; *p; ++p) {
+		size_t k = 0;
+		while (k < nlen && p[k]) {
+			char a = p[k]; if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+			char b = needle[k];
+			if (a != b) break;
+			++k;
+		}
+		if (k == nlen) return true;
+	}
+	return false;
+}
+
+static void ClassifyRwTextureName(const char *rawName, uint8_t &outMatClass, bool &outAllowAutoNormal)
+{
+	outMatClass = 0u;
+	outAllowAutoNormal = true;
+	if (!rawName || !rawName[0]) return;
+
+	// Never generate normal maps on UI, HUD, fonts, particles, shadows, sky, water, or vehicle envmaps!
+	if (HasSubstrCi(rawName, "font") || HasSubstrCi(rawName, "radar") || HasSubstrCi(rawName, "hud") ||
+	    HasSubstrCi(rawName, "mouse") || HasSubstrCi(rawName, "cursor") || HasSubstrCi(rawName, "shad_") ||
+	    HasSubstrCi(rawName, "corona") || HasSubstrCi(rawName, "cloud") || HasSubstrCi(rawName, "smoke") ||
+	    HasSubstrCi(rawName, "blood") || HasSubstrCi(rawName, "water") || HasSubstrCi(rawName, "envmap") ||
+	    HasSubstrCi(rawName, "vehiclegeneric") || HasSubstrCi(rawName, "vehiclegrunge") ||
+	    HasSubstrCi(rawName, "remap") || HasSubstrCi(rawName, "plate") || HasSubstrCi(rawName, "particle") ||
+	    HasSubstrCi(rawName, "crosshair") || HasSubstrCi(rawName, "siteM16") || HasSubstrCi(rawName, "fist")) {
+		outAllowAutoNormal = false;
+	}
+
+	// 1) Emissive Neon, Lit Windows, Traffic Lights, Casino Signs & Headlight/Taillight lenses (tag 8)
+	if (HasSubstrCi(rawName, "neon") || HasSubstrCi(rawName, "lit") || HasSubstrCi(rawName, "lamp") ||
+	    HasSubstrCi(rawName, "bulb") || HasSubstrCi(rawName, "glow") || HasSubstrCi(rawName, "traffic") ||
+	    HasSubstrCi(rawName, "vegaslight") || HasSubstrCi(rawName, "casinolight") ||
+	    HasSubstrCi(rawName, "signlight") || HasSubstrCi(rawName, "winlight") || HasSubstrCi(rawName, "nightwin") ||
+	    HasSubstrCi(rawName, "vehiclelights")) {
+		outMatClass = 8u;
+		outAllowAutoNormal = false;
+		return;
+	}
+
+	// 2) Asphalt, Roads, Freeways, Sidewalks & Curbs (tag 5 -> crisp wet puddles & tarmac sheen!)
+	if (HasSubstrCi(rawName, "road") || HasSubstrCi(rawName, "asphalt") || HasSubstrCi(rawName, "freeway") ||
+	    HasSubstrCi(rawName, "highway") || HasSubstrCi(rawName, "tarmac") || HasSubstrCi(rawName, "tar_") ||
+	    HasSubstrCi(rawName, "street") || HasSubstrCi(rawName, "pave") || HasSubstrCi(rawName, "sidewalk") ||
+	    HasSubstrCi(rawName, "curb") || HasSubstrCi(rawName, "crossing") || HasSubstrCi(rawName, "zebra") ||
+	    HasSubstrCi(rawName, "runway") || HasSubstrCi(rawName, "cobble") || HasSubstrCi(rawName, "snpedtest") ||
+	    HasSubstrCi(rawName, "parking") || HasSubstrCi(rawName, "sfjunction") || HasSubstrCi(rawName, "lajunction")) {
+		outMatClass = 5u;
+		return;
+	}
+
+	// 3) Building Glass, Shopfronts & Mirrors (tag 7 -> live 360 cubemap + SSR reflections!)
+	if (HasSubstrCi(rawName, "glass") || HasSubstrCi(rawName, "shopfront") || HasSubstrCi(rawName, "mirror") ||
+	    HasSubstrCi(rawName, "skylight") || HasSubstrCi(rawName, "officewin") || HasSubstrCi(rawName, "window") ||
+	    HasSubstrCi(rawName, "win_") || HasSubstrCi(rawName, "_win")) {
+		outMatClass = 7u;
+		outAllowAutoNormal = false;
+		return;
+	}
+
+	// 4) Chrome, Steel, Weapons, Metal Fences, Pipes & Bridges (tag 6 -> true metallic PBR + cubemap!)
+	if (HasSubstrCi(rawName, "chrome") || HasSubstrCi(rawName, "metal") || HasSubstrCi(rawName, "steel") ||
+	    HasSubstrCi(rawName, "iron") || HasSubstrCi(rawName, "alum") || HasSubstrCi(rawName, "girder") ||
+	    HasSubstrCi(rawName, "hydrant") || HasSubstrCi(rawName, "pipe") || HasSubstrCi(rawName, "grate") ||
+	    HasSubstrCi(rawName, "deagle") || HasSubstrCi(rawName, "desert_eagle") || HasSubstrCi(rawName, "m4") ||
+	    HasSubstrCi(rawName, "ak47") || HasSubstrCi(rawName, "shotg") || HasSubstrCi(rawName, "sniper") ||
+	    HasSubstrCi(rawName, "mp5") || HasSubstrCi(rawName, "uzi") || HasSubstrCi(rawName, "tec9") ||
+	    HasSubstrCi(rawName, "colt") || HasSubstrCi(rawName, "gun") || HasSubstrCi(rawName, "weapon") ||
+	    HasSubstrCi(rawName, "knife") || HasSubstrCi(rawName, "katana")) {
+		outMatClass = 6u;
+		return;
+	}
+
+	// 5) Foliage, Palm Leaves, Bushes & Hedges (tag 9 -> authentic backlit sunlight SSS strictly on foliage!)
+	if (HasSubstrCi(rawName, "leaf") || HasSubstrCi(rawName, "leaves") || HasSubstrCi(rawName, "palm") ||
+	    HasSubstrCi(rawName, "pine") || HasSubstrCi(rawName, "bush") || HasSubstrCi(rawName, "hedge") ||
+	    HasSubstrCi(rawName, "foliage") || HasSubstrCi(rawName, "fern") || HasSubstrCi(rawName, "ivy") ||
+	    HasSubstrCi(rawName, "shrub") || HasSubstrCi(rawName, "veg_") || HasSubstrCi(rawName, "newtree") ||
+	    HasSubstrCi(rawName, "elm_") || HasSubstrCi(rawName, "cypress") || HasSubstrCi(rawName, "cedar")) {
+		outMatClass = 9u;
+		outAllowAutoNormal = false;
+		return;
+	}
+}
+
+void TagD11TextureByName(void *d3d9Tex, const char *rwName)
+{
+	if (!d3d9Tex || !rwName || !rwName[0] || !D11Texture9::s_vtbl) return;
+	__try {
+		if (*reinterpret_cast<const void *const *>(d3d9Tex) != D11Texture9::s_vtbl) return;
+		D11Texture9 *t = static_cast<D11Texture9 *>(d3d9Tex);
+		if (t->IsTexClassified()) return;
+		uint8_t cls = 0u;
+		bool allowNorm = true;
+		ClassifyRwTextureName(rwName, cls, allowNorm);
+		t->SetTexClassification(cls, allowNorm);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
 }
 
 void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
@@ -4700,9 +4908,189 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 		const float fStart = *(const float *)0x00B7C500;
 		if (fStart == fStart && fStart > 0.0f && fStart < 5000.0f) out.fogStart = fStart;
 
-		// Live CPointLights (0x00C3F0E0, stride 0x30) + CCoronas::aCoronas (0x00C3E058, 64 x 0x3C)!
-		// Exact structs verified against gtasa-pc-matching (Coronas.h / PointLights.h).
+		// Live local player / vehicle position for centering the 360 HDR dynamic cubemap probe
+		{
+			const BYTE *localPed = *reinterpret_cast<const BYTE *const *>(0x00B6F5F0);
+			if (localPed && reinterpret_cast<uintptr_t>(localPed) >= 0x00100000u && reinterpret_cast<uintptr_t>(localPed) < 0x7FFF0000u) {
+				const BYTE *pMat = *reinterpret_cast<const BYTE *const *>(localPed + 0x14u);
+				if (pMat && reinterpret_cast<uintptr_t>(pMat) >= 0x00100000u && reinterpret_cast<uintptr_t>(pMat) < 0x7FFF0000u) {
+					const float *m = reinterpret_cast<const float *>(pMat);
+					if (m[12] == m[12] && m[13] == m[13] && m[14] == m[14]) {
+						out.playerPos[0] = m[12];
+						out.playerPos[1] = m[13];
+						out.playerPos[2] = m[14];
+						out.hasPlayerPos = true;
+					}
+				}
+			}
+		}
+
+		// Live Dynamic Lights:
+		//   1) Weapon muzzle flashes (Fx_c::TriggerGunshot hook + CPedPool gunflash fallback)
+		//   2) Live CVehicle pool (dual IES headlights, brake/tail lights, rotating red/blue police sirens)
+		//   3) CPointLights (0x00C3F0E0, stride 0x30)
+		//   4) CCoronas::aCoronas (0x00C3E058, 64 x 0x3C)
 		int outCnt = 0;
+
+		if (g_cfg.trilogyEnabled && g_cfg.vehicleLights) {
+			// 1) Active weapon muzzle flash bursts (95ms hot orange-gold HDR flash on local & SA-MP remote shots!)
+			CollectGtaGunshotLights(out.camPos, out.lights, outCnt, FrameCameraParams::kMaxLights);
+
+			// 2) Live CVehicle pool (0xB74494, stride 0xA18, exact gtasa-pc-matching offsets!)
+			const BYTE *vehPool = *reinterpret_cast<const BYTE *const *>(0x00B74494);
+			const BYTE *const *miPtrs = reinterpret_cast<const BYTE *const *>(0x00A9B0C8);
+			const bool forceOff = (*(const uint8_t *)0x00C1CC18) != 0u;
+			const uint32_t gameMs = *(const uint32_t *)0x00B7CB84;
+			if (vehPool && reinterpret_cast<uintptr_t>(vehPool) >= 0x00100000u) {
+				const BYTE *objs = *reinterpret_cast<const BYTE *const *>(vehPool + 0x00u);
+				const uint8_t *bmap = *reinterpret_cast<const uint8_t *const *>(vehPool + 0x04u);
+				const int32_t sz = *reinterpret_cast<const int32_t *>(vehPool + 0x08u);
+				if (objs && bmap && sz > 0 && sz <= 4096) {
+					struct VehCand {
+						float dist2;
+						const BYTE *veh;
+					};
+					VehCand vcands[32];
+					int vcnt = 0;
+					for (int32_t i = 0; i < sz; ++i) {
+						if ((bmap[i] & 0x80u) != 0u) continue;
+						const BYTE *v = objs + (size_t)i * 0xA18u;
+						const uint8_t status = (v[0x36u] >> 3u) & 0x1Fu;
+						if (status == 5u) continue; // STATUS_WRECKED
+						const BYTE *matPtr = *reinterpret_cast<const BYTE *const *>(v + 0x14u);
+						if (!matPtr || reinterpret_cast<uintptr_t>(matPtr) < 0x00100000u) continue;
+						const float *m = reinterpret_cast<const float *>(matPtr);
+						const float dx = m[12] - out.camPos[0];
+						const float dy = m[13] - out.camPos[1];
+						const float dz = m[14] - out.camPos[2];
+						const float d2 = dx * dx + dy * dy + dz * dz;
+						if (!(d2 >= 0.0f && d2 < 95.0f * 95.0f)) continue;
+						const uint8_t vf0 = v[0x428u];
+						const uint8_t vf5 = v[0x42Du];
+						const uint8_t ovr = (v[0x4A8u] >> 3u) & 3u;
+						const bool lightsOn = !forceOff && ovr != 1u && (((vf0 & 0x40u) != 0u) || ovr == 2u);
+						const bool sirenOn = (vf5 & 0x80u) != 0u;
+						const float brake = *reinterpret_cast<const float *>(v + 0x4A0u);
+						const bool driverPresent = (*reinterpret_cast<const uintptr_t *>(v + 0x460u)) != 0u;
+						const bool braking = driverPresent && (brake > 0.05f) && ((vf0 & 0x20u) == 0u);
+						if (!lightsOn && !sirenOn && !braking) continue;
+						if (vcnt < 32) {
+							vcands[vcnt++] = { d2, v };
+						} else {
+							int worst = 0;
+							for (int k = 1; k < 32; ++k) if (vcands[k].dist2 > vcands[worst].dist2) worst = k;
+							if (d2 < vcands[worst].dist2) vcands[worst] = { d2, v };
+						}
+					}
+					// Sort nearest vehicles first (up to 10 vehicles -> headlights, brake lights, sirens!)
+					const int takeV = (vcnt < 10) ? vcnt : 10;
+					for (int k = 0; k < takeV && outCnt < FrameCameraParams::kMaxLights - 8; ++k) {
+						int best = k;
+						for (int j = k + 1; j < vcnt; ++j) if (vcands[j].dist2 < vcands[best].dist2) best = j;
+						if (best != k) std::swap(vcands[k], vcands[best]);
+
+						const BYTE *v = vcands[k].veh;
+						const float *m = *reinterpret_cast<const float *const *>(v + 0x14u);
+						const int16_t modelId = *reinterpret_cast<const int16_t *>(v + 0x22u);
+						const uint8_t vf0 = v[0x428u];
+						const uint8_t vf5 = v[0x42Du];
+						const uint8_t ovr = (v[0x4A8u] >> 3u) & 3u;
+						const bool lightsOn = !forceOff && ovr != 1u && (((vf0 & 0x40u) != 0u) || ovr == 2u);
+						const bool sirenOn = (vf5 & 0x80u) != 0u;
+						const float brake = *reinterpret_cast<const float *>(v + 0x4A0u);
+						const bool driverPresent = (*reinterpret_cast<const uintptr_t *>(v + 0x460u)) != 0u;
+						const bool braking = driverPresent && (brake > 0.05f) && ((vf0 & 0x20u) == 0u);
+						const int32_t vType = *reinterpret_cast<const int32_t *>(v + 0x594u);
+						const bool isBike = (vType == 9 || vType == 10);
+
+						// Fetch exact headlight & taillight dummy positions from CVehicleModelInfo::m_pStructure (+0x5C)
+						float hlLocal[3] = { isBike ? 0.0f : 0.72f, 2.05f, 0.05f };
+						float tlLocal[3] = { isBike ? 0.0f : 0.72f, -2.05f, 0.12f };
+						if (modelId >= 400 && modelId < 20000) {
+							const BYTE *vmi = miPtrs[modelId];
+							if (vmi && reinterpret_cast<uintptr_t>(vmi) >= 0x00100000u) {
+								const float *vs = *reinterpret_cast<const float *const *>(vmi + 0x5Cu);
+								if (vs && reinterpret_cast<uintptr_t>(vs) >= 0x00100000u) {
+									if (fabsf(vs[1]) > 0.2f && fabsf(vs[1]) < 15.0f) {
+										hlLocal[0] = fabsf(vs[0]); hlLocal[1] = vs[1]; hlLocal[2] = vs[2];
+									}
+									if (fabsf(vs[4]) > 0.2f && fabsf(vs[4]) < 15.0f) {
+										tlLocal[0] = fabsf(vs[3]); tlLocal[1] = vs[4]; tlLocal[2] = vs[5];
+									}
+								}
+							}
+						}
+						auto xform = [m](float lx, float ly, float lz, float outP[3]) {
+							outP[0] = m[0] * lx + m[4] * ly + m[8]  * lz + m[12];
+							outP[1] = m[1] * lx + m[5] * ly + m[9]  * lz + m[13];
+							outP[2] = m[2] * lx + m[6] * ly + m[10] * lz + m[14];
+						};
+
+						// Check HF_HALOGEN_LIGHTS (0x400000) in tHandlingData (+0x384 -> +0xCC handlingFlags)
+						bool halogen = false;
+						const BYTE *hand = *reinterpret_cast<const BYTE *const *>(v + 0x384u);
+						if (hand && reinterpret_cast<uintptr_t>(hand) >= 0x00100000u) {
+							const uint32_t hFlags = *reinterpret_cast<const uint32_t *>(hand + 0xCCu);
+							halogen = (hFlags & 0x00400000u) != 0u;
+						}
+
+						// Headlights: crisp dual IES spotlight beams pointing slightly down along vehicle forward!
+						if (lightsOn && outCnt + 2 <= FrameCameraParams::kMaxLights) {
+							float fx = m[4] - m[8]  * 0.14f;
+							float fy = m[5] - m[9]  * 0.14f;
+							float fz = m[6] - m[10] * 0.14f;
+							float fl = sqrtf(fx * fx + fy * fy + fz * fz);
+							if (fl > 1e-4f) { fx /= fl; fy /= fl; fz /= fl; }
+							const int sides = (isBike || hlLocal[0] < 0.15f) ? 1 : 2;
+							for (int s = 0; s < sides && outCnt < FrameCameraParams::kMaxLights; ++s) {
+								const float sx = (sides == 1) ? 0.0f : (s == 0 ? hlLocal[0] : -hlLocal[0]);
+								GtaPointLight &dst = out.lights[outCnt++];
+								xform(sx, hlLocal[1] + 0.12f, hlLocal[2], dst.pos);
+								dst.dir[0] = fx; dst.dir[1] = fy; dst.dir[2] = fz;
+								dst.radius = 34.0f;
+								dst.type   = 1.0f; // IES directional spotlight!
+								if (halogen) {
+									dst.color[0] = 0.88f; dst.color[1] = 0.95f; dst.color[2] = 1.00f;
+								} else {
+									dst.color[0] = 1.00f; dst.color[1] = 0.91f; dst.color[2] = 0.74f;
+								}
+								dst.intensity = (sides == 1) ? 1.85f : 1.45f;
+							}
+						}
+
+						// Brake & tail lights: crimson glow behind rear bumper reflecting on wet asphalt!
+						if ((braking || lightsOn) && outCnt < FrameCameraParams::kMaxLights) {
+							GtaPointLight &dst = out.lights[outCnt++];
+							xform(0.0f, tlLocal[1] - 0.18f, tlLocal[2], dst.pos);
+							dst.dir[0] = -m[4]; dst.dir[1] = -m[5]; dst.dir[2] = -m[6];
+							dst.radius = braking ? 12.0f : 7.0f;
+							dst.type   = 2.0f; // pool light (no duplicate orb)
+							dst.color[0] = 1.00f; dst.color[1] = 0.07f; dst.color[2] = 0.04f;
+							dst.intensity = braking ? 1.65f : 0.65f;
+						}
+
+						// Rotating emergency sirens (Red / Electric Blue strobes bouncing off walls & puddles!)
+						if (sirenOn && outCnt < FrameCameraParams::kMaxLights) {
+							const bool bluePhase = ((gameMs & 511u) >= 256u);
+							const float pulse = 0.65f + 0.35f * sinf((float)(gameMs & 255u) * (3.14159265f / 256.0f));
+							GtaPointLight &dst = out.lights[outCnt++];
+							xform(bluePhase ? -0.35f : 0.35f, 0.10f, 1.15f, dst.pos);
+							dst.dir[0] = 0.0f; dst.dir[1] = 0.0f; dst.dir[2] = -0.35f;
+							dst.radius = 26.0f;
+							dst.type   = 0.0f; // high-energy omni siren strobe
+							if (bluePhase) {
+								dst.color[0] = 0.06f; dst.color[1] = 0.28f; dst.color[2] = 1.00f;
+							} else {
+								dst.color[0] = 1.00f; dst.color[1] = 0.06f; dst.color[2] = 0.04f;
+							}
+							dst.intensity = 2.45f * pulse;
+						}
+					}
+				}
+			}
+		}
+
+		// 3) Live CPointLights (0x00C3F0E0, stride 0x30) + 4) CCoronas::aCoronas (0x00C3E058, 64 x 0x3C)
 		const int totalLights = *(const int *)0x00C3F0D0;
 		if (totalLights > 0 && totalLights <= 64) {
 			struct RawPointLight {

@@ -599,6 +599,8 @@ private:
 D3D11Device9 *GetActiveD3D11Device();
 void SetD11EntityMaterialTag(uint8_t tag);
 uint8_t GetD11EntityMaterialTag();
+void TagD11TextureByName(void *d3d9Tex, const char *rwName);
+void NotifyGtaGunshot(float x, float y, float z, float dx, float dy, float dz);
 void SetD3D11RawWindowFns(SetCursorPos_t setCur, GetClientRect_t getCr,
                           ScreenToClient_t stc = nullptr, ClientToScreen_t cts = nullptr);
 void SetD3D11DetourEntries(void *presentEntry, void *resetEntry, void *endSceneEntry);

@@ -34,10 +34,11 @@ cbuffer TrilogyWorldCB : register(b0) {
 	row_major float4x4 mCsmVP0;
 	row_major float4x4 mCsmVP1;
 	row_major float4x4 mCsmVP2;
-	float4 lightPosRad[32];
-	float4 lightDirType[32];
-	float4 lightColInt[32];
+	float4 lightPosRad[64];
+	float4 lightDirType[64];
+	float4 lightColInt[64];
 	float4 lightMeta;        // x = numLights, y = aoPower, z = taaEnabled, w = nightBlend
+	float4 envCubeMeta;      // x = envCubeValid (0/1), y = ssgiStrength, z = 0, w = 0
 };
 
 Texture2D<float4> g_baseHdr  : register(t0); // rgb = Pass 2A HDR, a = csmVis
@@ -499,20 +500,23 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	float3 rawSrgb = rawCol.rgb;
 	float3 colorLin = SrgbToLinear(rawSrgb);
 	float4 matEnc = g_matMask.Load(int3(pix, 0));
-	uint packedMat = (uint)(matEnc.a * 255.0f + 0.5f);
-	uint matTag = packedMat >> 5u;
-	float tagCov = (weatherParams.z > 0.5f) ? saturate((float)(packedMat & 31u) / 31.0f) : 1.0f;
+	uint packedMat = (uint)(matEnc.a * 65535.0f + 0.5f);
+	uint matTag    = packedMat >> 12u;
+	float tagCov   = (weatherParams.z > 0.5f) ? saturate((float)((packedMat >> 7u) & 31u) / 31.0f) : 1.0f;
+	float matRough = (float)(packedMat & 127u) / 127.0f;
 	float3 encN   = matEnc.rgb * 2.0f - 1.0f;
 	float  eLen2  = dot(encN, encN);
 	float3 geomN  = ReconstructNormalFromDepth(pix, relPosW);
 	float3 N      = (eLen2 > 0.15f) ? (encN * rsqrt(eLen2)) : geomN;
 	if (dot(N, V) < -0.25f) N = geomN;
 	float microRoughDelta = 0.0f;
-	float3 Nrelief = (matTag == 0u) ? EvalWorldMicroRelief(pix, relPosW, N, V, viewZ, rawSrgb, microRoughDelta) : N;
+	bool isWorldOrRoad = (matTag == 0u || matTag == 5u);
+	float3 Nrelief = (isWorldOrRoad && matRough <= 0.01f) ? EvalWorldMicroRelief(pix, relPosW, N, V, viewZ, rawSrgb, microRoughDelta) : N;
 	float3 Nshade = Nrelief;
 
 	float ssrMask = 0.0f;
-	float surfRough = (matTag == 1u) ? 0.18f : ((matTag == 4u) ? 0.10f : clamp(0.72f + microRoughDelta, 0.45f, 0.92f));
+	float defaultR = (matRough > 0.01f) ? matRough : clamp(0.72f + microRoughDelta, 0.45f, 0.92f);
+	float surfRough = (matTag == 1u) ? 0.18f : ((matTag == 4u || matTag == 7u) ? 0.10f : ((matTag == 6u) ? clamp(defaultR * 0.7f, 0.16f, 0.36f) : defaultR));
 	float rainDamp  = 1.0f - saturate(weatherParams.x * 0.90f);
 	bool  sheltered = (ssrFlags.z > 0.5f);
 
@@ -533,24 +537,26 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		lit = lerp(lit, waterCol, wBlend);
 		ssrMask = wSsr * wBlend;
 	} else {
-		// Vehicle Paint (tag 1: UE4 MSM_ClearCoat) & Vehicle Glass (tag 4: MI_Vehicle_Glass_SA_VGD) SSR masks
-		if (featureFlags2.x > 0.5f && (matTag == 1u || matTag == 4u)) {
+		// Vehicle Paint (tag 1), Vehicle Glass (tag 4) & Building Glass (tag 7) SSR + Cubemap masks
+		if (featureFlags2.x > 0.5f && (matTag == 1u || matTag == 4u || matTag == 7u)) {
 			float ndvCar = saturate(dot(N, V));
-			float underGuard = (matTag == 4u) ? smoothstep(-0.35f, 0.05f, N.z) : smoothstep(-0.55f, -0.10f, N.z);
+			float underGuard = (matTag == 4u || matTag == 7u) ? smoothstep(-0.35f, 0.05f, N.z) : smoothstep(-0.55f, -0.10f, N.z);
 			float fresCoat = (matTag == 4u)
 				? (0.045f + 0.55f * pow(1.0f - ndvCar, 4.5f))
-				: (0.055f + 0.68f * pow(1.0f - ndvCar, 4.2f));
+				: ((matTag == 7u)
+					? (0.06f + 0.64f * pow(1.0f - ndvCar, 4.2f))
+					: (0.055f + 0.68f * pow(1.0f - ndvCar, 4.2f)));
 			ssrMask = saturate(fresCoat * underGuard) * tagCov * fgCov;
 		}
 
 		// 2) Authentic Trilogy Wet Roads (MI_WetRoads_Base) & Ground Raindrop Ripples (M_RainDLSS)
-		// ZBias=6.0 horizontal mask + clean grass exclusion ONLY (streetlamp-lit asphalt gets 100% full puddles & SSR!)
+		// Exact asphalt/road tag (matTag == 5) gets full rich puddles; horizontal non-grass world (matTag == 0) gets subtle dampness!
 		[branch]
-		if (waterParams.z > 0.5f && camPosW.w < 0.5f && weatherParams.y > 0.02f && matTag == 0u && underW < 0.5f) {
+		if (waterParams.z > 0.5f && camPosW.w < 0.5f && weatherParams.y > 0.02f && isWorldOrRoad && underW < 0.5f) {
 			float upMask = pow(saturate(N.z), 6.0f);
 			if (upMask > 0.05f) {
-				bool isGrass = (rawSrgb.g > rawSrgb.r * 1.12f && rawSrgb.g > rawSrgb.b * 1.15f);
-				float roadMask = isGrass ? 0.0f : 1.0f;
+				bool isGrass = (matTag != 5u) && (rawSrgb.g > rawSrgb.r * 1.12f && rawSrgb.g > rawSrgb.b * 1.15f);
+				float roadMask = (matTag == 5u) ? 1.0f : (isGrass ? 0.0f : 0.72f);
 				// Trilogy MI_WetRoads_Base DepthScale = 8e-5 cm^-1 = 0.008 m^-1 distance fade (zero far shimmer!)
 				float distFade = exp(-distW * 0.008f);
 				float wetAmt = weatherParams.y * upMask * fgCov;

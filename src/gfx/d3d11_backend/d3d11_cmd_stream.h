@@ -259,6 +259,7 @@ struct PayUploadBuffer {
 struct PayUploadTex2D {
 	ID3D11Texture2D          *tex;
 	ID3D11ShaderResourceView *srv;
+	D11Texture9              *ownerTex;
 	uint32_t                  subres;
 	uint32_t                  x, y, w, h;
 	uint32_t                  rowPitch;
@@ -318,7 +319,7 @@ struct PayStretchRect {
 struct PaySetRS      { uint32_t state; DWORD val; };
 struct PaySetTSS     { uint32_t stage; uint32_t type; DWORD val; };
 struct PaySetSampler { uint32_t sampler; uint32_t type; DWORD val; };
-struct PaySetTexture { uint32_t stage; ID3D11Texture2D *tex; ID3D11ShaderResourceView *srv; };
+struct PaySetTexture { uint32_t stage; ID3D11Texture2D *tex; ID3D11ShaderResourceView *srv; D11Texture9 *texObj; };
 struct PaySetTransform { uint32_t slot; float m[16]; }; // 0=View,1=Proj,2..5=Tex0..3,6=World
 struct PaySetMaterial  { D3DMATERIAL9 mat; };
 struct PaySetLight     { uint32_t idx; D3DLIGHT9 light; };
@@ -393,14 +394,18 @@ struct CsmCameraInput {
 	float viewMat[16]    = {};
 	float viewProj[16]   = {};
 	float sunDirWorld[3] = {};
-	float skyBot[3]      = {};
+	float skyTop[3]      = { 0.35f, 0.55f, 0.85f };
+	float skyBot[3]      = { 0.65f, 0.78f, 0.92f };
+	float probePos[3]    = {}; // Live 360 HDR cubemap probe center (player/car world pos)
 	float rain           = 0.0f;
 	float wind           = 0.0f;
 	float timeSec        = 0.0f;
+	float clockHours     = 12.0f;
 	float fogStart       = 10.0f;
 	float farZ           = 1000.0f;
 	float planarGroundZ  = 0.0f;
 	bool  planarEnabled  = false;
+	bool  envCubeEnabled = false;
 	bool  hasViewProj    = false;
 	bool  inInterior     = false;
 	bool  frontEnd       = false; // true on ESC pause/main menu (skip MSAA/16xAF/CSM!)
@@ -430,6 +435,8 @@ struct ExecuteResult {
 	ID3D11ShaderResourceView *planarSrv = nullptr;
 	float planarGroundZ     = 0.0f;
 	bool  planarValid       = false;
+	ID3D11ShaderResourceView *envCubeSrv = nullptr;
+	bool  envCubeValid      = false;
 };
 
 // D3D11 Render-Thread Executor: Two-Phase CB1-Ring + Front-to-Back Opaque/Cutout Sorting + Auto GPU Instancing +
@@ -619,6 +626,7 @@ private:
 		ID3D11SamplerState       *smp[4] = {};
 		ID3D11ShaderResourceView *srv[4] = {};
 		ID3D11Texture2D          *srvTex[4] = {};
+		ID3D11ShaderResourceView *normRoughSrv = nullptr;
 
 		ID3D11Buffer            *vb0 = nullptr;
 		UINT                     vbStride = 0;
@@ -759,6 +767,11 @@ private:
 	void ReleasePlanarTargets();
 	void RenderPlanarReflection(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1,
 	                            const CsmCameraInput &cam, ExecuteResult &outRes);
+	bool EnsureEnvCubeTargets();
+	void ReleaseEnvCubeTargets();
+	void RenderEnvCubemapFace(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1,
+	                          const CsmCameraInput &cam, ExecuteResult &outRes);
+	void GeneratePendingAutoNormals(ID3D11DeviceContext *ctx);
 
 	ID3D11Device *m_dev = nullptr;
 	bool          m_hasCbOffsetting = false;
@@ -939,6 +952,7 @@ private:
 	DWORD        m_ss[16][16] = {};
 	ID3D11Texture2D          *m_texRes[16] = {};
 	ID3D11ShaderResourceView *m_texSrv[16] = {};
+	D11Texture9              *m_texObj[16] = {};
 	float        m_matView[16] = {};
 	float        m_matProj[16] = {};
 	float        m_matWorld[16] = {};
@@ -1022,6 +1036,7 @@ private:
 	uint32_t m_curFfpPsBoundMask = 0xFFFFFFFFu;
 	uint32_t m_curFfpPsActiveStages = 0;
 	uint32_t m_curFfpPsProjMask = 0;
+	bool     m_curFfpPsHasAutoNorm = false;
 	uint32_t m_curFfpTtfPack = 0;
 	CbSlice  m_curCustomVsFSlice;
 	CbSlice  m_curCustomVsISlice;
@@ -1080,6 +1095,7 @@ private:
 	ExecuteResult            *m_execResPtr = nullptr;
 	bool                      m_csmRecording = false;
 	bool                      m_planarRecording = false;
+	bool                      m_envCubeRecording = false;
 	bool                      m_worldRecActive = false;
 	int                       m_csmSlot = -1;
 	std::vector<CsmDrawItem>  m_csmDraws;
@@ -1102,6 +1118,31 @@ private:
 	UINT                      m_planarW = 0;
 	UINT                      m_planarH = 0;
 	std::vector<uint8_t>      m_planarDrawCbStaging;
+
+	// Render-Thread Live 360 Dynamic HDR Cubemap (1 face/frame amortized, 128x128 RGBA16F 8-mip TextureCube)
+	static constexpr UINT     kEnvCubeSize = 128u;
+	ID3D11VertexShader       *m_envCubeSkyVS = nullptr;
+	ID3D11PixelShader        *m_envCubeSkyPS = nullptr;
+	ID3D11VertexShader       *m_envCubeWorldVS = nullptr;
+	ID3D11PixelShader        *m_envCubeWorldPS = nullptr;
+	ID3D11RasterizerState    *m_envCubeRast = nullptr;
+	ID3D11Buffer             *m_envCubeFrameCB = nullptr;
+	ID3D11Buffer             *m_envCubeDrawCB = nullptr;
+	ID3D11Texture2D          *m_envCubeTex = nullptr;
+	ID3D11RenderTargetView   *m_envCubeFaceRtv[6] = {};
+	ID3D11ShaderResourceView *m_envCubeSrv = nullptr;
+	ID3D11Texture2D          *m_envCubeDepthTex = nullptr;
+	ID3D11DepthStencilView   *m_envCubeDsv = nullptr;
+	UINT                      m_envCubeFace = 0;
+	bool                      m_envCubeWarmed = false;
+	float                     m_envCubeLastPos[3] = {};
+	std::vector<uint8_t>      m_envCubeDrawCbStaging;
+
+	// Render-Thread GPU Auto-Generated Normal + Roughness + Cavity Map Compute Pipeline
+	ID3D11ComputeShader      *m_genPbrCS = nullptr;
+	ID3D11Buffer             *m_genPbrCB = nullptr;
+	ID3D11SamplerState       *m_genPbrSmp = nullptr;
+	std::vector<D11Texture9 *> m_pendingNormGen;
 };
 
 } // namespace d11

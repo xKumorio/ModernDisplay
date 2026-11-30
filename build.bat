@@ -44,8 +44,16 @@ if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x
 "%MD_FXC%" /nologo /WX /O3 /T vs_5_0 /E vs_csm_inst /Vn kTrilogyCsmInstVS /Fh build\obj\trilogy_csm_inst_vs_bc.h src\gfx\shaders\trilogy_csm.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_csm_cutout /Vn kTrilogyCsmCutoutPS /Fh build\obj\trilogy_csm_cutout_ps_bc.h src\gfx\shaders\trilogy_csm.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_msaa_resolve /Vn kTrilogyMsaaResolvePS /Fh build\obj\trilogy_msaa_resolve_ps_bc.h src\gfx\shaders\trilogy_csm.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_gen_normal_rough /Vn kTrilogyGenPbrCS /Fh build\obj\trilogy_gen_pbr_cs_bc.h src\gfx\shaders\trilogy_gen_pbr.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T vs_5_0 /E vs_envcube_sky /Vn kTrilogyEnvCubeSkyVS /Fh build\obj\trilogy_envcube_sky_vs_bc.h src\gfx\shaders\trilogy_envcube.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_envcube_sky /Vn kTrilogyEnvCubeSkyPS /Fh build\obj\trilogy_envcube_sky_ps_bc.h src\gfx\shaders\trilogy_envcube.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T vs_5_0 /E vs_envcube_world /Vn kTrilogyEnvCubeWorldVS /Fh build\obj\trilogy_envcube_world_vs_bc.h src\gfx\shaders\trilogy_envcube.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_envcube_world /Vn kTrilogyEnvCubeWorldPS /Fh build\obj\trilogy_envcube_world_ps_bc.h src\gfx\shaders\trilogy_envcube.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_trilogy_base /Vn kTrilogyWorldCS /Fh build\obj\trilogy_world_cs_bc.h src\gfx\shaders\trilogy_world.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_trilogy_fx /Vn kTrilogyFxCS /Fh build\obj\trilogy_fx_cs_bc.h src\gfx\shaders\trilogy_fx.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_ssgi_trace /Vn kTrilogySsgiTraceCS /Fh build\obj\trilogy_ssgi_trace_cs_bc.h src\gfx\shaders\trilogy_ssgi.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_ssgi_temporal /Vn kTrilogySsgiTemporalCS /Fh build\obj\trilogy_ssgi_temporal_cs_bc.h src\gfx\shaders\trilogy_ssgi.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_ssgi_composite /Vn kTrilogySsgiCompositeCS /Fh build\obj\trilogy_ssgi_composite_cs_bc.h src\gfx\shaders\trilogy_ssgi.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_ssr_trace /Vn kTrilogySsrTraceCS /Fh build\obj\trilogy_ssr_trace_cs_bc.h src\gfx\shaders\trilogy_ssr.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_ssr_temporal /Vn kTrilogySsrTemporalCS /Fh build\obj\trilogy_ssr_temporal_cs_bc.h src\gfx\shaders\trilogy_ssr.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_ssr_composite /Vn kTrilogySsrCompositeCS /Fh build\obj\trilogy_ssr_composite_cs_bc.h src\gfx\shaders\trilogy_ssr.hlsl || exit /b 1

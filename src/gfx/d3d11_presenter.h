@@ -26,7 +26,7 @@ struct GtaPointLight {
 };
 
 struct FrameCameraParams {
-	static constexpr int kMaxLights = 32;
+	static constexpr int kMaxLights = 64;
 
 	float nearZ         = 0.9f;
 	float farZ          = 1000.0f;
@@ -38,6 +38,7 @@ struct FrameCameraParams {
 	float viewProj[16]       = {};
 	float invViewProjRel[16] = {}; // Camera-relative inv(V_rot * P) in double -> ZERO float32 cancellation stripes!
 	float camPos[3]          = {};
+	float playerPos[3]       = {}; // Live local player/vehicle world position for 360 HDR cubemap probe!
 	float sunDir[3]          = { 0.3f, 0.5f, 0.8f };
 	float skyTop[3]          = { 0.35f, 0.55f, 0.85f };
 	float skyBot[3]          = { 0.65f, 0.78f, 0.92f };
@@ -57,6 +58,7 @@ struct FrameCameraParams {
 	GtaPointLight lights[kMaxLights] = {};
 	bool  hasViewProj        = false;
 	bool  hasInvViewProjRel  = false;
+	bool  hasPlayerPos       = false;
 	bool  customWeather      = false; // True when SA-MP weather ID >= 23 (use live CColourSet sky/fog)
 	bool  inInterior         = false;
 	bool  sheltered          = false; // GTA:SA CCullZones::CamNoRain() (roofs, bridges, tunnels, overpasses)

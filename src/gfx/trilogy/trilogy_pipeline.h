@@ -46,6 +46,9 @@ private:
 	// Compute & pixel shaders
 	ID3D11ComputeShader    *m_csWorld          = nullptr;
 	ID3D11ComputeShader    *m_csFx             = nullptr;
+	ID3D11ComputeShader    *m_csSsgiTrace      = nullptr;
+	ID3D11ComputeShader    *m_csSsgiTemporal   = nullptr;
+	ID3D11ComputeShader    *m_csSsgiComposite  = nullptr;
 	ID3D11ComputeShader    *m_csSsrTrace       = nullptr;
 	ID3D11ComputeShader    *m_csSsrTemporal    = nullptr;
 	ID3D11ComputeShader    *m_csSsrComposite   = nullptr;
@@ -59,6 +62,7 @@ private:
 
 	// Constant buffers & fixed pipeline states
 	ID3D11Buffer           *m_cbWorld          = nullptr;
+	ID3D11Buffer           *m_cbSsgi           = nullptr;
 	ID3D11Buffer           *m_cbSsr            = nullptr;
 	ID3D11Buffer           *m_cbPost           = nullptr;
 	ID3D11SamplerState     *m_smpPoint         = nullptr;
@@ -75,6 +79,8 @@ private:
 	ID3D11ShaderResourceView *m_neutralMatSrv  = nullptr;
 	ID3D11Texture2D          *m_dummyCsmTex    = nullptr;
 	ID3D11ShaderResourceView *m_dummyCsmSrv    = nullptr;
+	ID3D11Texture2D          *m_dummyCubeTex   = nullptr;
+	ID3D11ShaderResourceView *m_dummyCubeSrv   = nullptr;
 
 	// Resolution-dependent HDR targets (lazily allocated when trilogy=1)
 	UINT m_w = 0, m_h = 0;
@@ -91,6 +97,14 @@ private:
 	ID3D11Texture2D           *m_taaTex[2]     = {};
 	ID3D11ShaderResourceView  *m_taaSrv[2]     = {};
 	ID3D11UnorderedAccessView *m_taaUav[2]     = {};
+
+	// Half-res Temporal SSGI indirect color bounce ping-pong
+	ID3D11Texture2D           *m_ssgiRawTex     = nullptr;
+	ID3D11ShaderResourceView  *m_ssgiRawSrv     = nullptr;
+	ID3D11UnorderedAccessView *m_ssgiRawUav     = nullptr;
+	ID3D11Texture2D           *m_ssgiHistTex[2] = {};
+	ID3D11ShaderResourceView  *m_ssgiHistSrv[2] = {};
+	ID3D11UnorderedAccessView *m_ssgiHistUav[2] = {};
 
 	// Half-res SSR trace & temporal history ping-pong
 	ID3D11Texture2D           *m_ssrRawTex     = nullptr;
@@ -113,10 +127,12 @@ private:
 
 	int      m_taaIdx    = 0;
 	int      m_ssrIdx    = 0;
+	int      m_ssgiIdx   = 0;
 	uint32_t m_frameIdx  = 0;
 	bool     m_hasPrevVP = false;
-	bool     m_ssrWasEnabled = false;
-	bool     m_taaWasEnabled = false;
+	bool     m_ssrWasEnabled  = false;
+	bool     m_ssgiWasEnabled = false;
+	bool     m_taaWasEnabled  = false;
 	float    m_prevVP[16] = {};
 	float    m_prevCamPos[3] = {};
 };

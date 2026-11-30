@@ -617,6 +617,16 @@ void ConfigLoad()
 			g_cfg.foliageSss = parseBool(val);
 		} else if (_stricmp(key, "weather_fx") == 0) {
 			g_cfg.weatherFx = parseBool(val);
+		} else if (_stricmp(key, "env_cubemap") == 0) {
+			g_cfg.envCubemap = parseBool(val);
+		} else if (_stricmp(key, "auto_normals") == 0) {
+			g_cfg.autoNormals = parseBool(val);
+		} else if (_stricmp(key, "ssgi") == 0) {
+			g_cfg.ssgiEnabled = parseBool(val);
+		} else if (_stricmp(key, "ssgi_strength") == 0) {
+			g_cfg.ssgiStrength = clampF((float)atof(val), 0.0f, 1.5f);
+		} else if (_stricmp(key, "vehicle_lights") == 0) {
+			g_cfg.vehicleLights = parseBool(val);
 		}
 	}
 	fclose(f);

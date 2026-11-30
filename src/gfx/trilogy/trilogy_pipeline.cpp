@@ -9,6 +9,9 @@
 #include "blit_vs_bc.h"
 #include "trilogy_world_cs_bc.h"
 #include "trilogy_fx_cs_bc.h"
+#include "trilogy_ssgi_trace_cs_bc.h"
+#include "trilogy_ssgi_temporal_cs_bc.h"
+#include "trilogy_ssgi_composite_cs_bc.h"
 #include "trilogy_ssr_trace_cs_bc.h"
 #include "trilogy_ssr_temporal_cs_bc.h"
 #include "trilogy_ssr_composite_cs_bc.h"
@@ -170,10 +173,22 @@ struct alignas(16) TrilogyWorldCBData {
 	float mInvViewProj[16];
 	float mViewProj[16];
 	float mCsmVP[3][16];
-	float lightPosRad[32][4];
-	float lightDirType[32][4];
-	float lightColInt[32][4];
+	float lightPosRad[64][4];
+	float lightDirType[64][4];
+	float lightColInt[64][4];
 	float lightMeta[4];
+	float envCubeMeta[4];
+};
+
+struct alignas(16) TrilogySsgiCBData {
+	float fullSizeInv[4];
+	float halfSizeInv[4];
+	float camPosW[4];
+	float ssgiParams[4];
+	float projInfo[4];
+	float mViewProj[16];
+	float mInvViewProj[16];
+	float mReproj[16];
 };
 
 struct alignas(16) TrilogySsrCBData {
@@ -189,6 +204,7 @@ struct alignas(16) TrilogySsrCBData {
 	float mViewProj[16];
 	float mInvViewProj[16];
 	float mReproj[16];
+	float envCubeParams[4];
 };
 
 struct alignas(16) TrilogyPostCBData {
@@ -217,18 +233,21 @@ bool TrilogyPipeline::Init(ID3D11Device *dev)
 		return false;
 	}
 
-	if (FAILED(dev->CreateComputeShader(kTrilogyWorldCS,        sizeof(kTrilogyWorldCS),        nullptr, &m_csWorld)) ||
-	    FAILED(dev->CreateComputeShader(kTrilogyFxCS,           sizeof(kTrilogyFxCS),           nullptr, &m_csFx)) ||
-	    FAILED(dev->CreateComputeShader(kTrilogySsrTraceCS,     sizeof(kTrilogySsrTraceCS),     nullptr, &m_csSsrTrace)) ||
-	    FAILED(dev->CreateComputeShader(kTrilogySsrTemporalCS,  sizeof(kTrilogySsrTemporalCS),  nullptr, &m_csSsrTemporal)) ||
-	    FAILED(dev->CreateComputeShader(kTrilogySsrCompositeCS, sizeof(kTrilogySsrCompositeCS), nullptr, &m_csSsrComposite)) ||
-	    FAILED(dev->CreateComputeShader(kTrilogyTaaCS,          sizeof(kTrilogyTaaCS),          nullptr, &m_csTaa)) ||
-	    FAILED(dev->CreateComputeShader(kTrilogyBloomPreCS,     sizeof(kTrilogyBloomPreCS),     nullptr, &m_csBloomPrefilter)) ||
-	    FAILED(dev->CreateComputeShader(kTrilogyBloomDownCS,    sizeof(kTrilogyBloomDownCS),    nullptr, &m_csBloomDown)) ||
-	    FAILED(dev->CreateComputeShader(kTrilogyBloomUpCS,      sizeof(kTrilogyBloomUpCS),      nullptr, &m_csBloomUp)) ||
-	    FAILED(dev->CreateComputeShader(kTrilogyTonemapCS,      sizeof(kTrilogyTonemapCS),      nullptr, &m_csTonemap)) ||
-	    FAILED(dev->CreateVertexShader(kBlitVS,                 sizeof(kBlitVS),                nullptr, &m_vsFullscreen)) ||
-	    FAILED(dev->CreatePixelShader(kTrilogyEdgeAaPS,         sizeof(kTrilogyEdgeAaPS),       nullptr, &m_psEdgeAa))) {
+	if (FAILED(dev->CreateComputeShader(kTrilogyWorldCS,         sizeof(kTrilogyWorldCS),         nullptr, &m_csWorld)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyFxCS,            sizeof(kTrilogyFxCS),            nullptr, &m_csFx)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogySsgiTraceCS,     sizeof(kTrilogySsgiTraceCS),     nullptr, &m_csSsgiTrace)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogySsgiTemporalCS,  sizeof(kTrilogySsgiTemporalCS),  nullptr, &m_csSsgiTemporal)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogySsgiCompositeCS, sizeof(kTrilogySsgiCompositeCS), nullptr, &m_csSsgiComposite)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogySsrTraceCS,      sizeof(kTrilogySsrTraceCS),      nullptr, &m_csSsrTrace)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogySsrTemporalCS,   sizeof(kTrilogySsrTemporalCS),   nullptr, &m_csSsrTemporal)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogySsrCompositeCS,  sizeof(kTrilogySsrCompositeCS),  nullptr, &m_csSsrComposite)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyTaaCS,           sizeof(kTrilogyTaaCS),           nullptr, &m_csTaa)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyBloomPreCS,      sizeof(kTrilogyBloomPreCS),      nullptr, &m_csBloomPrefilter)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyBloomDownCS,     sizeof(kTrilogyBloomDownCS),     nullptr, &m_csBloomDown)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyBloomUpCS,       sizeof(kTrilogyBloomUpCS),       nullptr, &m_csBloomUp)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyTonemapCS,       sizeof(kTrilogyTonemapCS),       nullptr, &m_csTonemap)) ||
+	    FAILED(dev->CreateVertexShader(kBlitVS,                  sizeof(kBlitVS),                 nullptr, &m_vsFullscreen)) ||
+	    FAILED(dev->CreatePixelShader(kTrilogyEdgeAaPS,          sizeof(kTrilogyEdgeAaPS),        nullptr, &m_psEdgeAa))) {
 		Shutdown();
 		return false;
 	}
@@ -242,6 +261,7 @@ bool TrilogyPipeline::Init(ID3D11Device *dev)
 		return SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &out));
 	};
 	if (!makeCB(sizeof(TrilogyWorldCBData), m_cbWorld) ||
+	    !makeCB(sizeof(TrilogySsgiCBData),  m_cbSsgi) ||
 	    !makeCB(sizeof(TrilogySsrCBData),   m_cbSsr) ||
 	    !makeCB(sizeof(TrilogyPostCBData),  m_cbPost)) {
 		Shutdown();
@@ -327,8 +347,33 @@ bool TrilogyPipeline::Init(ID3D11Device *dev)
 			return false;
 		}
 	}
+	// 1x1x6 dummy HDR TextureCube fallback (used when envCubemap=0 or interior)
+	{
+		float zero4[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = td.Height = td.MipLevels = td.SampleDesc.Count = 1;
+		td.ArraySize = 6;
+		td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+		td.Usage = D3D11_USAGE_IMMUTABLE;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+		D3D11_SUBRESOURCE_DATA init[6] = {
+			{ zero4, 16, 0 }, { zero4, 16, 0 }, { zero4, 16, 0 },
+			{ zero4, 16, 0 }, { zero4, 16, 0 }, { zero4, 16, 0 }
+		};
+		D3D11_SHADER_RESOURCE_VIEW_DESC svd = {};
+		svd.Format = td.Format;
+		svd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+		svd.TextureCube.MostDetailedMip = 0;
+		svd.TextureCube.MipLevels = 1;
+		if (FAILED(dev->CreateTexture2D(&td, init, &m_dummyCubeTex)) ||
+		    FAILED(dev->CreateShaderResourceView(m_dummyCubeTex, &svd, &m_dummyCubeSrv))) {
+			Shutdown();
+			return false;
+		}
+	}
 
-	Log("TrilogyPipeline: Full GTA:SA Definitive Edition D3D11 pipeline ready (23 weathers, 3-CSM, GTAO, SSR, TAA, 5-mip Bloom, UE4 ACES)");
+	Log("TrilogyPipeline: Next-Gen D3D11 pipeline ready (Live 360 HDR Cubemap, GPU Auto-Normals, 10-Mat PBR, 64 DynLights, SSGI, 3-CSM, GTAO, SSR)");
 	return true;
 }
 
@@ -336,11 +381,13 @@ void TrilogyPipeline::ReleaseTargets()
 {
 	SafeRel(m_colorCopySrv); SafeRel(m_colorCopyTex);
 	for (int i = 0; i < 2; ++i) {
-		SafeRel(m_hdrUav[i]);     SafeRel(m_hdrSrv[i]);     SafeRel(m_hdrTex[i]);
-		SafeRel(m_taaUav[i]);     SafeRel(m_taaSrv[i]);     SafeRel(m_taaTex[i]);
-		SafeRel(m_ssrHistUav[i]); SafeRel(m_ssrHistSrv[i]); SafeRel(m_ssrHistTex[i]);
+		SafeRel(m_hdrUav[i]);      SafeRel(m_hdrSrv[i]);      SafeRel(m_hdrTex[i]);
+		SafeRel(m_taaUav[i]);      SafeRel(m_taaSrv[i]);      SafeRel(m_taaTex[i]);
+		SafeRel(m_ssgiHistUav[i]); SafeRel(m_ssgiHistSrv[i]); SafeRel(m_ssgiHistTex[i]);
+		SafeRel(m_ssrHistUav[i]);  SafeRel(m_ssrHistSrv[i]);  SafeRel(m_ssrHistTex[i]);
 	}
-	SafeRel(m_ssrRawUav); SafeRel(m_ssrRawSrv); SafeRel(m_ssrRawTex);
+	SafeRel(m_ssgiRawUav); SafeRel(m_ssgiRawSrv); SafeRel(m_ssgiRawTex);
+	SafeRel(m_ssrRawUav);  SafeRel(m_ssrRawSrv);  SafeRel(m_ssrRawTex);
 	for (int m = 0; m < kBloomMips; ++m) {
 		SafeRel(m_bloomDownUav[m]); SafeRel(m_bloomDownSrv[m]); SafeRel(m_bloomDownTex[m]);
 		SafeRel(m_bloomUpUav[m]);   SafeRel(m_bloomUpSrv[m]);   SafeRel(m_bloomUpTex[m]);
@@ -349,6 +396,7 @@ void TrilogyPipeline::ReleaseTargets()
 	m_w = m_h = m_halfW = m_halfH = 0;
 	m_hasPrevVP = false;
 	m_ssrWasEnabled = false;
+	m_ssgiWasEnabled = false;
 	m_taaWasEnabled = false;
 }
 
@@ -356,6 +404,7 @@ void TrilogyPipeline::Shutdown()
 {
 	ReleaseTargets();
 	m_ao.Shutdown();
+	SafeRel(m_dummyCubeSrv);  SafeRel(m_dummyCubeTex);
 	SafeRel(m_dummyCsmSrv);   SafeRel(m_dummyCsmTex);
 	SafeRel(m_neutralMatSrv); SafeRel(m_neutralMatTex);
 	SafeRel(m_whiteSrv);      SafeRel(m_whiteTex);
@@ -367,6 +416,7 @@ void TrilogyPipeline::Shutdown()
 	SafeRel(m_smpPoint);
 	SafeRel(m_cbPost);
 	SafeRel(m_cbSsr);
+	SafeRel(m_cbSsgi);
 	SafeRel(m_cbWorld);
 	SafeRel(m_psEdgeAa);
 	SafeRel(m_vsFullscreen);
@@ -378,6 +428,9 @@ void TrilogyPipeline::Shutdown()
 	SafeRel(m_csSsrComposite);
 	SafeRel(m_csSsrTemporal);
 	SafeRel(m_csSsrTrace);
+	SafeRel(m_csSsgiComposite);
+	SafeRel(m_csSsgiTemporal);
+	SafeRel(m_csSsgiTrace);
 	SafeRel(m_csFx);
 	SafeRel(m_csWorld);
 	m_dev = nullptr;
@@ -426,12 +479,14 @@ bool TrilogyPipeline::EnsureSize(UINT w, UINT h)
 	for (int i = 0; i < 2; ++i) {
 		if (!makeHdr(w, h, m_hdrTex[i], m_hdrSrv[i], m_hdrUav[i]) ||
 		    !makeHdr(w, h, m_taaTex[i], m_taaSrv[i], m_taaUav[i]) ||
-		    !makeHdr(hw, hh, m_ssrHistTex[i], m_ssrHistSrv[i], m_ssrHistUav[i])) {
+		    !makeHdr(hw, hh, m_ssgiHistTex[i], m_ssgiHistSrv[i], m_ssgiHistUav[i]) ||
+		    !makeHdr(hw, hh, m_ssrHistTex[i],  m_ssrHistSrv[i],  m_ssrHistUav[i])) {
 			ReleaseTargets();
 			return false;
 		}
 	}
-	if (!makeHdr(hw, hh, m_ssrRawTex, m_ssrRawSrv, m_ssrRawUav)) {
+	if (!makeHdr(hw, hh, m_ssgiRawTex, m_ssgiRawSrv, m_ssgiRawUav) ||
+	    !makeHdr(hw, hh, m_ssrRawTex,  m_ssrRawSrv,  m_ssrRawUav)) {
 		ReleaseTargets();
 		return false;
 	}
@@ -804,27 +859,35 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		wcb.lightColInt[i][0]  = L.color[0]; wcb.lightColInt[i][1]  = L.color[1]; wcb.lightColInt[i][2]  = L.color[2]; wcb.lightColInt[i][3]  = L.intensity;
 	}
 
+	const bool envCubeOk = execRes.envCubeValid && execRes.envCubeSrv != nullptr && g_cfg.envCubemap && !cam.inInterior;
+	wcb.envCubeMeta[0] = envCubeOk ? 1.0f : 0.0f;
+	wcb.envCubeMeta[1] = g_cfg.ssgiEnabled ? g_cfg.ssgiStrength : 0.0f;
+	wcb.envCubeMeta[2] = 0.0f;
+	wcb.envCubeMeta[3] = 0.0f;
+
 	ID3D11SamplerState *smps[3] = { m_smpPoint, m_smpLinear, m_smpCmp };
-	ID3D11ShaderResourceView  *nullSrvs[6] = {};
+	ID3D11ShaderResourceView  *nullSrvs[7] = {};
 	ID3D11UnorderedAccessView *nullUavs[1] = {};
+	ID3D11ShaderResourceView *cubeSrv = envCubeOk ? execRes.envCubeSrv : m_dummyCubeSrv;
 
 	WriteCB(ctx, m_cbWorld, wcb);
 	ctx->CSSetSamplers(0, 3, smps);
 	ctx->CSSetConstantBuffers(0, 1, &m_cbWorld);
 	ctx->CSSetShader(m_csWorld, nullptr, 0);
-	ID3D11ShaderResourceView *worldSrvs[6] = {
+	ID3D11ShaderResourceView *worldSrvs[7] = {
 		m_colorCopySrv,
 		depthDirectSrv,
 		linDepthSrv,
 		matMaskSrv ? matMaskSrv : m_neutralMatSrv,
 		aoSrv ? aoSrv : m_whiteSrv,
-		csmOk ? execRes.csmSrv : m_dummyCsmSrv
+		csmOk ? execRes.csmSrv : m_dummyCsmSrv,
+		cubeSrv
 	};
-	ctx->CSSetShaderResources(0, 6, worldSrvs);
+	ctx->CSSetShaderResources(0, 7, worldSrvs);
 	ctx->CSSetUnorderedAccessViews(0, 1, &m_hdrUav[0], nullptr);
 	ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
 	ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-	ctx->CSSetShaderResources(0, 6, nullSrvs);
+	ctx->CSSetShaderResources(0, 7, nullSrvs);
 
 	// ---- Pass 2B: Water, Wet Roads/Ripples, Dynamic Lights/Coronas, Height Fog, Light Shafts & Rain ----
 	ctx->CSSetShader(m_csFx, nullptr, 0);
@@ -841,9 +904,76 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
 	ctx->CSSetShaderResources(0, 5, nullSrvs);
 
-	ID3D11ShaderResourceView *curHdrSrv = m_hdrSrv[1];
+	int curHdrIdx = 1;
+	ID3D11ShaderResourceView *curHdrSrv = m_hdrSrv[curHdrIdx];
 
-	// ---- Pass 3: Half-Res Temporal SSR (only when ssr=1 and not in AO debug) ----
+	// ---- Pass 2C: Half-Res Temporal SSGI Indirect Color Bounce (sunlit facades, bricks, LV neon, headlights & sirens!) ----
+	const bool runSsgi = g_cfg.ssgiEnabled && g_cfg.ssgiStrength > 0.01f && !g_cfg.aoDebug && hasInvVP &&
+	                     m_csSsgiTrace && m_csSsgiTemporal && m_csSsgiComposite && m_ssgiRawUav;
+	const bool canSsgiReproj = canReproj && m_ssgiWasEnabled;
+	m_ssgiWasEnabled = runSsgi;
+	if (runSsgi) {
+		TrilogySsgiCBData gcb = {};
+		gcb.fullSizeInv[0] = (float)w;              gcb.fullSizeInv[1] = (float)h;
+		gcb.fullSizeInv[2] = 1.0f / (float)w;       gcb.fullSizeInv[3] = 1.0f / (float)h;
+		gcb.halfSizeInv[0] = (float)m_halfW;        gcb.halfSizeInv[1] = (float)m_halfH;
+		gcb.halfSizeInv[2] = 1.0f / (float)m_halfW; gcb.halfSizeInv[3] = 1.0f / (float)m_halfH;
+		gcb.camPosW[0]     = cam.camPos[0]; gcb.camPosW[1] = cam.camPos[1]; gcb.camPosW[2] = cam.camPos[2]; gcb.camPosW[3] = cam.farZ;
+		gcb.ssgiParams[0]  = canSsgiReproj ? 1.0f : 0.0f;
+		gcb.ssgiParams[1]  = g_cfg.ssgiStrength;
+		gcb.ssgiParams[2]  = (float)(m_frameIdx & 255u);
+		gcb.ssgiParams[3]  = nightClock;
+		gcb.projInfo[0]    = cam.projA;
+		gcb.projInfo[1]    = cam.projB;
+		gcb.projInfo[2]    = cam.nearZ;
+		gcb.projInfo[3]    = cam.farZ;
+		memcpy(gcb.mViewProj,    cam.viewProj, 64);
+		memcpy(gcb.mInvViewProj, invCurVPRel,  64);
+		memcpy(gcb.mReproj,      reprojMat,    64);
+		WriteCB(ctx, m_cbSsgi, gcb);
+		ctx->CSSetConstantBuffers(0, 1, &m_cbSsgi);
+
+		// 2C-1: Half-res 4-ray hemisphere bounce trace
+		ID3D11ShaderResourceView *giTraceSrvs[6] = {
+			curHdrSrv, m_colorCopySrv, depthDirectSrv, linDepthSrv, matMaskSrv ? matMaskSrv : m_neutralMatSrv, prevDepthSrv
+		};
+		ctx->CSSetShader(m_csSsgiTrace, nullptr, 0);
+		ctx->CSSetShaderResources(0, 6, giTraceSrvs);
+		ctx->CSSetUnorderedAccessViews(0, 1, &m_ssgiRawUav, nullptr);
+		ctx->Dispatch((m_halfW + 7u) / 8u, (m_halfH + 7u) / 8u, 1u);
+		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+		ctx->CSSetShaderResources(0, 6, nullSrvs);
+
+		// 2C-2: Spatial-temporal bilateral denoise
+		const int prevGi = m_ssgiIdx;
+		const int curGi  = m_ssgiIdx ^ 1;
+		ID3D11ShaderResourceView *giTempSrvs[6] = {
+			m_ssgiRawSrv, m_ssgiHistSrv[prevGi], depthDirectSrv, linDepthSrv, matMaskSrv ? matMaskSrv : m_neutralMatSrv, prevDepthSrv
+		};
+		ctx->CSSetShader(m_csSsgiTemporal, nullptr, 0);
+		ctx->CSSetShaderResources(0, 6, giTempSrvs);
+		ctx->CSSetUnorderedAccessViews(0, 1, &m_ssgiHistUav[curGi], nullptr);
+		ctx->Dispatch((m_halfW + 7u) / 8u, (m_halfH + 7u) / 8u, 1u);
+		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+		ctx->CSSetShaderResources(0, 6, nullSrvs);
+		m_ssgiIdx = curGi;
+
+		// 2C-3: Full-res bilateral upsample & additive color bounce into alternate HDR buffer (preserves .a = ssrMask!)
+		const int nextHdrIdx = curHdrIdx ^ 1;
+		ID3D11ShaderResourceView *giCompSrvs[5] = {
+			curHdrSrv, m_ssgiHistSrv[curGi], depthDirectSrv, linDepthSrv, matMaskSrv ? matMaskSrv : m_neutralMatSrv
+		};
+		ctx->CSSetShader(m_csSsgiComposite, nullptr, 0);
+		ctx->CSSetShaderResources(0, 5, giCompSrvs);
+		ctx->CSSetUnorderedAccessViews(0, 1, &m_hdrUav[nextHdrIdx], nullptr);
+		ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+		ctx->CSSetShaderResources(0, 5, nullSrvs);
+		curHdrIdx = nextHdrIdx;
+		curHdrSrv = m_hdrSrv[curHdrIdx];
+	}
+
+	// ---- Pass 3: Half-Res Temporal SSR + Live 360 HDR Cubemap Composite ----
 	const bool runSsr = g_cfg.ssrEnabled && !g_cfg.aoDebug && hasInvVP;
 	const bool canSsrReproj = canReproj && m_ssrWasEnabled;
 	m_ssrWasEnabled = runSsr;
@@ -871,12 +1001,13 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		memcpy(scb.mViewProj,    cam.viewProj, 64);
 		memcpy(scb.mInvViewProj, invCurVPRel,  64);
 		memcpy(scb.mReproj,      reprojMat,    64);
+		scb.envCubeParams[0] = envCubeOk ? 1.0f : 0.0f;
 		WriteCB(ctx, m_cbSsr, scb);
 		ctx->CSSetConstantBuffers(0, 1, &m_cbSsr);
 
-		// 3A: Half-res raymarch (reads Pass 2B m_hdrSrv[1])
+		// 3A: Half-res raymarch (reads curHdrSrv with GI already composited!)
 		ID3D11ShaderResourceView *traceSrvs[6] = {
-			m_hdrSrv[1], nullptr, depthDirectSrv, linDepthSrv, matMaskSrv ? matMaskSrv : m_neutralMatSrv, prevDepthSrv
+			curHdrSrv, nullptr, depthDirectSrv, linDepthSrv, matMaskSrv ? matMaskSrv : m_neutralMatSrv, prevDepthSrv
 		};
 		ctx->CSSetShader(m_csSsrTrace, nullptr, 0);
 		ctx->CSSetShaderResources(0, 6, traceSrvs);
@@ -899,17 +1030,19 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		ctx->CSSetShaderResources(0, 6, nullSrvs);
 		m_ssrIdx = curSsr;
 
-		// 3C: Depth-aware bilateral composite of half-res SSR + Horizon-Aware City Env Capture cleanly into m_hdrTex[0]
-		ID3D11ShaderResourceView *compSrvs[5] = {
-			m_hdrSrv[1], m_ssrHistSrv[curSsr], depthDirectSrv, linDepthSrv, matMaskSrv ? matMaskSrv : m_neutralMatSrv
+		// 3C: 3x3 Gaussian Bilateral SSR + Live 360 HDR Cubemap composite into alternate HDR buffer
+		const int nextHdrIdx = curHdrIdx ^ 1;
+		ID3D11ShaderResourceView *compSrvs[7] = {
+			curHdrSrv, m_ssrHistSrv[curSsr], depthDirectSrv, linDepthSrv, matMaskSrv ? matMaskSrv : m_neutralMatSrv, nullptr, cubeSrv
 		};
 		ctx->CSSetShader(m_csSsrComposite, nullptr, 0);
-		ctx->CSSetShaderResources(0, 5, compSrvs);
-		ctx->CSSetUnorderedAccessViews(0, 1, &m_hdrUav[0], nullptr);
+		ctx->CSSetShaderResources(0, 7, compSrvs);
+		ctx->CSSetUnorderedAccessViews(0, 1, &m_hdrUav[nextHdrIdx], nullptr);
 		ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
 		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-		ctx->CSSetShaderResources(0, 5, nullSrvs);
-		curHdrSrv = m_hdrSrv[0];
+		ctx->CSSetShaderResources(0, 7, nullSrvs);
+		curHdrIdx = nextHdrIdx;
+		curHdrSrv = m_hdrSrv[curHdrIdx];
 	}
 
 	// ---- Pass 4: Optional UE4 TAA (ONLY when taa=1; zero camera-only ghosting when taa=0 + 4x MSAA + FXAA Q39!) ----

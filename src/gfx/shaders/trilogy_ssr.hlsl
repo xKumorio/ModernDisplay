@@ -15,14 +15,16 @@ cbuffer TrilogySsrCB : register(b0) {
 	row_major float4x4 mViewProj;
 	row_major float4x4 mInvViewProj;
 	row_major float4x4 mReproj; // invCurVP * prevVP
+	float4 envCubeParams;       // x = envCubeValid (0/1), y = 0, z = 0, w = 0
 };
 
-Texture2D<float4> g_tex0       : register(t0); // trace: hdrIn | temporal: ssrRaw | composite: hdrBase
-Texture2D<float4> g_tex1       : register(t1); // temporal: ssrPrev | composite: ssrFinal
-Texture2D<float>  g_hwDepth    : register(t2);
-Texture2D<float>  g_linDepth   : register(t3);
-Texture2D<float4> g_matMask    : register(t4);
-Texture2D<float>  g_prevDepth  : register(t5);
+Texture2D<float4>   g_tex0       : register(t0); // trace: hdrIn | temporal: ssrRaw | composite: hdrBase
+Texture2D<float4>   g_tex1       : register(t1); // temporal: ssrPrev | composite: ssrFinal
+Texture2D<float>    g_hwDepth    : register(t2);
+Texture2D<float>    g_linDepth   : register(t3);
+Texture2D<float4>   g_matMask    : register(t4);
+Texture2D<float>    g_prevDepth  : register(t5);
+TextureCube<float4> g_envCube    : register(t6); // Live 360 Dynamic HDR Cubemap!
 
 SamplerState g_smpPoint  : register(s0);
 SamplerState g_smpLinear : register(s1);
@@ -387,7 +389,7 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 	if (mask > 0.02f) {
 		float centerZ = g_linDepth.Load(int3(dtid.xy, 0));
 		float4 centerMat = g_matMask.Load(int3(dtid.xy, 0));
-		uint centerTag = ((uint)(centerMat.a * 255.0f + 0.5f)) >> 5u;
+		uint centerTag = ((uint)(centerMat.a * 65535.0f + 0.5f)) >> 12u;
 
 		float2 halfCoord = uv * halfSizeInv.xy - 0.5f;
 		int2 maxH = int2((int)halfSizeInv.x - 1, (int)halfSizeInv.y - 1);
@@ -395,8 +397,8 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		float4 ssrSum = float4(0.0f, 0.0f, 0.0f, 0.0f);
 		float  wSum   = 0.0f;
 		float  invSigma = 1.0f / max(centerZ * 0.05f, 0.20f);
-		if (centerTag == 1u || centerTag == 4u) {
-			// 3x3 Gaussian Depth + Material-Aware Bilateral Upsample on automotive paint & glass:
+		if (centerTag == 1u || centerTag == 4u || centerTag == 7u) {
+			// 3x3 Gaussian Depth + Material-Aware Bilateral Upsample on automotive paint, car glass & building windows:
 			// melts away half-res SSR stippling & staircase silhouettes while preserving razor-sharp panel edges!
 			int2 centerH = int2(floor(halfCoord + 0.5f));
 			[unroll]
@@ -410,7 +412,7 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 					float hz = g_linDepth.SampleLevel(g_smpPoint, huv, 1);
 					float dw = exp(-abs(hz - centerZ) * invSigma);
 					int2 fullSample = clamp(hp * 2, int2(0, 0), int2((int)w - 1, (int)h - 1));
-					uint sTag = ((uint)(g_matMask.Load(int3(fullSample, 0)).a * 255.0f + 0.5f)) >> 5u;
+					uint sTag = ((uint)(g_matMask.Load(int3(fullSample, 0)).a * 65535.0f + 0.5f)) >> 12u;
 					float mw = (sTag == centerTag) ? 1.0f : 0.04f;
 					float wt = gw * dw * mw + 1e-5f;
 					ssrSum += g_tex1.Load(int3(hp, 0)) * wt;
@@ -430,7 +432,7 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 					float bw = (dx == 0 ? (1.0f - fracH.x) : fracH.x) * (dy == 0 ? (1.0f - fracH.y) : fracH.y);
 					float dw = exp(-abs(hz - centerZ) * invSigma);
 					int2 fullSample = clamp(hp * 2, int2(0, 0), int2((int)w - 1, (int)h - 1));
-					uint sTag = ((uint)(g_matMask.Load(int3(fullSample, 0)).a * 255.0f + 0.5f)) >> 5u;
+					uint sTag = ((uint)(g_matMask.Load(int3(fullSample, 0)).a * 65535.0f + 0.5f)) >> 12u;
 					float mw = (sTag == centerTag) ? 1.0f : 0.08f;
 					float wt = bw * dw * mw + 1e-4f;
 					ssrSum += g_tex1.Load(int3(hp, 0)) * wt;
@@ -443,7 +445,7 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		float3 envCol = hdr.rgb * 0.6f;
 		float3 broadEnv = hdr.rgb * 0.6f;
 		float ndotv = 0.5f;
-		if (ssrParams.y < 0.5f && (conf < 0.99f || centerTag == 1u)) {
+		if (ssrParams.y < 0.5f && (conf < 0.99f || centerTag == 1u || centerTag == 7u)) {
 			float hwD = g_hwDepth.Load(int3(dtid.xy, 0));
 			float3 relPosW = ReconstructRelWorldPos(uv, hwD);
 			float3 encN = centerMat.rgb * 2.0f - 1.0f;
@@ -451,7 +453,17 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 			float3 V = normalize(-relPosW);
 			if (dot(N, V) < -0.25f) N = -N;
 			ndotv = saturate(dot(N, V));
-			EvalCityEnvDual(reflect(-V, N), N, envCol, broadEnv);
+			float3 R = reflect(-V, N);
+			EvalCityEnvDual(R, N, envCol, broadEnv);
+			// Blend Live 360 Dynamic HDR Cubemap (real buildings, palm trees, streetlamps & neon even behind camera!)
+			if (envCubeParams.x > 0.5f) {
+				float mipSharp = (centerTag == 4u || centerTag == 7u) ? 0.55f : ((centerTag == 1u) ? 0.95f : 1.40f);
+				float3 liveSharp = g_envCube.SampleLevel(g_smpLinear, float3(R.x, R.z, R.y), mipSharp).rgb;
+				float3 bDir = normalize(lerp(R, N, 0.35f));
+				float3 liveBroad = g_envCube.SampleLevel(g_smpLinear, float3(bDir.x, bDir.z, bDir.y), 4.2f).rgb;
+				envCol   = lerp(envCol,   liveSharp, 0.80f);
+				broadEnv = lerp(broadEnv, liveBroad, 0.78f);
+			}
 		} else if (ssrParams.y < 0.5f) {
 			envCol = skyReflCol.rgb;
 			broadEnv = skyReflCol.rgb;
@@ -460,18 +472,15 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		float3 finalRefl = lerp(envCol, hitCol, conf);
 		if (centerTag == 1u) {
 			// Authentic UE4 M_Vehicle_Paint (MSM_ClearCoat):
-			// Layer 1: Metallic flake basecoat IBL (gives rich colored curved reflections even head-on; black stays obsidian!)
 			float pLuma = dot(hdr.rgb, float3(0.2126f, 0.7152f, 0.0722f));
 			float f0Scale = lerp(2.1f, 0.72f, saturate(pLuma * 2.4f));
 			float3 metalF0 = saturate(hdr.rgb * f0Scale);
 			float3 metalFres = lerp(metalF0, saturate(metalF0 * 1.25f + 0.02f * saturate(pLuma * 15.0f)), pow(1.0f - ndotv, 3.0f));
 			float3 bodyCol = hdr.rgb * 0.80f + broadEnv * metalFres * 0.85f;
-			// Layer 2: Dielectric ClearCoat (FULL Fresnel mask — NO double *0.55 attenuation!)
 			float coatAmt = saturate(mask);
 			hdr.rgb = bodyCol * (1.0f - coatAmt * 0.72f) + finalRefl * coatAmt;
-		} else if (centerTag == 4u) {
-			// Translucent Automotive Glass (MI_Vehicle_Glass_SA_VGD):
-			// Driver ped behind window stays 95% clear head-on, while curved sky/SSR sheen glides across the glass!
+		} else if (centerTag == 4u || centerTag == 7u) {
+			// Translucent Automotive Glass (tag 4) & Architectural Building Windows (tag 7):
 			float fGlass = saturate(mask);
 			hdr.rgb = hdr.rgb * (1.0f - fGlass * 0.50f) + finalRefl * fGlass;
 		} else {

@@ -228,6 +228,34 @@ public:
 	uint32_t                  m_lastRetainFrame = 0;
 	inline static const void *s_vtbl = nullptr;
 
+	// Per-texture engine PBR classification (cached once from RwTexture->name; 0xFF = unclassified)
+	// Values: 0=world_default, 5=asphalt, 6=metal_weapon, 7=building_glass, 8=emissive_neon, 9=foliage
+	uint8_t                   TexMatClass() const { return m_texMatClass; }
+	bool                      IsTexClassified() const { return m_texMatClass != 0xFFu; }
+	bool                      AllowAutoNormal() const { return m_allowAutoNormal; }
+	void                      SetTexClassification(uint8_t matClass, bool allowAutoNormal) {
+		m_texMatClass = matClass;
+		m_allowAutoNormal = allowAutoNormal;
+		if (!allowAutoNormal && m_normGenState == 0u) m_normGenState = 2u;
+	}
+
+	// Render-thread-owned GPU auto-generated tangent-space normal + roughness + cavity map
+	uint8_t                   NormGenState() const { return m_normGenState; }
+	void                      SetNormGenState(uint8_t st) { m_normGenState = st; }
+	ID3D11ShaderResourceView *NormRoughSrv() const { return m_normRoughSrv; }
+	void                      SetNormRoughRes(ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv) {
+		if (m_normRoughSrv) m_normRoughSrv->Release();
+		if (m_normRoughTex) m_normRoughTex->Release();
+		m_normRoughTex = tex;
+		m_normRoughSrv = srv;
+		m_normGenState = (srv != nullptr) ? 1u : 2u;
+	}
+	void                      InvalidateNormRough() {
+		if (m_normRoughSrv) { m_normRoughSrv->Release(); m_normRoughSrv = nullptr; }
+		if (m_normRoughTex) { m_normRoughTex->Release(); m_normRoughTex = nullptr; }
+		m_normGenState = m_allowAutoNormal ? 0u : 2u;
+	}
+
 private:
 	D3D11Device9             *m_dev;
 	DualRefCount              m_refs;
@@ -238,8 +266,13 @@ private:
 	FormatInfo                m_fi;
 	bool                      m_autogenMips;
 	bool                      m_poolable = false;
+	uint8_t                   m_texMatClass = 0xFFu;
+	bool                      m_allowAutoNormal = true;
+	uint8_t                   m_normGenState = 0u; // 0=pending, 1=ready, 2=skip
 	ID3D11Texture2D          *m_tex = nullptr;
 	ID3D11ShaderResourceView *m_srv = nullptr;
+	ID3D11Texture2D          *m_normRoughTex = nullptr;
+	ID3D11ShaderResourceView *m_normRoughSrv = nullptr;
 	std::vector<D11Surface9 *> m_surfaces;
 };
 

@@ -20,6 +20,11 @@
 #include "trilogy_csm_inst_vs_bc.h"
 #include "trilogy_csm_cutout_ps_bc.h"
 #include "trilogy_msaa_resolve_ps_bc.h"
+#include "trilogy_gen_pbr_cs_bc.h"
+#include "trilogy_envcube_sky_vs_bc.h"
+#include "trilogy_envcube_sky_ps_bc.h"
+#include "trilogy_envcube_world_vs_bc.h"
+#include "trilogy_envcube_world_ps_bc.h"
 
 #include <algorithm>
 #include <intrin.h>
@@ -664,6 +669,32 @@ bool D3D11Executor::Init(ID3D11Device *dev)
 		}
 	}
 
+	// Live 360 Dynamic HDR Cubemap resources (1 face/frame amortized, 128x128 RGBA16F)
+	{
+		dev->CreateVertexShader(kTrilogyEnvCubeSkyVS, sizeof(kTrilogyEnvCubeSkyVS), nullptr, &m_envCubeSkyVS);
+		dev->CreatePixelShader(kTrilogyEnvCubeSkyPS, sizeof(kTrilogyEnvCubeSkyPS), nullptr, &m_envCubeSkyPS);
+		dev->CreateVertexShader(kTrilogyEnvCubeWorldVS, sizeof(kTrilogyEnvCubeWorldVS), nullptr, &m_envCubeWorldVS);
+		dev->CreatePixelShader(kTrilogyEnvCubeWorldPS, sizeof(kTrilogyEnvCubeWorldPS), nullptr, &m_envCubeWorldPS);
+		D3D11_RASTERIZER_DESC erd = {};
+		erd.FillMode = D3D11_FILL_SOLID;
+		erd.CullMode = D3D11_CULL_NONE;
+		erd.DepthClipEnable = TRUE;
+		dev->CreateRasterizerState(&erd, &m_envCubeRast);
+		makeDynCB(256u, m_envCubeFrameCB);
+		makeDynCB(m_hasCbOffsetting ? (kCsmDrawCbMax * 256u) : 256u, m_envCubeDrawCB);
+	}
+
+	// 1-Time GPU Auto Normal + Roughness + Cavity Map Compute Pipeline
+	{
+		dev->CreateComputeShader(kTrilogyGenPbrCS, sizeof(kTrilogyGenPbrCS), nullptr, &m_genPbrCS);
+		makeDynCB(16u, m_genPbrCB);
+		D3D11_SAMPLER_DESC sd = {};
+		sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+		sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+		sd.MaxLOD = D3D11_FLOAT32_MAX;
+		dev->CreateSamplerState(&sd, &m_genPbrSmp);
+	}
+
 	// Pre-reserve CPU staging containers to avoid runtime allocations
 	m_cbStaging.reserve(1024u * 1024u);
 	m_vbStaging.reserve(512u * 1024u);
@@ -769,10 +800,12 @@ void D3D11Executor::ClearBoundResources()
 	for (int i = 0; i < 16; ++i) {
 		SafeRel(m_texRes[i]);
 		SafeRel(m_texSrv[i]);
+		SafePrivRelObj(m_texObj[i]);
 		SafeRel(m_streams[i].vb);
 		m_streams[i].offset = 0;
 		m_streams[i].stride = 0;
 	}
+	m_pendingNormGen.clear();
 	SafePrivRelObj(m_ibObj);
 	SafeRel(m_ib);
 	m_ibCpu = nullptr;
@@ -796,6 +829,18 @@ void D3D11Executor::Shutdown()
 	m_rastCache.clear();
 	m_samplerCache.clear();
 	m_layoutCache.clear();
+
+	ReleaseEnvCubeTargets();
+	SafeRel(m_envCubeDrawCB);
+	SafeRel(m_envCubeFrameCB);
+	SafeRel(m_envCubeRast);
+	SafeRel(m_envCubeWorldPS);
+	SafeRel(m_envCubeWorldVS);
+	SafeRel(m_envCubeSkyPS);
+	SafeRel(m_envCubeSkyVS);
+	SafeRel(m_genPbrSmp);
+	SafeRel(m_genPbrCB);
+	SafeRel(m_genPbrCS);
 
 	ReleasePlanarTargets();
 	SafeRel(m_planarDrawCB);
@@ -1887,16 +1932,23 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 	}
 
 	uint32_t f = alphaFunc | (boundMask << 16);
+	m_curFfpPsHasAutoNorm = false;
 	if (!m_sawSnapshot) {
-		// In GTA:SA, custom VS + FFP PS is exclusively skinned meshes (peds/actors, even when drawn inside CVehicle::Render).
-		// Inside CVehicle::Render (baseTag == 1), CustomCarEnvMapPipeline sets SPECULARENABLE or Stage 1 EnvMap ONLY on
-		// glossy body paint/chrome/glass — leaving rubber tires, wheel wells & matte grilles as tag 0 (matte)!
-		// Building glass (MI_ATOMIC_CODEGLASS/ARTISTGLASS) sets bit 3 (0x08) to keep tag 1 glossy reflection.
+		// Exact GTA:SA + RwTexture->name + RenderWeaponCB 10-material PBR classification:
+		//   0=world, 1=car_paint, 2=ped, 3=water, 4=car_glass, 5=asphalt, 6=metal_weapon,
+		//   7=building_glass, 8=emissive_neon, 9=foliage
 		const uint8_t baseTag = m_matTag & 3u;
 		uint8_t effTag = baseTag;
 		bool cleanCarFfp = false;
+		D11Texture9 *t0 = m_texObj[0];
+		const uint8_t texCls = (t0 && t0->IsTexClassified()) ? t0->TexMatClass() : 0u;
 		if (m_vs != nullptr) {
 			effTag = 2u;
+		} else if ((m_matTag & 0x10u) != 0u) {
+			// CVisibilityPlugins::RenderWeaponCB (held Deagle/M4/AK/Shotgun & pickups!)
+			effTag = (texCls == 8u) ? 8u : 6u;
+		} else if (baseTag == 3u) {
+			effTag = 3u;
 		} else if (baseTag == 1u && (m_matTag & 8u) == 0u) {
 			const DWORD tf = m_rs[D3DRS_TEXTUREFACTOR];
 			const uint32_t tfMax = (std::max)({ (tf >> 16) & 0xFFu, (tf >> 8) & 0xFFu, tf & 0xFFu });
@@ -1904,11 +1956,6 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 			const bool blendEn = (m_rs[D3DRS_ALPHABLENDENABLE] != 0);
 			const bool additiveBlend = blendEn && (m_rs[D3DRS_DESTBLEND] == D3DBLEND_ONE);
 			const bool zWrite = (m_rs[D3DRS_ZWRITEENABLE] != 0);
-			// Exact GTA:SA CCustomCarEnvMapPipeline::CustomPipeRenderCB classification:
-			// - Rubber tires, seats & wheel wells have passMask==0 -> Stage1 DISABLE & SPECULARENABLE==FALSE!
-			// - Stock car paint (e.g. jester.dff refl=0.08, spec=0.30) has Stage1 MULTIPLYADD (tfMax>=8)
-			//   or BLENDFACTORALPHA (EnvMap2) or SPECULARENABLE with Power>=10 & Specular>=0.12.
-			// - Translucent vehicle windshields/windows (blendEn && Diffuse.a < 0.99 && zWrite) get tag 4 (car_glass)!
 			const bool hasSpec = (m_rs[D3DRS_SPECULARENABLE] != 0) && (m_mat.Power >= 10.0f) && (specMax >= 0.12f);
 			const DWORD stg1Op = m_tss[1][D3DTSS_COLOROP];
 			const bool hasEnv1 = (stg1Op == D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u) && (tfMax >= 8u);
@@ -1918,14 +1965,37 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 			if (isCarGlass) {
 				effTag = 4u;
 				if (g_cfg.trilogyEnabled && g_cfg.carPbr) cleanCarFfp = true;
+			} else if (texCls == 8u) {
+				effTag = 8u; // Vehicle headlight/taillight emissive lenses
 			} else if (!isGlossyCar) {
 				effTag = 0u;
 			} else if (g_cfg.trilogyEnabled && g_cfg.carPbr && (!blendEn || zWrite)) {
 				cleanCarFfp = true;
 			}
+		} else if (baseTag == 1u && (m_matTag & 8u) != 0u) {
+			effTag = 7u; // CBaseModelInfo MI_ATOMIC_CODEGLASS / ARTISTGLASS -> building glass
+		} else if ((m_matTag & 4u) != 0u) {
+			effTag = 9u; // CBaseModelInfo MI_ATOMIC_TREE / PALMTREE -> exact foliage
+		} else if (texCls != 0u) {
+			effTag = texCls; // RwTexture->name: 5=asphalt, 6=metal, 7=building_glass, 8=emissive_neon, 9=foliage
 		}
 		f |= (1u << 23) | ((uint32_t)(effTag & 0xFu) << 24);
 		if (cleanCarFfp) f |= (1u << 13);
+
+		// GPU Auto-Generated Normal + Roughness + Cavity Map (world/asphalt/metal/weapons, 0 texture packs!)
+		if (g_cfg.trilogyEnabled && g_cfg.autoNormals && (boundMask & 1u) != 0u &&
+		    (effTag == 0u || effTag == 5u || effTag == 6u) && t0 != nullptr && t0->AllowAutoNormal()) {
+			if (t0->NormGenState() == 1u && t0->NormRoughSrv() != nullptr) {
+				f |= (1u << 14);
+				m_curFfpPsHasAutoNorm = true;
+			} else if (t0->NormGenState() == 0u && m_pendingNormGen.size() < 4u &&
+			           t0->Width() >= 32u && t0->Height() >= 32u && t0->Width() <= 2048u && t0->Height() <= 2048u &&
+			           (t0->Usage() & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC)) == 0u) {
+				bool seen = false;
+				for (D11Texture9 *q : m_pendingNormGen) if (q == t0) { seen = true; break; }
+				if (!seen) m_pendingNormGen.push_back(t0);
+			}
+		}
 	}
 	if (m_rs[D3DRS_SPECULARENABLE]) f |= (1u << 8);
 	if (m_rs[D3DRS_FOGENABLE]) {
@@ -2121,6 +2191,11 @@ void D3D11Executor::CaptureDrawState(DrawStatePacket &pkt, bool isUpDraw)
 		pkt.smp[s] = ResolveSampler(s);
 		ResolveSrvHazard(s, pkt.srv[s], pkt.srvTex[s]);
 	}
+	if (m_ps == nullptr && m_curFfpPsHasAutoNorm && m_texObj[0] && m_texObj[0]->NormRoughSrv()) {
+		pkt.srv[8] = m_texObj[0]->NormRoughSrv();
+		pkt.srvTex[8] = nullptr;
+		pkt.srvMask |= (1u << 8);
+	}
 
 	if (!isUpDraw) {
 		const UINT maxStream = m_vdecl ? m_vdecl->MaxStreamCount() : 1u;
@@ -2203,6 +2278,7 @@ bool D3D11Executor::TryAppendOpaque3D(const PayDrawIndexed &p, ID3D11DeviceConte
 		item.smp[s] = ResolveSampler(s);
 		ResolveSrvHazard(s, item.srv[s], item.srvTex[s]);
 	}
+	item.normRoughSrv = (m_curFfpPsHasAutoNorm && m_texObj[0]) ? m_texObj[0]->NormRoughSrv() : nullptr;
 
 	item.vb0 = m_streams[0].vb;
 	item.vbStride = m_streams[0].stride;
@@ -2256,6 +2332,7 @@ bool D3D11Executor::TryAppendOpaque3D(const PayDrawIndexed &p, ID3D11DeviceConte
 			if (s > 0) matK = HashMix(matK, (uint64_t)(uintptr_t)item.srv[s]);
 		}
 	}
+	matK = HashMix(matK, (uint64_t)(uintptr_t)item.normRoughSrv);
 	item.matKey = matK;
 
 	if (m_profActive) {
@@ -2374,6 +2451,11 @@ void D3D11Executor::FlushOpaqueRun(ID3D11DeviceContext *ctx, ID3D11DeviceContext
 				pkt.srv[s] = first.srv[s];
 				pkt.srvTex[s] = first.srvTex[s];
 			}
+		}
+		if (first.normRoughSrv) {
+			pkt.srv[8] = first.normRoughSrv;
+			pkt.srvTex[8] = nullptr;
+			pkt.srvMask |= (1u << 8);
 		}
 		pkt.streamCount = 1;
 		pkt.vbs[0] = first.vb0;
@@ -3533,6 +3615,7 @@ void D3D11Executor::FlushChunk(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *c
 				ctx->UpdateSubresource(p.tex, p.subres, &box, arena + p.arenaOff, p.rowPitch, 0);
 			}
 			if (p.genMips && p.srv) ctx->GenerateMips(p.srv);
+			if (p.ownerTex && p.subres == 0u) p.ownerTex->InvalidateNormRough();
 			break;
 		}
 		case ReplayKind::GenerateMips:
@@ -3597,6 +3680,10 @@ void D3D11Executor::FlushChunk(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *c
 					if (m_csmRecording && m_execCsmCam && m_execResPtr) {
 						RenderCsmShadowMaps(ctx, ctx1, *m_execCsmCam, *m_execResPtr);
 						m_csmRecording = false;
+					}
+					if (m_envCubeRecording && m_execCsmCam && m_execResPtr) {
+						RenderEnvCubemapFace(ctx, ctx1, *m_execCsmCam, *m_execResPtr);
+						m_envCubeRecording = false;
 					}
 					ExecuteResult snapRes = m_execResPtr ? *m_execResPtr : ExecuteResult{};
 					snapRes.jitterActive = m_execJitterActive;
@@ -4277,6 +4364,416 @@ void D3D11Executor::RenderPlanarReflection(ID3D11DeviceContext *ctx, ID3D11Devic
 }
 
 // ============================================================================
+// Live 360 Dynamic HDR Cubemap (1 Face/Frame Amortized, 128x128 RGBA16F 8-Mip)
+// & 1-Time GPU Auto-Generated Tangent-Space Normal + Roughness Maps
+// ============================================================================
+
+void D3D11Executor::ReleaseEnvCubeTargets()
+{
+	for (int f = 0; f < 6; ++f) SafeRel(m_envCubeFaceRtv[f]);
+	SafeRel(m_envCubeSrv);
+	SafeRel(m_envCubeTex);
+	SafeRel(m_envCubeDsv);
+	SafeRel(m_envCubeDepthTex);
+	m_envCubeWarmed = false;
+}
+
+bool D3D11Executor::EnsureEnvCubeTargets()
+{
+	if (m_envCubeTex && m_envCubeSrv && m_envCubeDsv && m_envCubeFaceRtv[0])
+		return true;
+	ReleaseEnvCubeTargets();
+	if (!m_dev) return false;
+
+	D3D11_TEXTURE2D_DESC ctd = {};
+	ctd.Width = kEnvCubeSize;
+	ctd.Height = kEnvCubeSize;
+	ctd.MipLevels = 0; // full 8-mip chain for hardware prefiltered Metallic Basecoat IBL!
+	ctd.ArraySize = 6;
+	ctd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	ctd.SampleDesc.Count = 1;
+	ctd.Usage = D3D11_USAGE_DEFAULT;
+	ctd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+	ctd.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_GENERATE_MIPS;
+	if (FAILED(m_dev->CreateTexture2D(&ctd, nullptr, &m_envCubeTex)) || !m_envCubeTex) {
+		ReleaseEnvCubeTargets();
+		return false;
+	}
+
+	for (UINT f = 0; f < 6u; ++f) {
+		D3D11_RENDER_TARGET_VIEW_DESC rvd = {};
+		rvd.Format = ctd.Format;
+		rvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+		rvd.Texture2DArray.MipSlice = 0;
+		rvd.Texture2DArray.FirstArraySlice = f;
+		rvd.Texture2DArray.ArraySize = 1;
+		if (FAILED(m_dev->CreateRenderTargetView(m_envCubeTex, &rvd, &m_envCubeFaceRtv[f])) || !m_envCubeFaceRtv[f]) {
+			ReleaseEnvCubeTargets();
+			return false;
+		}
+	}
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC svd = {};
+	svd.Format = ctd.Format;
+	svd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+	svd.TextureCube.MostDetailedMip = 0;
+	svd.TextureCube.MipLevels = (UINT)-1;
+	if (FAILED(m_dev->CreateShaderResourceView(m_envCubeTex, &svd, &m_envCubeSrv)) || !m_envCubeSrv) {
+		ReleaseEnvCubeTargets();
+		return false;
+	}
+
+	D3D11_TEXTURE2D_DESC dtd = {};
+	dtd.Width = kEnvCubeSize;
+	dtd.Height = kEnvCubeSize;
+	dtd.MipLevels = 1;
+	dtd.ArraySize = 1;
+	dtd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+	dtd.SampleDesc.Count = 1;
+	dtd.Usage = D3D11_USAGE_DEFAULT;
+	dtd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+	if (FAILED(m_dev->CreateTexture2D(&dtd, nullptr, &m_envCubeDepthTex)) || !m_envCubeDepthTex ||
+	    FAILED(m_dev->CreateDepthStencilView(m_envCubeDepthTex, nullptr, &m_envCubeDsv)) || !m_envCubeDsv) {
+		ReleaseEnvCubeTargets();
+		return false;
+	}
+
+	m_envCubeWarmed = false;
+	return true;
+}
+
+void D3D11Executor::RenderEnvCubemapFace(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1,
+                                         const CsmCameraInput &cam, ExecuteResult &outRes)
+{
+	if (!m_envCubeSkyVS || !m_envCubeSkyPS || !m_envCubeWorldVS || !m_envCubeWorldPS ||
+	    !m_envCubeFrameCB || !m_envCubeDrawCB || !m_envCubeRast || !m_csmWorldSrv)
+		return;
+	if (!EnsureEnvCubeTargets()) return;
+
+	// Upload world matrix StructuredBuffer if CSM didn't already upload it this frame
+	if (!outRes.csmValid && !m_csmWorlds.empty() && m_csmWorldBuf) {
+		D3D11_MAPPED_SUBRESOURCE ms = {};
+		if (SUCCEEDED(ctx->Map(m_csmWorldBuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+			memcpy(ms.pData, m_csmWorlds.data(), m_csmWorlds.size() * sizeof(float));
+			ctx->Unmap(m_csmWorldBuf, 0);
+		}
+	}
+
+	const UINT nDraws = (UINT)m_csmDraws.size();
+	const UINT drawLimit = (nDraws < kCsmDrawCbMax) ? nDraws : kCsmDrawCbMax;
+	if (m_hasCbOffsetting && ctx1 && drawLimit > 0u) {
+		const size_t bytes = (size_t)drawLimit * 256u;
+		if (m_envCubeDrawCbStaging.size() < bytes) m_envCubeDrawCbStaging.resize(bytes);
+		memset(m_envCubeDrawCbStaging.data(), 0, bytes);
+		for (UINT i = 0; i < drawLimit; ++i) {
+			const CsmDrawItem &d = m_csmDraws[i];
+			uint8_t *base = m_envCubeDrawCbStaging.data() + (size_t)i * 256u;
+			uint32_t info[4] = { d.baseWorld, d.alphaRefBits, d.planarFlags, 0u };
+			memcpy(base +  0u, info,      16u);
+			memcpy(base + 16u, d.matDiff, 16u);
+			memcpy(base + 32u, d.matEmis, 16u);
+			memcpy(base + 48u, d.matAmb,  16u);
+		}
+		D3D11_MAPPED_SUBRESOURCE ms = {};
+		if (SUCCEEDED(ctx->Map(m_envCubeDrawCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+			memcpy(ms.pData, m_envCubeDrawCbStaging.data(), bytes);
+			ctx->Unmap(m_envCubeDrawCB, 0);
+		}
+	}
+
+	// Render all 6 faces on first frame or after teleport (>40m), then 1 face/frame amortized (<0.15ms)!
+	const float pdx = cam.probePos[0] - m_envCubeLastPos[0];
+	const float pdy = cam.probePos[1] - m_envCubeLastPos[1];
+	const float pdz = cam.probePos[2] - m_envCubeLastPos[2];
+	const bool needAll6 = (!m_envCubeWarmed) || (pdx * pdx + pdy * pdy + pdz * pdz > 1600.0f);
+	const UINT faceCount = needAll6 ? 6u : 1u;
+	m_envCubeLastPos[0] = cam.probePos[0];
+	m_envCubeLastPos[1] = cam.probePos[1];
+	m_envCubeLastPos[2] = cam.probePos[2];
+
+	// Exact verified GTA Z-up -> D3D11 Y-up TextureCube face bases (matches SampleLevel(float3(R.x, R.z, R.y))):
+	// Each row: { right(3), up(3), look(3) } in GTA Z-up world coordinates
+	static const float kFaceBasis[6][9] = {
+		{  0.0f, -1.0f,  0.0f,   0.0f,  0.0f,  1.0f,   1.0f,  0.0f,  0.0f }, // +X (cube +cx = +gx)
+		{  0.0f,  1.0f,  0.0f,   0.0f,  0.0f,  1.0f,  -1.0f,  0.0f,  0.0f }, // -X (cube -cx = -gx)
+		{  1.0f,  0.0f,  0.0f,   0.0f, -1.0f,  0.0f,   0.0f,  0.0f,  1.0f }, // +Y (cube +cy = +gz sky!)
+		{  1.0f,  0.0f,  0.0f,   0.0f,  1.0f,  0.0f,   0.0f,  0.0f, -1.0f }, // -Y (cube -cy = -gz ground!)
+		{  1.0f,  0.0f,  0.0f,   0.0f,  0.0f,  1.0f,   0.0f,  1.0f,  0.0f }, // +Z (cube +cz = +gy)
+		{ -1.0f,  0.0f,  0.0f,   0.0f,  0.0f,  1.0f,   0.0f, -1.0f,  0.0f }, // -Z (cube -cz = -gy)
+	};
+
+	const float nightBlend = (cam.clockHours < 5.0f || cam.clockHours >= 21.0f) ? 1.0f :
+	                         ((cam.clockHours < 6.5f) ? (1.0f - (cam.clockHours - 5.0f) / 1.5f) :
+	                          ((cam.clockHours >= 19.5f) ? ((cam.clockHours - 19.5f) / 1.5f) : 0.0f));
+	auto srgbToLin = [](float c) -> float { return (c > 0.0f) ? powf(c, 2.2f) : 0.0f; };
+	auto calRefl = [&](const float raw[3], float maxSat, float targetLuma, float outC[3]) {
+		float r = srgbToLin(raw[0]), g = srgbToLin(raw[1]), b = srgbToLin(raw[2]);
+		float luma = r * 0.2126f + g * 0.7152f + b * 0.0722f;
+		float mx = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
+		float mn = (r < g) ? ((r < b) ? r : b) : ((g < b) ? g : b);
+		float sat = (mx > 1e-4f) ? ((mx - mn) / mx) : 0.0f;
+		float sc = (sat > maxSat) ? (maxSat / sat) : 1.0f;
+		r = luma + (r - luma) * sc;
+		g = luma + (g - luma) * sc;
+		b = luma + (b - luma) * sc;
+		float bl = r * 0.2126f + g * 0.7152f + b * 0.0722f;
+		if (bl < 1e-3f) bl = 1e-3f;
+		float dayC = 1.0f - nightBlend;
+		float des = bl + ((bl + (targetLuma - bl) * 0.75f) - bl) * dayC;
+		float mul = des / bl;
+		if (mul < 0.35f) mul = 0.35f;
+		if (mul > 3.2f) mul = 3.2f;
+		outC[0] = r * mul; outC[1] = g * mul; outC[2] = b * mul;
+	};
+	float topCal[3], botCal[3];
+	calRefl(cam.skyTop, 0.42f, 0.18f, topCal);
+	calRefl(cam.skyBot, 0.28f, 0.72f, botCal);
+
+	// Unbind SRVs before binding cubemap face RTV
+	ID3D11ShaderResourceView *nullSrvs[16] = {};
+	ctx->PSSetShaderResources(0, 16, nullSrvs);
+	ctx->CSSetShaderResources(0, 16, nullSrvs);
+
+	D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)kEnvCubeSize, (float)kEnvCubeSize, 0.0f, 1.0f };
+	ctx->RSSetViewports(1, &vp);
+	ctx->RSSetState(m_envCubeRast);
+	ctx->OMSetBlendState(m_utilBlendAll, nullptr, 0xFFFFFFFFu);
+
+	const float zn = 0.6f, zf = 240.0f;
+	const float pA = zf / (zf - zn);
+	const float pB = (-zn * zf) / (zf - zn);
+
+	for (UINT pass = 0; pass < faceCount; ++pass) {
+		const UINT face = needAll6 ? pass : (m_envCubeFace % 6u);
+		const float *fb = kFaceBasis[face];
+		const float rx = fb[0], ry = fb[1], rz = fb[2];
+		const float ux = fb[3], uy = fb[4], uz = fb[5];
+		const float lx = fb[6], ly = fb[7], lz = fb[8];
+		const float px = cam.probePos[0], py = cam.probePos[1], pz = cam.probePos[2];
+
+		// 90 deg FOV LH ViewProj = View * Proj (row-vector convention matching HLSL mul(v, mViewProj))
+		const float tx = -(rx * px + ry * py + rz * pz);
+		const float ty = -(ux * px + uy * py + uz * pz);
+		const float tz = -(lx * px + ly * py + lz * pz);
+		float vpMat[16] = {
+			rx, ux, lx * pA, lx,
+			ry, uy, ly * pA, ly,
+			rz, uz, lz * pA, lz,
+			tx, ty, tz * pA + pB, tz
+		};
+		// Camera-relative V_rot * P for sky clear ray reconstruction
+		double vpRelD[16] = {
+			rx, ux, lx * pA, lx,
+			ry, uy, ly * pA, ly,
+			rz, uz, lz * pA, lz,
+			0.0, 0.0, pB, 0.0
+		};
+		double invVpRelD[16] = {};
+		Invert4x4DoubleCsm(vpRelD, invVpRelD);
+		float invVpRelF[16];
+		for (int k = 0; k < 16; ++k) invVpRelF[k] = (float)invVpRelD[k];
+
+		struct EnvFrameCB {
+			float mViewProj[16];
+			float mInvViewProj[16];
+			float probePosMinDist[4];
+			float sunDirNight[4];
+			float skyTopCol[4];
+			float skyBotCol[4];
+		};
+		EnvFrameCB fcb = {};
+		memcpy(fcb.mViewProj, vpMat, 64);
+		memcpy(fcb.mInvViewProj, invVpRelF, 64);
+		fcb.probePosMinDist[0] = px; fcb.probePosMinDist[1] = py; fcb.probePosMinDist[2] = pz;
+		fcb.probePosMinDist[3] = 2.65f * 2.65f; // skip own car body/interior within 2.65m of probe!
+		fcb.sunDirNight[0] = cam.sunDirWorld[0]; fcb.sunDirNight[1] = cam.sunDirWorld[1];
+		fcb.sunDirNight[2] = cam.sunDirWorld[2]; fcb.sunDirNight[3] = nightBlend;
+		fcb.skyTopCol[0] = topCal[0]; fcb.skyTopCol[1] = topCal[1]; fcb.skyTopCol[2] = topCal[2]; fcb.skyTopCol[3] = cam.timeSec;
+		fcb.skyBotCol[0] = botCal[0]; fcb.skyBotCol[1] = botCal[1]; fcb.skyBotCol[2] = botCal[2]; fcb.skyBotCol[3] = cam.rain;
+
+		D3D11_MAPPED_SUBRESOURCE ms = {};
+		if (SUCCEEDED(ctx->Map(m_envCubeFrameCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+			memcpy(ms.pData, &fcb, sizeof(fcb));
+			ctx->Unmap(m_envCubeFrameCB, 0);
+		}
+
+		ctx->ClearDepthStencilView(m_envCubeDsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+		ctx->OMSetRenderTargets(1, &m_envCubeFaceRtv[face], m_envCubeDsv);
+		ctx->VSSetConstantBuffers(0, 1, &m_envCubeFrameCB);
+		ctx->PSSetConstantBuffers(0, 1, &m_envCubeFrameCB);
+
+		// 1) Analytical HDR Sky + Horizon + Ground background pass
+		ctx->OMSetDepthStencilState(m_utilDsOff, 0);
+		ctx->IASetInputLayout(nullptr);
+		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx->VSSetShader(m_envCubeSkyVS, nullptr, 0);
+		ctx->PSSetShader(m_envCubeSkyPS, nullptr, 0);
+		ctx->Draw(3, 0);
+
+		// 2) World geometry replay into this cubemap face
+		ctx->OMSetDepthStencilState(m_csmDsState, 0);
+		ctx->VSSetShader(m_envCubeWorldVS, nullptr, 0);
+		ctx->PSSetShader(m_envCubeWorldPS, nullptr, 0);
+		ctx->VSSetShaderResources(0, 1, &m_csmWorldSrv);
+
+		ID3D11InputLayout *curIL = nullptr;
+		ID3D11Buffer *curVB = nullptr, *curIB = nullptr;
+		UINT curStr = 0, curOff = 0;
+		DXGI_FORMAT curIbF = DXGI_FORMAT_UNKNOWN;
+		D3D11_PRIMITIVE_TOPOLOGY curTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+		ID3D11ShaderResourceView *curSrv = nullptr;
+		ID3D11SamplerState *curSmp = nullptr;
+
+		for (UINT i = 0; i < drawLimit; ++i) {
+			const CsmDrawItem &d = m_csmDraws[i];
+			if (d.isSkinned || !d.il || !d.vb0 || !d.ib || d.indexCount == 0u) continue;
+			if (m_hasCbOffsetting && ctx1) {
+				const UINT firstC = i * 16u;
+				const UINT numC   = 16u;
+				ctx1->VSSetConstantBuffers1(1, 1, &m_envCubeDrawCB, &firstC, &numC);
+				ctx1->PSSetConstantBuffers1(1, 1, &m_envCubeDrawCB, &firstC, &numC);
+			} else {
+				D3D11_MAPPED_SUBRESOURCE dms = {};
+				if (SUCCEEDED(ctx->Map(m_envCubeDrawCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &dms))) {
+					uint8_t *base = static_cast<uint8_t *>(dms.pData);
+					uint32_t info[4] = { d.baseWorld, d.alphaRefBits, d.planarFlags, 0u };
+					memcpy(base +  0u, info,      16u);
+					memcpy(base + 16u, d.matDiff, 16u);
+					memcpy(base + 32u, d.matEmis, 16u);
+					memcpy(base + 48u, d.matAmb,  16u);
+					ctx->Unmap(m_envCubeDrawCB, 0);
+				}
+				ctx->VSSetConstantBuffers(1, 1, &m_envCubeDrawCB);
+				ctx->PSSetConstantBuffers(1, 1, &m_envCubeDrawCB);
+			}
+			ID3D11ShaderResourceView *useSrv = d.srv0 ? d.srv0 : m_whiteSrv;
+			if (curSrv != useSrv) { ctx->PSSetShaderResources(1, 1, &useSrv); curSrv = useSrv; }
+			ID3D11SamplerState *useSmp = d.smp0 ? d.smp0 : m_utilSmpLinear;
+			if (curSmp != useSmp) { ctx->PSSetSamplers(0, 1, &useSmp); curSmp = useSmp; }
+			if (curIL != d.il) { ctx->IASetInputLayout(d.il); curIL = d.il; }
+			if (curVB != d.vb0 || curStr != d.vbStride || curOff != d.vbOff) {
+				ctx->IASetVertexBuffers(0, 1, &d.vb0, &d.vbStride, &d.vbOff);
+				curVB = d.vb0; curStr = d.vbStride; curOff = d.vbOff;
+			}
+			if (curIB != d.ib || curIbF != d.ibFmt) {
+				ctx->IASetIndexBuffer(d.ib, d.ibFmt, 0);
+				curIB = d.ib; curIbF = d.ibFmt;
+			}
+			if (curTopo != d.topo) { ctx->IASetPrimitiveTopology(d.topo); curTopo = d.topo; }
+			if (d.instCount > 1u)
+				ctx->DrawIndexedInstanced(d.indexCount, d.instCount, d.startIndex, d.baseVertex, 0);
+			else
+				ctx->DrawIndexed(d.indexCount, d.startIndex, d.baseVertex);
+		}
+	}
+
+	ID3D11RenderTargetView *nullRtvs[5] = {};
+	ctx->OMSetRenderTargets(5, nullRtvs, nullptr);
+	ctx->PSSetShaderResources(0, 2, nullSrvs);
+	ctx->VSSetShaderResources(0, 1, nullSrvs);
+	m_boundVsSrv0 = nullptr;
+
+	// Build hardware 8-mip prefiltered pyramid (mip 0..1 sharp ClearCoat/glass, mip 4..5 Metallic Basecoat IBL!)
+	ctx->GenerateMips(m_envCubeSrv);
+	m_envCubeFace = (m_envCubeFace + 1u) % 6u;
+	m_envCubeWarmed = true;
+
+	outRes.envCubeSrv   = m_envCubeSrv;
+	outRes.envCubeValid = true;
+}
+
+void D3D11Executor::GeneratePendingAutoNormals(ID3D11DeviceContext *ctx)
+{
+	if (!ctx || !m_dev || !m_genPbrCS || !m_genPbrCB || !m_genPbrSmp || m_pendingNormGen.empty())
+		return;
+
+	ID3D11RenderTargetView *nullRtvs[5] = {};
+	ctx->OMSetRenderTargets(5, nullRtvs, nullptr);
+	ID3D11ShaderResourceView *nullSrvs[16] = {};
+	ctx->PSSetShaderResources(0, 16, nullSrvs);
+
+	ctx->CSSetShader(m_genPbrCS, nullptr, 0);
+	ctx->CSSetSamplers(0, 1, &m_genPbrSmp);
+
+	for (D11Texture9 *t : m_pendingNormGen) {
+		if (!t || t->NormGenState() != 0u || !t->AllowAutoNormal() || !t->Srv()) continue;
+		const UINT srcW = t->Width();
+		const UINT srcH = t->Height();
+		if (srcW < 32u || srcH < 32u || srcW > 2048u || srcH > 2048u) {
+			t->SetNormGenState(2u);
+			continue;
+		}
+		const UINT dstW = (srcW > 512u) ? 512u : srcW;
+		const UINT dstH = (srcH > 512u) ? 512u : srcH;
+
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = dstW;
+		td.Height = dstH;
+		td.MipLevels = 0; // full mip chain for shimmer-free distant walls!
+		td.ArraySize = 1;
+		td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		td.SampleDesc.Count = 1;
+		td.Usage = D3D11_USAGE_DEFAULT;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET;
+		td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+
+		ID3D11Texture2D *nrTex = nullptr;
+		ID3D11ShaderResourceView *nrSrv = nullptr;
+		ID3D11UnorderedAccessView *nrUav = nullptr;
+		if (FAILED(m_dev->CreateTexture2D(&td, nullptr, &nrTex)) || !nrTex) {
+			t->SetNormGenState(2u);
+			continue;
+		}
+		D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+		sd.Format = td.Format;
+		sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		sd.Texture2D.MostDetailedMip = 0;
+		sd.Texture2D.MipLevels = (UINT)-1;
+
+		D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+		ud.Format = td.Format;
+		ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+		ud.Texture2D.MipSlice = 0;
+
+		if (FAILED(m_dev->CreateShaderResourceView(nrTex, &sd, &nrSrv)) || !nrSrv ||
+		    FAILED(m_dev->CreateUnorderedAccessView(nrTex, &ud, &nrUav)) || !nrUav) {
+			SafeRel(nrUav); SafeRel(nrSrv); SafeRel(nrTex);
+			t->SetNormGenState(2u);
+			continue;
+		}
+
+		struct GenPbrCBData {
+			uint32_t dstW, dstH, matClass;
+			float bumpScale;
+		};
+		GenPbrCBData gcb = { dstW, dstH, t->IsTexClassified() ? (uint32_t)t->TexMatClass() : 0u, 2.35f };
+		D3D11_MAPPED_SUBRESOURCE ms = {};
+		if (SUCCEEDED(ctx->Map(m_genPbrCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+			memcpy(ms.pData, &gcb, sizeof(gcb));
+			ctx->Unmap(m_genPbrCB, 0);
+		}
+
+		ID3D11ShaderResourceView *srcSrv = t->Srv();
+		ctx->CSSetConstantBuffers(0, 1, &m_genPbrCB);
+		ctx->CSSetShaderResources(0, 1, &srcSrv);
+		ctx->CSSetUnorderedAccessViews(0, 1, &nrUav, nullptr);
+		ctx->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u);
+
+		ID3D11UnorderedAccessView *nullUav = nullptr;
+		ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+		ctx->CSSetShaderResources(0, 1, nullSrvs);
+		SafeRel(nrUav);
+
+		// Generate full hardware mip chain so distant normal-mapped walls NEVER shimmer!
+		ctx->GenerateMips(nrSrv);
+		t->SetNormRoughRes(nrTex, nrSrv);
+	}
+
+	ctx->CSSetShader(nullptr, nullptr, 0);
+	m_pendingNormGen.clear();
+}
+
+// ============================================================================
 // Main Frame Entry Point: Two-Phase Execute()
 // ============================================================================
 
@@ -4350,7 +4847,14 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	const UINT planarW = (csmCam && csmCam->renderW > 0) ? ((csmCam->renderW / 2u) > 320u ? (csmCam->renderW / 2u) : 320u) : 640u;
 	const UINT planarH = (csmCam && csmCam->renderH > 0) ? ((csmCam->renderH / 2u) > 180u ? (csmCam->renderH / 2u) : 180u) : 360u;
 	m_planarRecording = wantPlanar && EnsurePlanarTargets(planarW, planarH);
-	m_worldRecActive = m_csmRecording || m_planarRecording;
+	const bool wantEnvCube = (csmCam != nullptr && csmCam->envCubeEnabled && csmCam->hasViewProj &&
+	                          !csmCam->inInterior && !csmCam->frontEnd && profSlot >= 0 && profSlot < 2 &&
+	                          m_envCubeSkyVS && m_envCubeWorldVS && m_csmWorldSrv);
+	if (!wantEnvCube && profSlot >= 0 && !m_execFrontEnd && (!g_cfg.trilogyEnabled || !g_cfg.envCubemap) && m_envCubeTex)
+		ReleaseEnvCubeTargets();
+	m_envCubeRecording = wantEnvCube && EnsureEnvCubeTargets();
+	m_worldRecActive = m_csmRecording || m_planarRecording || m_envCubeRecording;
+	m_pendingNormGen.clear();
 
 	m_after3dColor = nullptr;
 	m_hudRtv = nullptr;
@@ -4632,9 +5136,11 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 			const auto &p = *reinterpret_cast<const PaySetTexture *>(body);
 			if (p.stage < 16) {
 				bool boundChanged = ((m_texSrv[p.stage] != nullptr) != (p.srv != nullptr));
+				bool objChanged = (m_texObj[p.stage] != p.texObj);
 				AssignRefDeferred(m_texRes[p.stage], p.tex, m_deferredComRel);
 				AssignRefDeferred(m_texSrv[p.stage], p.srv, m_deferredComRel);
-				if (boundChanged && p.stage < 4) m_dirtyFfpPs = true;
+				AssignPrivRefDeferred(m_texObj[p.stage], p.texObj, m_deferredPrivRel);
+				if ((boundChanged && p.stage < 4) || (objChanged && p.stage == 0)) m_dirtyFfpPs = true;
 				if (boundChanged && p.stage == 0 && m_msaaActive) m_dirtyBlend = true;
 			}
 			break;
@@ -5296,9 +5802,13 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 
 	if (m_csmRecording && csmCam)
 		RenderCsmShadowMaps(ctx, ctx1, *csmCam, execRes);
+	if (m_envCubeRecording && csmCam)
+		RenderEnvCubemapFace(ctx, ctx1, *csmCam, execRes);
 	if (m_planarRecording && csmCam)
 		RenderPlanarReflection(ctx, ctx1, *csmCam, execRes);
+	GeneratePendingAutoNormals(ctx);
 	m_csmRecording = false;
+	m_envCubeRecording = false;
 	m_planarRecording = false;
 	m_worldRecActive = false;
 	m_execCsmCam = nullptr;

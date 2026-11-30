@@ -112,18 +112,22 @@ MsaaResOut ps_msaa_resolve(float4 pos : SV_POSITION)
 
 	if (hasMatMask != 0u && fgCount > 0u) {
 		float4 bestM = g_msaaMatMask.Load(pix, (int)bestS);
-		uint bestTag = ((uint)(bestM.a * 255.0f + 0.5f)) >> 5u;
+		uint bestPacked = (uint)(bestM.a * 65535.0f + 0.5f);
+		uint bestTag = bestPacked >> 12u;
 		uint sameTag = 0u;
 		float3 nSum = float3(0.0f, 0.0f, 0.0f);
 		uint   nCnt = 0u;
+		uint   rSum = 0u;
 		[loop]
 		for (uint s2 = 0u; s2 < cnt; ++s2) {
 			float d2 = g_msaaDepth.Load(pix, (int)s2);
 			if (d2 < 0.99985f) {
 				float4 m2 = g_msaaMatMask.Load(pix, (int)s2);
-				uint t2 = ((uint)(m2.a * 255.0f + 0.5f)) >> 5u;
+				uint p2 = (uint)(m2.a * 65535.0f + 0.5f);
+				uint t2 = p2 >> 12u;
 				if (t2 == bestTag) {
 					sameTag++;
+					rSum += (p2 & 0x7Fu);
 					float3 n2 = m2.rgb * 2.0f - 1.0f;
 					if (dot(n2, n2) > 0.15f) {
 						nSum += n2;
@@ -132,16 +136,18 @@ MsaaResOut ps_msaa_resolve(float4 pos : SV_POSITION)
 				}
 			}
 		}
-		// Average same-tag MSAA normals -> eliminates 1x specular stairsteps on curved car body creases!
+		// Average same-tag MSAA normals & micro-roughness -> eliminates 1x specular stairsteps!
 		float3 outN = bestM.rgb;
 		if (nCnt > 0u) {
 			float nl2 = dot(nSum, nSum);
 			if (nl2 > 0.05f) outN = (nSum * rsqrt(nl2)) * 0.5f + 0.5f;
 		}
 		uint cov5 = (uint)(saturate((float)sameTag / (float)fgCount) * 31.0f + 0.5f);
-		o.matMask = float4(outN, (float)((bestTag << 5u) | cov5) / 255.0f);
+		uint avgR7 = (sameTag > 0u) ? ((rSum + (sameTag >> 1u)) / sameTag) : (bestPacked & 0x7Fu);
+		uint packedOut = ((bestTag & 0xFu) << 12u) | ((cov5 & 31u) << 7u) | (avgR7 & 0x7Fu);
+		o.matMask = float4(outN, (float)packedOut / 65535.0f);
 	} else {
-		o.matMask = float4(0.5f, 0.5f, 0.5f, 31.0f / 255.0f);
+		o.matMask = float4(0.5f, 0.5f, 0.5f, (float)(31u << 7u) / 65535.0f);
 	}
 	return o;
 }
