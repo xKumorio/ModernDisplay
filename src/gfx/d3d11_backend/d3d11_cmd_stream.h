@@ -441,6 +441,9 @@ public:
 	                         ID3D11RenderTargetView *const msaaMatMaskRtv[2], ID3D11ShaderResourceView *const msaaMatMaskSrv[2],
 	                         ID3D11DepthStencilView *const depthDsv[2], UINT msaaSamples, UINT msaaW, UINT msaaH);
 
+	using After3DFn = void (*)(void *user, int slot, ID3D11DeviceContext *ctx);
+	void SetAfter3DCallback(After3DFn fn, void *user) { m_after3dFn = fn; m_after3dUser = user; }
+
 	// Replays all commands in cmd onto ctx (always called on the D3D11 Render Thread!)
 	ExecuteResult Execute(ID3D11DeviceContext *ctx, const FrameCmdBuffer &cmd, int profSlot = -1,
 	                      const CsmCameraInput *csmCam = nullptr);
@@ -750,6 +753,8 @@ private:
 
 	ID3D11Device *m_dev = nullptr;
 	bool          m_hasCbOffsetting = false;
+	After3DFn     m_after3dFn = nullptr;
+	void         *m_after3dUser = nullptr;
 
 	// Precompiled FFP + Specialized + Utility shaders
 	ID3D11VertexShader *m_ffp3dVS      = nullptr;

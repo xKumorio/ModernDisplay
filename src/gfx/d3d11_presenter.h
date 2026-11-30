@@ -19,6 +19,10 @@ void ComputeDisplayViewport(UINT gameW, UINT gameH, UINT swapW, UINT swapH, Scal
 struct FrameCameraParams {
 	float nearZ       = 0.9f;
 	float farZ        = 1000.0f;
+	float projScaleX  = 0.0f;
+	float projScaleY  = 1.428f;
+	float projA       = 0.0f;
+	float projB       = 0.0f;
 	float viewMat[16] = {};
 	float viewProj[16]= {};
 	bool  hasViewProj = false;

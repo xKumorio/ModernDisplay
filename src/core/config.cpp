@@ -79,7 +79,7 @@ void ConfigPollHotReload()
 {
 	static DWORD s_lastPoll = 0;
 	DWORD now = GetTickCount();
-	if (now - s_lastPoll < 500) return;
+	if (now - s_lastPoll < 250) return;
 	s_lastPoll = now;
 
 	char path[MAX_PATH];
@@ -164,6 +164,28 @@ void ConfigSave()
 			"fps_limit=%s\n"
 			"; Background FPS cap when unfocused: 0 = off or 10..240 (/md bgfps)\n"
 			"bg_fps_limit=%d\n\n"
+			"[Graphics]\n"
+			"; Trilogy UE4 GTAO Ambient Occlusion (3D-only, live INI hot-reload on save)\n"
+			"; Quality: 0 = off, 1 = Low (half-res), 2 = Medium (full-res), 3 = High (4-slice)\n"
+			"ao=%d\n"
+			"; Occlusion strength (0.00..2.00)\n"
+			"ao_strength=%.2f\n"
+			"; Contact radius in meters (0.15..3.00; Trilogy default 0.50 ext / 0.60 int)\n"
+			"ao_radius=%.2f\n"
+			"; Horizon bias to prevent self-shadowing on flat surfaces (0.00..0.30)\n"
+			"ao_bias=%.3f\n"
+			"; Thickness blend to prevent dark halos behind peds/poles (0.00..1.00)\n"
+			"ao_thickness=%.2f\n"
+			"; Contrast curve power (0.50..3.00)\n"
+			"ao_power=%.2f\n"
+			"; Distance fadeout in meters (20..250; Trilogy default 100)\n"
+			"ao_fade_dist=%.1f\n"
+			"; Jimenez colored multi-bounce light (1 = natural colored crevices, 0 = grayscale)\n"
+			"ao_multibounce=%d\n"
+			"; Temporal reprojection filter (1 = smooth/noise-free, 0 = spatial only)\n"
+			"ao_temporal=%d\n"
+			"; Debug view (0 = normal game, 1 = raw AO buffer)\n"
+			"ao_debug=%d\n\n"
 			"[Display]\n"
 			"; Scaling mode: stretch | aspect | integer (/md scale)\n"
 			"scaling=%s\n"
@@ -186,6 +208,16 @@ void ConfigSave()
 			g_cfg.asyncScreenshot ? 1 : 0,
 			fpsStr,
 			g_cfg.bgFpsLimit,
+			g_cfg.aoQuality,
+			g_cfg.aoStrength,
+			g_cfg.aoRadius,
+			g_cfg.aoBias,
+			g_cfg.aoThickness,
+			g_cfg.aoPower,
+			g_cfg.aoFadeDist,
+			g_cfg.aoMultiBounce ? 1 : 0,
+			g_cfg.aoTemporal ? 1 : 0,
+			g_cfg.aoDebug ? 1 : 0,
 			ScalingModeName(g_cfg.scaling),
 			g_cfg.overlay ? 1 : 0,
 			g_cfg.forceWindowed ? 1 : 0,
@@ -229,6 +261,29 @@ void ConfigSave()
 			"fps_limit=%s\n"
 			"; Лимит FPS в фоне: 0 = выкл или 10..240 (/md bgfps)\n"
 			"bg_fps_limit=%d\n\n"
+			"[Graphics]\n"
+			"; Ambient Occlusion из GTA Trilogy (UE4 GTAO, строго в 3D, не трогает чат/HUD)\n"
+			"; Все параметры применяются СРАЗУ В ИГРЕ при сохранении INI (hot-reload)!\n"
+			"; Качество: 0 = выкл, 1 = Low (half-res), 2 = Medium (full-res), 3 = High (4 среза)\n"
+			"ao=%d\n"
+			"; Сила затемнения (0.00..2.00)\n"
+			"ao_strength=%.2f\n"
+			"; Контактный радиус в метрах (0.15..3.00; в Трилогии 0.50 улица / 0.60 интерьер)\n"
+			"ao_radius=%.2f\n"
+			"; Смещение горизонта от самозатенения плоских поверхностей (0.00..0.30)\n"
+			"ao_bias=%.3f\n"
+			"; Защита от тёмных ореолов за педами и столбами — ThicknessBlend (0.00..1.00)\n"
+			"ao_thickness=%.2f\n"
+			"; Контраст кривой AO — UE4 Power (0.50..3.00)\n"
+			"ao_power=%.2f\n"
+			"; Дальность затухания в метрах (20..250; в Трилогии 100 м)\n"
+			"ao_fade_dist=%.1f\n"
+			"; Многократный цветной отскок света (1 = живые цветные тени, 0 = серые)\n"
+			"ao_multibounce=%d\n"
+			"; Темпоральная стабилизация (1 = без шума и ряби, 0 = только пространственный фильтр)\n"
+			"ao_temporal=%d\n"
+			"; Отладка: 0 = игра, 1 = показать чистый AO-буфер\n"
+			"ao_debug=%d\n\n"
 			"[Display]\n"
 			"; Масштабирование: stretch | aspect | integer (/md scale)\n"
 			"scaling=%s\n"
@@ -251,6 +306,16 @@ void ConfigSave()
 			g_cfg.asyncScreenshot ? 1 : 0,
 			fpsStr,
 			g_cfg.bgFpsLimit,
+			g_cfg.aoQuality,
+			g_cfg.aoStrength,
+			g_cfg.aoRadius,
+			g_cfg.aoBias,
+			g_cfg.aoThickness,
+			g_cfg.aoPower,
+			g_cfg.aoFadeDist,
+			g_cfg.aoMultiBounce ? 1 : 0,
+			g_cfg.aoTemporal ? 1 : 0,
+			g_cfg.aoDebug ? 1 : 0,
 			ScalingModeName(g_cfg.scaling),
 			g_cfg.overlay ? 1 : 0,
 			g_cfg.forceWindowed ? 1 : 0,
@@ -276,8 +341,10 @@ void ConfigLoad()
 		return _stricmp(v, "1") == 0 || _stricmp(v, "true") == 0 ||
 		       _stricmp(v, "on") == 0 || _stricmp(v, "yes") == 0;
 	};
+	auto clampF = [](float v, float lo, float hi) -> float {
+		return (v < lo) ? lo : ((v > hi) ? hi : v);
+	};
 
-	bool sawGraphicsSection = false;
 	char line[512];
 	while (fgets(line, sizeof(line), f)) {
 		char *p = line;
@@ -285,10 +352,7 @@ void ConfigLoad()
 			p += 3;
 		TrimStr(p);
 		if (!p[0] || p[0] == ';' || p[0] == '#') continue;
-		if (p[0] == '[') {
-			if (_stricmp(p, "[Graphics]") == 0) sawGraphicsSection = true;
-			continue;
-		}
+		if (p[0] == '[') continue;
 		char *eq = strchr(p, '=');
 		if (!eq) continue;
 		*eq = 0;
@@ -346,24 +410,49 @@ void ConfigLoad()
 			g_cfg.forceWindowed = parseBool(val);
 		} else if (_stricmp(key, "window_ui_fix") == 0) {
 			g_cfg.windowUiFix = parseBool(val);
+		} else if (_stricmp(key, "ao") == 0) {
+			if (_stricmp(val, "off") == 0) g_cfg.aoQuality = 0;
+			else if (_stricmp(val, "low") == 0) g_cfg.aoQuality = 1;
+			else if (_stricmp(val, "med") == 0 || _stricmp(val, "medium") == 0) g_cfg.aoQuality = 2;
+			else if (_stricmp(val, "high") == 0 || _stricmp(val, "ultra") == 0) g_cfg.aoQuality = 3;
+			else {
+				int n = atoi(val);
+				g_cfg.aoQuality = (n < 0) ? 0 : (n > 3 ? 3 : n);
+			}
+		} else if (_stricmp(key, "ao_strength") == 0) {
+			g_cfg.aoStrength = clampF((float)atof(val), 0.0f, 2.0f);
+		} else if (_stricmp(key, "ao_radius") == 0) {
+			g_cfg.aoRadius = clampF((float)atof(val), 0.15f, 3.0f);
+		} else if (_stricmp(key, "ao_bias") == 0) {
+			g_cfg.aoBias = clampF((float)atof(val), 0.0f, 0.30f);
+		} else if (_stricmp(key, "ao_thickness") == 0) {
+			g_cfg.aoThickness = clampF((float)atof(val), 0.0f, 1.0f);
+		} else if (_stricmp(key, "ao_power") == 0) {
+			g_cfg.aoPower = clampF((float)atof(val), 0.5f, 3.0f);
+		} else if (_stricmp(key, "ao_fade_dist") == 0) {
+			g_cfg.aoFadeDist = clampF((float)atof(val), 20.0f, 250.0f);
+		} else if (_stricmp(key, "ao_multibounce") == 0) {
+			g_cfg.aoMultiBounce = parseBool(val);
+		} else if (_stricmp(key, "ao_temporal") == 0) {
+			g_cfg.aoTemporal = parseBool(val);
+		} else if (_stricmp(key, "ao_debug") == 0) {
+			g_cfg.aoDebug = parseBool(val);
 		}
 	}
 	fclose(f);
 	RecordIniWriteTime();
 
-	if (sawGraphicsSection) {
-		// Automatically rewrite INI cleanly without the removed [Graphics] section
-		ConfigSave();
-	}
-
 	char fpsStr[16];
 	FormatFpsLimit(g_cfg.fpsLimit, fpsStr, sizeof(fpsStr));
 	Log("Config: path='%s'", path);
-	Log("Config: backend=%s, reflex=%s, async=%d, vsync=%d, cache=%d, managed=%d, hiz=%d, shot=%d, fps=%s, bgfps=%d, scale=%s, hud=%d, win=%d",
+	Log("Config: backend=%s, reflex=%s, async=%d, vsync=%d, cache=%d, managed=%d, hiz=%d, shot=%d, fps=%s, bgfps=%d, scale=%s, hud=%d, win=%d | ao=%d (str=%.2f, rad=%.2fm, bias=%.3f, thick=%.2f, pow=%.2f, fade=%.0fm, mb=%d, temp=%d, dbg=%d)",
 	    RenderBackendName(g_cfg.backend), ReflexModeName(g_cfg.reflex),
 	    g_cfg.asyncPresent ? 1 : 0, g_cfg.vsync ? 1 : 0, g_cfg.stateCache ? 1 : 0,
 	    g_cfg.smartManaged ? 1 : 0, g_cfg.hizCull ? 1 : 0, g_cfg.asyncScreenshot ? 1 : 0,
 	    fpsStr, g_cfg.bgFpsLimit, ScalingModeName(g_cfg.scaling),
-	    g_cfg.overlay ? 1 : 0, g_cfg.forceWindowed ? 1 : 0);
+	    g_cfg.overlay ? 1 : 0, g_cfg.forceWindowed ? 1 : 0,
+	    g_cfg.aoQuality, g_cfg.aoStrength, g_cfg.aoRadius, g_cfg.aoBias,
+	    g_cfg.aoThickness, g_cfg.aoPower, g_cfg.aoFadeDist,
+	    g_cfg.aoMultiBounce ? 1 : 0, g_cfg.aoTemporal ? 1 : 0, g_cfg.aoDebug ? 1 : 0);
 	ConfigNotifyChanged();
 }

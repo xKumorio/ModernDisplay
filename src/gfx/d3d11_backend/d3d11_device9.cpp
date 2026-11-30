@@ -641,6 +641,7 @@ D3D11Device9::~D3D11Device9()
 	}
 	ReleaseSRWLockExclusive(&m_texScratchLock);
 	ReleaseGameTargets();
+	m_trilogyAo.Shutdown();
 	m_executor.Shutdown();
 	ShutdownShaderTranspiler();
 	m_presenter.Shutdown();
@@ -776,6 +777,8 @@ bool D3D11Device9::Initialize()
 		Log("D3D11Backend: D3D11Executor::Init failed");
 		return false;
 	}
+	if (m_trilogyAo.Init(m_presenter.Device()))
+		m_executor.SetAfter3DCallback(After3DCallback, this);
 
 	D3DSURFACE_DESC bbDesc = {};
 	bbDesc.Format = D3DFMT_A8R8G8B8;
@@ -825,6 +828,7 @@ bool D3D11Device9::Initialize()
 void D3D11Device9::ReleaseGameTargets()
 {
 	m_presenter.DrainAsync();
+	m_trilogyAo.ResetHistory();
 	m_executor.ClearBoundResources();
 	DrainResourcePool(false);
 	m_presenter.UnbindSharedTextures();
@@ -4334,6 +4338,19 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE 
 // 3D/2D Boundary, Player Reflection, Camera Read, Present & Reset
 // ============================================================================
 
+void D3D11Device9::After3DCallback(void *user, int slot, ID3D11DeviceContext *ctx)
+{
+	auto *self = static_cast<D3D11Device9 *>(user);
+	if (!self || !ctx || slot < 0 || slot >= 2 || !self->m_execCam) return;
+	self->m_trilogyAo.Apply(ctx,
+	                        self->m_colorTex[slot],
+	                        self->m_colorRtv[slot],
+	                        self->m_depthDirectSrv[slot],
+	                        self->m_pp.BackBufferWidth,
+	                        self->m_pp.BackBufferHeight,
+	                        *self->m_execCam);
+}
+
 PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11DeviceContext *ctx, const FrameCameraParams &cam)
 {
 	auto *self = static_cast<D3D11Device9 *>(user);
@@ -4350,7 +4367,9 @@ PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11
 	memcpy(csmIn.viewMat, cam.viewMat, sizeof(csmIn.viewMat));
 	memcpy(csmIn.viewProj, cam.viewProj, sizeof(csmIn.viewProj));
 
+	self->m_execCam = &cam;
 	const ExecuteResult r = self->m_executor.Execute(ctx, self->m_cmdBuf[slot], slot, &csmIn);
+	self->m_execCam = nullptr;
 	self->m_cmdBuf[slot].ReleaseRetained();
 	PrePresentResult res = {};
 	res.useDirectDepth = r.useDirectDepth;
@@ -4410,9 +4429,18 @@ void D3D11Device9::MarkInputSampled()
 void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 {
 	out = {};
+	if (m_pp.BackBufferWidth > 0 && m_pp.BackBufferHeight > 0) {
+		float aspect = (float)m_pp.BackBufferWidth / (float)m_pp.BackBufferHeight;
+		out.projScaleY = 1.428f;
+		out.projScaleX = out.projScaleY / aspect;
+	}
 	if (m_hasSceneMats) {
 		const float *v = &m_sceneViewMat._11;
 		const float *p = &m_sceneProjMat._11;
+		out.projScaleX = fabsf(m_sceneProjMat._11);
+		out.projScaleY = fabsf(m_sceneProjMat._22);
+		out.projA      = m_sceneProjMat._33;
+		out.projB      = m_sceneProjMat._43;
 		memcpy(out.viewMat, v, 64);
 		for (int r = 0; r < 4; ++r)
 			for (int c = 0; c < 4; ++c) {
@@ -4427,6 +4455,13 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 	__try {
 		const BYTE *cam = *(const BYTE *const *)0x00C1703C;
 		if (!cam) return;
+		if (!m_hasSceneMats) {
+			float rvx = *(const float *)(cam + 0x70), rvy = *(const float *)(cam + 0x74);
+			if (rvx > 0.1f && rvx < 50.0f && rvy > 0.1f && rvy < 50.0f) {
+				out.projScaleX = rvx;
+				out.projScaleY = rvy;
+			}
+		}
 		float nearZ = *(const float *)(cam + 0x80), farZ = *(const float *)(cam + 0x84);
 		if (nearZ > 0.05f && nearZ < 20.0f && farZ > nearZ + 10.0f && farZ < 20000.0f) {
 			out.nearZ = nearZ;
@@ -4491,11 +4526,12 @@ void D3D11Device9::OnBefore2dStuff()
 	ReadGtaCameraParams(m_curCamParams);
 	m_hasCameraParamsThisFrame = true;
 
-	const bool wantDepth = g_cfg.hizCull;
-	if (wantDepth) {
-		PaySnapshot3D ps = { m_writeSlot, 0, 1, 0, 0 };
+	const bool wantHiz = g_cfg.hizCull;
+	const bool wantAo  = (g_cfg.aoQuality > 0) && (g_cfg.aoDebug || g_cfg.aoStrength > 0.001f);
+	if (wantHiz || wantAo) {
+		PaySnapshot3D ps = { m_writeSlot, 0, (uint8_t)(wantHiz ? 1 : 0), 0, 0 };
 		m_cmdBuf[m_writeSlot].Emit(CmdOp::Snapshot3D, ps);
-		m_hasDepthThisFrame = true;
+		m_hasDepthThisFrame = wantHiz;
 	}
 }
 

@@ -3367,6 +3367,10 @@ void D3D11Executor::FlushChunk(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *c
 					const float untouched[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 					ctx->ClearRenderTargetView(m_repHudRtv, untouched);
 				}
+				if (m_after3dFn) {
+					m_after3dFn(m_after3dUser, p.slot, ctx);
+					ResetContextCache();
+				}
 				BindReplayTargets(ctx);
 				ApplyReplayViewportAndScissor(ctx);
 			}

@@ -9,6 +9,7 @@
 
 #include "../d3d9_proxy.h"
 #include "../d3d11_presenter.h"
+#include "../trilogy_ao.h"
 #include "../../core/frame_pacer.h"
 #include "d3d11_resources9.h"
 #include "d3d11_cmd_stream.h"
@@ -302,6 +303,7 @@ private:
 	D11VertexDecl9 *GetOrCreateFvfDecl(DWORD fvf);
 
 	static PrePresentResult ExecuteFrameCallback(void *user, int slot, ID3D11DeviceContext *ctx, const FrameCameraParams &cam);
+	static void After3DCallback(void *user, int slot, ID3D11DeviceContext *ctx);
 	static LRESULT CALLBACK BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
 	IDirect3D9             *m_parentD3D = nullptr;
@@ -317,6 +319,8 @@ private:
 
 	D3D11Presenter          m_presenter;
 	D3D11Executor           m_executor;
+	TrilogyAO               m_trilogyAo;
+	const FrameCameraParams *m_execCam = nullptr;
 	FrameCmdBuffer          m_cmdBuf[2];
 	int                     m_writeSlot = 0;
 	int                     m_frontSlot = 0;

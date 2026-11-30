@@ -35,6 +35,12 @@ if not exist build\obj mkdir build\obj
 set "MD_FXC=fxc.exe"
 if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x64\fxc.exe"
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E main /Vn kHiZCullCS /Fh build\obj\hiz_cull_cs_bc.h src\gfx\shaders\hiz_cull_cs.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_prefilter_depth /Vn kTrilogyAoPrefilterCS /Fh build\obj\trilogy_ao_prefilter_cs_bc.h src\gfx\shaders\trilogy_gtao.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_downsample_depth /Vn kTrilogyAoDownCS /Fh build\obj\trilogy_ao_down_cs_bc.h src\gfx\shaders\trilogy_gtao.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_gtao /Vn kTrilogyAoMainCS /Fh build\obj\trilogy_ao_main_cs_bc.h src\gfx\shaders\trilogy_gtao.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_denoise /Vn kTrilogyAoDenoiseCS /Fh build\obj\trilogy_ao_denoise_cs_bc.h src\gfx\shaders\trilogy_gtao.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_temporal /Vn kTrilogyAoTemporalCS /Fh build\obj\trilogy_ao_temporal_cs_bc.h src\gfx\shaders\trilogy_gtao.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_apply_ao /Vn kTrilogyAoApplyPS /Fh build\obj\trilogy_ao_apply_ps_bc.h src\gfx\shaders\trilogy_gtao.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_blit /Vn kBlitVS /Fh build\obj\blit_vs_bc.h src\gfx\shaders\present_hud.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_blit_gamma /Vn kBlitGammaPS /Fh build\obj\blit_gamma_ps_bc.h src\gfx\shaders\present_hud.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_hud /Vn kHudVS /Fh build\obj\hud_vs_bc.h src\gfx\shaders\present_hud.hlsl || exit /b 1

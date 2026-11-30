@@ -39,6 +39,19 @@ struct DisplayConfig {
 	bool          overlay             = false;
 	bool          forceWindowed       = false;
 	bool          windowUiFix         = true;
+
+	// [Graphics] Trilogy UE4 GTAO (3D-only, live INI hot-reload)
+	int           aoQuality           = 2;     // 0=off, 1=low (half-res), 2=med (full-res), 3=high (4-slice full-res)
+	float         aoStrength          = 1.00f; // 0.0..2.0
+	float         aoRadius            = 0.85f; // meters (Trilogy 0.50m * RadiusScale 1.5)
+	float         aoBias              = 0.04f; // horizon angle bias (0.0..0.30)
+	float         aoThickness         = 0.45f; // UE4 r.GTAO.ThicknessBlend (0.0..1.0)
+	float         aoPower             = 1.50f; // shadow contrast curve (Trilogy BP_InteriorPostProcess=1.5)
+	float         aoFadeDist          = 100.0f;// meters (Trilogy: 100m fade dist)
+	bool          aoMultiBounce       = true;  // Jimenez multi-bounce colored AO
+	bool          aoTemporal          = true;  // temporal reprojection filter
+	bool          aoDebug             = false; // 1 = visualize raw AO buffer
+
 	// Runtime-only live renderer debug toggles (/md debug ...)
 	bool          dbgOpaqueBatch      = true;
 	bool          dbgBucketSort       = false;
