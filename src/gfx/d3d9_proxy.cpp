@@ -3557,6 +3557,34 @@ public:
 		if (!gameHwnd)
 			return FallbackNativeCreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPP, ppReturnedDeviceInterface);
 
+		// Secondary / dummy probe device detection (e.g. injected D3D9 cheats/overlays, kiero, ImGui, 9ine.asi):
+		// NEVER hijack a dummy probe or overwrite an already-active main device!
+		// Pass through to native d3d9.dll so the mod gets a real IDirect3DDevice9 vtable,
+		// installs its hooks cleanly on top of our d3d9 detour chain, and Release()s without crashing.
+		const bool alreadyHasMain = (d11::GetActiveD3D11Device() != nullptr || g_activeDev != nullptr);
+		const bool isDummyProbe = pPP->Windowed &&
+			((pPP->BackBufferWidth > 0 && pPP->BackBufferWidth < 320) ||
+			 (pPP->BackBufferHeight > 0 && pPP->BackBufferHeight < 240) ||
+			 (pPP->BackBufferWidth == 0 && pPP->BackBufferHeight == 0 && !IsWindowVisible(gameHwnd)));
+		if (alreadyHasMain || isDummyProbe) {
+			IDirect3DDevice9 *rawDev = nullptr;
+			HRESULT hrRaw = FallbackNativeCreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPP, &rawDev);
+			if (FAILED(hrRaw) || !rawDev)
+				hrRaw = m_real->CreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPP, &rawDev);
+			if (SUCCEEDED(hrRaw) && rawDev) {
+				// Install our bottom-of-chain d3d9 bridge BEFORE returning the dummy device
+				// so early .asi mods that hook right after CreateDevice chain cleanly on top of us!
+				if (!g_detourBridgeInit)
+					InstallD3D9DetourBridgeFromDevice(rawDev);
+				*ppReturnedDeviceInterface = rawDev;
+				Log("Bridge: native passthrough for %s CreateDevice (%ux%u, hwnd=%p)",
+				    alreadyHasMain ? "secondary" : "dummy-probe",
+				    pPP->BackBufferWidth, pPP->BackBufferHeight, (void *)gameHwnd);
+				return S_OK;
+			}
+			return hrRaw;
+		}
+
 		// Native D3D11 rendering backend (zero runtime d3d9.dll device/calls, dedicated D3D11 render thread)
 		if (g_cfg.backend == RenderBackend::D3D11) {
 			// Briefly inspect d3d9.dll vtable via a 1x1 hidden probe device (immediately destroyed!)
@@ -3752,6 +3780,197 @@ static bool GetModuleImageRange(HMODULE mod, uintptr_t &imgStartOut, uintptr_t &
 	}
 }
 
+static bool __stdcall IsModernDisplayDevice(IDirect3DDevice9 *dev)
+{
+	if (!dev) return false;
+	if (auto *d11 = d11::GetActiveD3D11Device()) {
+		if (dev == static_cast<IDirect3DDevice9 *>(d11))
+			return true;
+	}
+	ProxyDirect3DDevice9 *active = g_activeDev;
+	return active && dev == static_cast<IDirect3DDevice9 *>(active);
+}
+
+static void *g_origPresentAfterFrame  = nullptr;
+static void *g_origResetAfterFrame    = nullptr;
+static void *g_origEndSceneAfterSeh   = nullptr;
+static void *g_origEndSceneAfterFrame = nullptr;
+
+static __declspec(naked) void md_bottomEndScene_AfterFrame()
+{
+	__asm {
+		push eax
+		push ecx
+		push edx
+		push dword ptr [ebp + 8]
+		call IsModernDisplayDevice
+		test al, al
+		pop edx
+		pop ecx
+		pop eax
+		jnz is_ours
+		jmp dword ptr [g_origEndSceneAfterFrame]
+	is_ours:
+		mov esp, ebp
+		pop ebp
+		jmp md_bottomEndScene
+	}
+}
+
+static __declspec(naked) void md_bottomPresent_AfterFrame()
+{
+	__asm {
+		push eax
+		push ecx
+		push edx
+		push dword ptr [ebp + 8]
+		call IsModernDisplayDevice
+		test al, al
+		pop edx
+		pop ecx
+		pop eax
+		jnz is_ours
+		jmp dword ptr [g_origPresentAfterFrame]
+	is_ours:
+		mov esp, ebp
+		pop ebp
+		jmp md_bottomPresent
+	}
+}
+
+static __declspec(naked) void md_bottomReset_AfterFrame()
+{
+	__asm {
+		push eax
+		push ecx
+		push edx
+		push dword ptr [ebp + 8]
+		call IsModernDisplayDevice
+		test al, al
+		pop edx
+		pop ecx
+		pop eax
+		jnz is_ours
+		jmp dword ptr [g_origResetAfterFrame]
+	is_ours:
+		mov esp, ebp
+		pop ebp
+		jmp md_bottomReset
+	}
+}
+
+static __declspec(naked) void md_bottomEndScene_AfterSeh()
+{
+	__asm {
+		push eax
+		push ecx
+		push edx
+		push dword ptr [esp + 20]
+		call IsModernDisplayDevice
+		test al, al
+		pop edx
+		pop ecx
+		pop eax
+		jnz is_ours
+		jmp dword ptr [g_origEndSceneAfterSeh]
+	is_ours:
+		add esp, 4
+		jmp md_bottomEndScene
+	}
+}
+
+// Compute safe instruction boundary (>= 5 bytes) for Win7/10/11 d3d9!Present/Reset right after 5-byte frame prologue.
+static size_t MeasurePostFrameLen(const BYTE *q)
+{
+	size_t off = 0;
+	while (off < 5) {
+		BYTE b = q[off];
+		if (b >= 0x50 && b <= 0x57) { // push reg
+			off += 1;
+		} else if (b == 0x83 && (q[off + 1] == 0xE4 || q[off + 1] == 0xEC)) { // and/sub esp, imm8
+			off += 3;
+		} else if (b == 0x81 && q[off + 1] == 0xEC) { // sub esp, imm32
+			off += 6;
+		} else if (b == 0x6A) { // push imm8
+			off += 2;
+		} else if (b == 0x68) { // push imm32
+			off += 5;
+		} else if (b == 0x8B && (q[off + 1] == 0x75 || q[off + 1] == 0x7D || q[off + 1] == 0x5D || q[off + 1] == 0x45)) { // mov reg, [ebp+disp8]
+			off += 3;
+		} else {
+			return 0;
+		}
+		if (off > 12) return 0;
+	}
+	return off;
+}
+
+// Chain cleanly BELOW an already-installed E9 detour (e.g. early .asi like 9ine.asi that loaded before ModernDisplay).
+static bool HookBottomAfterE9Frame(void *fnEntry, void *nakedStub, void **origOut)
+{
+	BYTE *p = (BYTE *)fnEntry;
+	if (!p || p[0] != 0xE9) return false;
+	BYTE *q = p + 5;
+	size_t copyLen = MeasurePostFrameLen(q);
+	if (copyLen < 5) return false;
+
+	BYTE *tramp = (BYTE *)VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+	if (!tramp) return false;
+	memcpy(tramp, q, copyLen);
+	tramp[copyLen] = 0xE9;
+	int32_t back = (int32_t)((uintptr_t)(q + copyLen) - (uintptr_t)(tramp + copyLen + 5));
+	memcpy(tramp + copyLen + 1, &back, 4);
+	FlushInstructionCache(GetCurrentProcess(), tramp, copyLen + 5);
+
+	*origOut = tramp;
+	BYTE patch[16];
+	memset(patch, 0x90, copyLen);
+	patch[0] = 0xE9;
+	int32_t rel = (int32_t)((uintptr_t)nakedStub - (uintptr_t)(q + 5));
+	memcpy(patch + 1, &rel, 4);
+	if (!PatchBytes(q, patch, copyLen)) {
+		*origOut = nullptr;
+		VirtualFree(tramp, 0, MEM_RELEASE);
+		return false;
+	}
+	return true;
+}
+
+// Chain cleanly BELOW an already-installed E9 detour on Win10/11 d3d9!EndScene (6A xx B8 imm32; E8 __EH_prolog3).
+static bool HookBottomAfterE9Seh(void *fnEntry, void *nakedStub, void **origOut)
+{
+	BYTE *p = (BYTE *)fnEntry;
+	if (!p || p[0] != 0xE9) return false;
+	BYTE *q = p + 7;
+	if (q[0] != 0xE8) return false; // expect `call __EH_prolog3`
+
+	int32_t origCallRel = 0;
+	memcpy(&origCallRel, q + 1, 4);
+	uintptr_t callTarget = (uintptr_t)(q + 5) + (intptr_t)origCallRel;
+
+	BYTE *tramp = (BYTE *)VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+	if (!tramp) return false;
+	tramp[0] = 0xE8;
+	int32_t newCallRel = (int32_t)(callTarget - (uintptr_t)(tramp + 5));
+	memcpy(tramp + 1, &newCallRel, 4);
+	tramp[5] = 0xE9;
+	int32_t back = (int32_t)((uintptr_t)(q + 5) - (uintptr_t)(tramp + 10));
+	memcpy(tramp + 6, &back, 4);
+	FlushInstructionCache(GetCurrentProcess(), tramp, 10);
+
+	*origOut = tramp;
+	BYTE patch[5];
+	patch[0] = 0xE9;
+	int32_t rel = (int32_t)((uintptr_t)nakedStub - (uintptr_t)(q + 5));
+	memcpy(patch + 1, &rel, 4);
+	if (!PatchBytes(q, patch, 5)) {
+		*origOut = nullptr;
+		VirtualFree(tramp, 0, MEM_RELEASE);
+		return false;
+	}
+	return true;
+}
+
 void InstallD3D9DetourBridgeFromDevice(IDirect3DDevice9 *realDev)
 {
 	if (g_detourBridgeInit || !realDev) return;
@@ -3776,6 +3995,10 @@ void InstallD3D9DetourBridgeFromDevice(IDirect3DDevice9 *realDev)
 			g_d3d9PresentEntry = (D3D9Present_t)vt[17];
 			g_origD3D9Present  = (D3D9Present_t)tramp;
 			okPresent = true;
+		} else if (HookBottomAfterE9Frame(vt[17], (void *)md_bottomPresent_AfterFrame, &g_origPresentAfterFrame)) {
+			g_d3d9PresentEntry = (D3D9Present_t)vt[17];
+			g_origD3D9Present  = (D3D9Present_t)g_origPresentAfterFrame;
+			okPresent = true;
 		}
 	}
 	if (inImg(vt[16])) {
@@ -3784,6 +4007,10 @@ void InstallD3D9DetourBridgeFromDevice(IDirect3DDevice9 *realDev)
 			g_d3d9ResetEntry = (D3D9Reset_t)vt[16];
 			g_origD3D9Reset  = (D3D9Reset_t)tramp;
 			okReset = true;
+		} else if (HookBottomAfterE9Frame(vt[16], (void *)md_bottomReset_AfterFrame, &g_origResetAfterFrame)) {
+			g_d3d9ResetEntry = (D3D9Reset_t)vt[16];
+			g_origD3D9Reset  = (D3D9Reset_t)g_origResetAfterFrame;
+			okReset = true;
 		}
 	}
 	if (inImg(vt[42])) {
@@ -3791,6 +4018,14 @@ void InstallD3D9DetourBridgeFromDevice(IDirect3DDevice9 *realDev)
 		if (HookInlineFn(vt[42], (void *)md_bottomEndScene, &tramp)) {
 			g_d3d9EndSceneEntry = (D3D9EndScene_t)vt[42];
 			g_origD3D9EndScene = (D3D9EndScene_t)tramp;
+			okEndScene = true;
+		} else if (HookBottomAfterE9Seh(vt[42], (void *)md_bottomEndScene_AfterSeh, &g_origEndSceneAfterSeh)) {
+			g_d3d9EndSceneEntry = (D3D9EndScene_t)vt[42];
+			g_origD3D9EndScene = (D3D9EndScene_t)g_origEndSceneAfterSeh;
+			okEndScene = true;
+		} else if (HookBottomAfterE9Frame(vt[42], (void *)md_bottomEndScene_AfterFrame, &g_origEndSceneAfterFrame)) {
+			g_d3d9EndSceneEntry = (D3D9EndScene_t)vt[42];
+			g_origD3D9EndScene = (D3D9EndScene_t)g_origEndSceneAfterFrame;
 			okEndScene = true;
 		}
 	}
