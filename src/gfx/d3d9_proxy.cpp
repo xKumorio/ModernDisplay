@@ -4614,12 +4614,24 @@ bool IsGameWindowDeactivating()
 int QueryExternalSubtickState()
 {
 	typedef int(__cdecl *GetStateFn_t)(void);
-	static bool s_resolved = false;
 	static GetStateFn_t s_fn = nullptr;
-	if (!s_resolved) {
-		s_resolved = true;
-		if (HMODULE hMt = GetModuleHandleA("ModernTick.asi"))
-			s_fn = reinterpret_cast<GetStateFn_t>(GetProcAddress(hMt, "ModernTick_GetState"));
+	static bool         s_gaveUp = false;
+	static DWORD        s_firstTick = 0;
+	static DWORD        s_lastProbe = 0;
+	if (!s_fn && !s_gaveUp) {
+		const DWORD now = GetTickCount();
+		if (!s_firstTick) s_firstTick = now;
+		if (!s_lastProbe || (now - s_lastProbe) >= 1000) {
+			s_lastProbe = now;
+			HMODULE hMt = GetModuleHandleA("ModernTickBySoftikInquisitor.asi");
+			if (!hMt) hMt = GetModuleHandleA("ModernTick.asi");
+			if (hMt) {
+				s_fn = reinterpret_cast<GetStateFn_t>(GetProcAddress(hMt, "ModernTick_GetState"));
+				if (!s_fn) s_gaveUp = true;
+			} else if ((now - s_firstTick) > 15000) {
+				s_gaveUp = true;
+			}
+		}
 	}
 	return s_fn ? s_fn() : 0;
 }
