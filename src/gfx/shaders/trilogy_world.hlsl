@@ -173,17 +173,20 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 	float maxDist = (numCasc >= 3) ? csmSplitDist.z : csmSplitDist.y;
 
 	[branch]
-	if (shadowParams.x > 0.5f && ndotl > 0.02f && viewZ < maxDist) {
-		// Deterministic cascade selection (no screen-space IGN crawl on cascade split!) & fixed gentle PCF when TAA=0
-		float rotAng = (lightMeta.z > 0.5f) ? (IGN(pix + float2(depthTime.w * 7.3f, depthTime.w * 11.1f)) * (2.0f * PI)) : 0.38f;
+	if (shadowParams.x > 0.5f && ndotl > 0.06f && viewZ < maxDist) {
+		// Spatial IGN breaks up diagonal PCF striping with ZERO temporal shimmer when TAA=0!
+		float2 ignCoord = (lightMeta.z > 0.5f) ? (pix + float2(depthTime.w * 7.3f, depthTime.w * 11.1f)) : pix;
+		float rotAng = IGN(ignCoord) * (2.0f * PI);
 		int c = 0;
 		if (numCasc >= 3 && viewZ > csmSplitDist.y) c = 2;
 		else if (numCasc >= 2 && viewZ > csmSplitDist.x) c = 1;
 
+		float nd = saturate(ndotl);
+		float sinTheta = sqrt(max(1.0f - nd * nd, 0.0f));
 		float texelW = (c == 0) ? csmWorldTexel.x : ((c == 1) ? csmWorldTexel.y : csmWorldTexel.z);
-		float pedMul = (matTag == 2u) ? 2.4f : 1.0f;
-		float slopeBias = ((1.0f - saturate(ndotl)) * 1.35f + 0.65f) * pedMul;
-		float sunOff = (matTag == 2u) ? 1.65f : 0.35f;
+		float pedMul = (matTag == 2u) ? 2.2f : 1.0f;
+		float slopeBias = (1.15f + 2.45f * sinTheta) * pedMul;
+		float sunOff = (matTag == 2u) ? 1.85f : (0.65f + 1.15f * sinTheta);
 		float3 biasedP = posW + normW * (texelW * slopeBias) + sunDirW.xyz * (texelW * sunOff);
 		float4 lp = (c == 0) ? mul(float4(biasedP, 1.0f), mCsmVP0)
 		          : ((c == 1) ? mul(float4(biasedP, 1.0f), mCsmVP1)
@@ -207,7 +210,8 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 			sincos(rotAng, s, cs);
 			float radiusPx = (c == 0) ? 1.85f : ((c == 1) ? 1.55f : 1.25f);
 			float stepUv = radiusPx * shadowParams.z;
-			float cmpZ = z - (c == 0 ? 0.00026f : (c == 1 ? 0.00045f : 0.00070f)) - ((matTag == 2u) ? 0.00038f : 0.0f);
+			float baseZBias = (c == 0 ? 0.00055f : (c == 1 ? 0.00095f : 0.00145f));
+			float cmpZ = z - baseZBias * (1.0f + 1.8f * sinTheta) - ((matTag == 2u) ? 0.00045f : 0.0f);
 
 			float sum = 0.0f;
 			[unroll]
@@ -509,11 +513,11 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float3 aoMul = (featureFlags.y > 0.5f) ? GtaoMultiBounce(aoFinal, saturate(colorLin)) : float3(aoFinal, aoFinal, aoFinal);
 	lit *= aoMul;
 
-	// 3) True UE4 Directional Sunlight vs Clean Cool Skylight Shadows (ZERO double-darkening on already-shaded sides!)
+	// 3) True UE4 Directional Sunlight vs Clean Cool Skylight Shadows (ZERO shadow acne on grazing walls!)
 	float rainDamp = 1.0f - saturate(weatherParams.x * 0.90f);
 	float shEnable = (shadowParams.x > 0.5f && camPosW.w < 0.5f && matTag != 3u) ? 1.0f : 0.0f;
 	float shAmt = shadowParams.y * lerp(1.0f, 0.48f, lightMeta.w) * shEnable * rainDamp;
-	float shadowMask = (1.0f - csmVis) * smoothstep(0.02f, 0.22f, ndotlGeom) * (1.0f - emissiveProtect * 0.85f);
+	float shadowMask = (1.0f - csmVis) * smoothstep(0.08f, 0.28f, ndotlGeom) * (1.0f - emissiveProtect * 0.85f);
 	float3 shFill = lerp(float3(0.50f, 0.55f, 0.65f), saturate(skylightCol.rgb * 0.80f + float3(0.32f, 0.36f, 0.44f)), 0.55f);
 	lit = lerp(lit, lit * shFill, shadowMask * shAmt * 0.62f);
 
@@ -552,7 +556,8 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float3 hemiGround = lerp(float3(0.18f, 0.17f, 0.15f), saturate(uplightCol.rgb * 0.65f + float3(0.10f, 0.09f, 0.08f)), 0.50f);
 	float3 hemiTint = lerp(hemiGround, hemiSky, saturate(N.z * 0.5f + 0.5f));
 	float shadowSideBoost = 1.0f - ndotl * csmVis * 0.55f;
-	lit += colorLin * hemiTint * (0.16f * shadowSideBoost * atm * aoFinal * (1.0f - emissiveProtect));
+	lit += (colorLin * 0.22f + float3(0.004f, 0.0045f, 0.005f) * dayWeight * smoothstep(0.002f, 0.02f, origLuma)) *
+	       hemiTint * (shadowSideBoost * atm * aoFinal * (1.0f - emissiveProtect));
 
 	// 5-7) Material-specific PBR (weighted by exact 4x MSAA tagCov -> ZERO 1x jagged car/ped outlines!)
 	[branch]
@@ -580,16 +585,16 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 
 			// Guard rubber/wheel-wells/undercarriage from fake sky glow while keeping glossy dark paint richly reflective!
 			float rubberGuard = smoothstep(-0.35f, 0.12f, N.z) * smoothstep(0.003f, 0.018f, origLuma + saturate(N.z) * 0.02f);
-			float fresCoat = (0.055f + 0.38f * pow(1.0f - ndotv, 3.8f)) * glossMask * rubberGuard;
-			lit += envRefl * (fresCoat * 0.74f * extScale * (0.45f + 0.55f * aoFinal));
+			float fresCoat = (0.045f + 0.30f * pow(1.0f - ndotv, 4.0f)) * glossMask * rubberGuard;
+			lit += envRefl * (fresCoat * 0.66f * extScale * (0.45f + 0.55f * aoFinal));
 
 			if (camPosW.w < 0.5f) {
-				// 3) Crisp Dual-Lobe UE4 MSM_ClearCoat sun specular (sharp automotive lacquer + sleek metallic sheen!)
-				float coatRough = clamp(0.09f + saturate(viewZ * 0.0035f) * 0.24f, 0.09f, 0.38f);
-				float baseRough = clamp(0.32f + saturate(viewZ * 0.0030f) * 0.22f, 0.32f, 0.60f);
-				float carSpec = (EvalGgxSpec(N, V, sunDirW.xyz, coatRough) * 1.05f +
-				                 EvalGgxSpec(N, V, sunDirW.xyz, baseRough) * 0.32f) * csmVis * glossMask * rubberGuard * rainDamp;
-				lit += sunColor.rgb * min(carSpec * lerp(1.22f, 0.40f, lightMeta.w), 2.40f);
+				// 3) Smooth Dual-Lobe UE4 MSM_ClearCoat sun specular (ZERO harsh white plastic edge lines on low-poly bevels!)
+				float coatRough = clamp(0.16f + saturate(viewZ * 0.0035f) * 0.24f, 0.16f, 0.44f);
+				float baseRough = clamp(0.38f + saturate(viewZ * 0.0030f) * 0.22f, 0.38f, 0.64f);
+				float carSpec = (EvalGgxSpec(N, V, sunDirW.xyz, coatRough) * 0.85f +
+				                 EvalGgxSpec(N, V, sunDirW.xyz, baseRough) * 0.28f) * csmVis * glossMask * rubberGuard * rainDamp;
+				lit += sunColor.rgb * min(carSpec * lerp(0.88f, 0.32f, lightMeta.w), 1.40f);
 			}
 		}
 	} else if (matTag == 2u) {

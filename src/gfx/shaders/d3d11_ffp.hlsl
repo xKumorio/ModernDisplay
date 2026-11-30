@@ -636,7 +636,7 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 			// so cutout fences, railings, palm leaves, and trees stay solid inside and anti-aliased on edges
 			// without lifting transparent fence gaps into dithered stipple dots.
 			float aRef = asfloat(psFlags.y);
-			float fw = clamp(fwidth(cur.a), 0.02f, 0.35f);
+			float fw = clamp(fwidth(cur.a), 0.02f, 0.18f);
 			cur.a = saturate((cur.a - aRef) / fw + 0.5f);
 			clip(cur.a - 0.05f);
 		} else {
@@ -682,7 +682,7 @@ FfpPixelOutput ps_ffp_1tex_fog_at(VsToPs inp)
 	if (alphaFunc != 0u) {
 		if (psFlags.x & (1u << 12u)) {
 			float aRef = asfloat(psFlags.y);
-			float fw = clamp(fwidth(cur.a), 0.02f, 0.35f);
+			float fw = clamp(fwidth(cur.a), 0.02f, 0.18f);
 			cur.a = saturate((cur.a - aRef) / fw + 0.5f);
 			clip(cur.a - 0.05f);
 		} else {

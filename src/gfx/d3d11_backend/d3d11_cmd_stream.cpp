@@ -632,9 +632,9 @@ bool D3D11Executor::Init(ID3D11Device *dev)
 		D3D11_RASTERIZER_DESC crd = {};
 		crd.FillMode = D3D11_FILL_SOLID;
 		crd.CullMode = D3D11_CULL_NONE;
-		crd.DepthBias = 55;
-		crd.SlopeScaledDepthBias = 1.85f;
-		crd.DepthBiasClamp = 0.020f;
+		crd.DepthBias = 250;
+		crd.SlopeScaledDepthBias = 3.50f;
+		crd.DepthBiasClamp = 0.025f;
 		crd.DepthClipEnable = FALSE; // Depth-clamp (pancake) tall buildings sunward of cascade near plane!
 		dev->CreateRasterizerState(&crd, &m_csmRast);
 
