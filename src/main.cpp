@@ -23,6 +23,7 @@ typedef BOOL(WINAPI *ClientToScreen_t)(HWND, LPPOINT);
 typedef LRESULT(WINAPI *DispatchMessageA_t)(const MSG *);
 typedef LRESULT(WINAPI *DispatchMessageW_t)(const MSG *);
 typedef int(WINAPI *MultiByteToWideChar_t)(UINT, DWORD, LPCCH, int, LPWSTR, int);
+typedef void(WINAPI *RaiseException_t)(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 static bool IsWindows10OrNewer()
 {
@@ -48,6 +49,7 @@ static ClientToScreen_t    g_origClientToScreen = nullptr;
 static DispatchMessageA_t  g_origDispatchMessageA = nullptr;
 static DispatchMessageW_t  g_origDispatchMessageW = nullptr;
 static MultiByteToWideChar_t g_origMultiByteToWideChar = nullptr;
+static RaiseException_t    g_origRaiseException = nullptr;
 static bool                g_d3d9Hooked = false;
 static bool                g_d3d9Incompatible = false;
 static HMODULE             g_pinnedD3D9 = nullptr;
@@ -211,6 +213,20 @@ static bool IsValidUtf8WithHighBytes(const char *s, int len, bool &hasHigh)
 		i += need + 1;
 	}
 	return true;
+}
+
+static void WINAPI hkRaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags,
+                                    DWORD nNumberOfArguments, const ULONG_PTR *lpArguments)
+{
+	// 0x406D1388 is MS_VC_EXCEPTION (SetThreadName for Visual Studio debugger), raised by D3D11/DXGI
+	// GPU driver worker threads (e.g. nvwgf2um.dll) inside __try/__except. Without a debugger attached
+	// it is a pure no-op — EXCEPT modloader.asi's VectoredExceptionHandler intercepts it BEFORE the
+	// driver's __except, logs "Unhandled exception 0x406D1388", shuts down Mod Loader mid-game, unloads
+	// all std.*.dll plugins, and crashes gta_sa.exe with 0xC0000005!
+	if (dwExceptionCode == 0x406D1388u && !IsDebuggerPresent())
+		return;
+	if (g_origRaiseException)
+		g_origRaiseException(dwExceptionCode, dwExceptionFlags, nNumberOfArguments, lpArguments);
 }
 
 static int WINAPI hkMultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCCH lpMultiByteStr, int cbMultiByte,
@@ -976,6 +992,14 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
 				    g_origClientToScreen ? 1 : 0, g_origSetCursorPos ? 1 : 0,
 				    g_origClipCursor ? 1 : 0, g_origDispatchMessageA ? 1 : 0,
 				    g_origDispatchMessageW ? 1 : 0);
+			}
+		}
+		if (HMODULE kbRe = GetModuleHandleA("kernelbase.dll")) {
+			void *fnRe = (void *)GetProcAddress(kbRe, "RaiseException");
+			void *trampRe = nullptr;
+			if (fnRe && HookHotpatchFn(fnRe, (void *)hkRaiseException, &trampRe)) {
+				g_origRaiseException = (RaiseException_t)trampRe;
+				Log("Compatibility: kernelbase!RaiseException guard active (prevents modloader.asi 0x406D1388 shutdown)");
 			}
 		}
 		if (GetACP() == CP_UTF8) {
