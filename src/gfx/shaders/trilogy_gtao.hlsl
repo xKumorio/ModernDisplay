@@ -113,14 +113,21 @@ void cs_downsample_depth(uint3 tid : SV_DispatchThreadID)
 	float z01 = t_depthSrc.Load(int3(min(p + int2(0, 1), maxP), 0));
 	float z11 = t_depthSrc.Load(int3(min(p + int2(1, 1), maxP), 0));
 
-	// Depth-weighted average favoring closer surfaces (prevents background bleeding into foreground)
+	// Smooth-plane-preserving 2x2 depth downsample:
+	// On smooth sloped planes (walls, stairs, yards), use exact arithmetic average (ZERO zMin bias -> ZERO diagonal stripes!).
+	// Only bias toward zMin across true depth discontinuities (silhouettes) to prevent background bleeding!
 	float zMin = min(min(z00, z10), min(z01, z11));
-	float invRange = 1.0 / max(zMin * 0.15, 0.05);
-	float w00 = exp(-abs(z00 - zMin) * invRange);
-	float w10 = exp(-abs(z10 - zMin) * invRange);
-	float w01 = exp(-abs(z01 - zMin) * invRange);
-	float w11 = exp(-abs(z11 - zMin) * invRange);
-	u_depthDst[tid.xy] = (z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11) / max(w00 + w10 + w01 + w11, 1e-5);
+	float zMax = max(max(z00, z10), max(z01, z11));
+	if ((zMax - zMin) < max(zMin * 0.045, 0.06)) {
+		u_depthDst[tid.xy] = 0.25 * (z00 + z10 + z01 + z11);
+	} else {
+		float invRange = 1.0 / max(zMin * 0.15, 0.05);
+		float w00 = exp(-abs(z00 - zMin) * invRange);
+		float w10 = exp(-abs(z10 - zMin) * invRange);
+		float w01 = exp(-abs(z01 - zMin) * invRange);
+		float w11 = exp(-abs(z11 - zMin) * invRange);
+		u_depthDst[tid.xy] = (z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11) / max(w00 + w10 + w01 + w11, 1e-5);
+	}
 }
 
 // ============================================================================
@@ -245,20 +252,26 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 		for (int step = 0; step < stepsPerSide; ++step) {
 			// Quadratic-ish distribution concentrates samples right in tight contact crevices!
 			float t = ((float)step + noiseStep) / (float)stepsPerSide;
-			float stepPx = max(t * t * screenRadiusPx, 1.25);
+			float stepPx = max(t * t * screenRadiusPx, 1.5);
 			float2 uvOff = omega * stepPx * g_sizeInv.zw;
-			float mip = clamp(log2(max(stepPx, 1.0)) - 2.2, 0.0, 3.0);
+			int mipI = (int)clamp(floor(log2(max(stepPx, 1.0)) - 2.0), 0.0, 3.0);
+			float mipScale = exp2((float)mipI);
+			float2 mipDims = max(floor(g_sizeInv.xy / mipScale), float2(1.0, 1.0));
+			float2 invMipDims = 1.0 / mipDims;
+			float effBias = max(aoBias, 0.048) + (float)mipI * 0.022;
 
-			// +omega direction
+			// +omega direction: snap UV to the EXACT mip texel center where sZ is stored!
+			// Reconstructing sPos at unsnapped sUV with point-sampled sZ caused diagonal self-occlusion stripes on every sloped wall/stairs!
 			{
 				float2 sUV = uv + uvOff;
 				if (all(sUV >= 0.0) && all(sUV <= 1.0)) {
-					float sZ = t_linDepth.SampleLevel(s_pointClamp, sUV, mip);
-					float3 sPos = ReconstructViewPos(sUV, sZ);
+					float2 sUvSnap = (floor(sUV * mipDims) + 0.5) * invMipDims;
+					float sZ = t_linDepth.SampleLevel(s_pointClamp, sUvSnap, (float)mipI);
+					float3 sPos = ReconstructViewPos(sUvSnap, sZ);
 					float3 delta = sPos - viewPos;
 					float dist = length(delta);
 					if (dist > 1e-4) {
-						float hCos = dot(delta, viewVec) / dist - max(aoBias * 0.85, 0.032);
+						float hCos = dot(delta, viewVec) / dist - effBias;
 						float w = saturate((dist - falloffStart) * invFalloff);
 						float thickFade = saturate((dist - falloffEnd) / max(aoRadius * (0.25 + aoThickness * 1.25), 0.05));
 						float atten = saturate(w * w * (0.75 + 0.25 * aoThickness) + thickFade);
@@ -271,12 +284,13 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 			{
 				float2 sUV = uv - uvOff;
 				if (all(sUV >= 0.0) && all(sUV <= 1.0)) {
-					float sZ = t_linDepth.SampleLevel(s_pointClamp, sUV, mip);
-					float3 sPos = ReconstructViewPos(sUV, sZ);
+					float2 sUvSnap = (floor(sUV * mipDims) + 0.5) * invMipDims;
+					float sZ = t_linDepth.SampleLevel(s_pointClamp, sUvSnap, (float)mipI);
+					float3 sPos = ReconstructViewPos(sUvSnap, sZ);
 					float3 delta = sPos - viewPos;
 					float dist = length(delta);
 					if (dist > 1e-4) {
-						float hCos = dot(delta, viewVec) / dist - max(aoBias * 0.85, 0.032);
+						float hCos = dot(delta, viewVec) / dist - effBias;
 						float w = saturate((dist - falloffStart) * invFalloff);
 						float thickFade = saturate((dist - falloffEnd) / max(aoRadius * (0.25 + aoThickness * 1.25), 0.05));
 						float atten = saturate(w * w * (0.75 + 0.25 * aoThickness) + thickFade);
