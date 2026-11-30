@@ -269,33 +269,22 @@ bool TrilogyAO::EnsureSize(UINT w, UINT h, bool halfRes)
 	return true;
 }
 
-void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
-                      ID3D11Texture2D *colorTex,
-                      ID3D11RenderTargetView *colorRtv,
-                      ID3D11ShaderResourceView *depthDirectSrv,
-                      UINT w, UINT h,
-                      const FrameCameraParams &cam)
+ID3D11ShaderResourceView *TrilogyAO::ComputeDepthAndAO(ID3D11DeviceContext *ctx,
+                                                       ID3D11ShaderResourceView *depthDirectSrv,
+                                                       UINT w, UINT h,
+                                                       const FrameCameraParams &cam)
 {
-	if (!ctx || !m_csGtao || !colorTex || !colorRtv || !depthDirectSrv || w < 64 || h < 64)
-		return;
+	if (!ctx || !m_csPrefilter || !m_csGtao || !depthDirectSrv || w < 64 || h < 64)
+		return nullptr;
 
 	const int quality = g_cfg.aoQuality;
-	if (quality <= 0 || (!g_cfg.aoDebug && g_cfg.aoStrength <= 0.001f)) {
-		m_hasPrevVP = false;
-		return;
-	}
-
+	const bool runAo  = (quality > 0) && (g_cfg.aoDebug || g_cfg.aoStrength > 0.001f);
 	const bool halfRes = (quality == 1);
-	if (!EnsureSize(w, h, halfRes)) return;
+	if (!EnsureSize(w, h, halfRes)) return nullptr;
 
-	// Ensure depth DSV & color RTV are unbound before reading them as SRVs!
 	ID3D11RenderTargetView *nullRtvs[5] = {};
 	ctx->OMSetRenderTargets(5, nullRtvs, nullptr);
 
-	// Fast VRAM->VRAM snapshot of finished 3D color buffer (~15 us)
-	ctx->CopyResource(m_colorCopyTex, colorTex);
-
-	// Build exact projection parameters from captured GTA:SA projection matrix
 	const float nearZ = (cam.nearZ > 0.05f && cam.nearZ < 50.0f) ? cam.nearZ : 0.9f;
 	const float farZ  = (cam.farZ > nearZ + 5.0f && cam.farZ < 20000.0f) ? cam.farZ : 1000.0f;
 	float pScaleX = fabsf(cam.projScaleX);
@@ -305,7 +294,6 @@ void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
 	float projA = (cam.projA > 0.95f && cam.projA < 1.5f) ? cam.projA : (farZ / (farZ - nearZ));
 	float projB = (cam.projB < -0.01f && cam.projB > -200.0f) ? cam.projB : (-nearZ * farZ / (farZ - nearZ));
 
-	// Interior profile subtly increases radius (+10%, matches Trilogy BP_InteriorPostProcess 60cm vs 50cm)
 	const float effRadius = cam.inInterior ? (g_cfg.aoRadius * 1.12f) : g_cfg.aoRadius;
 	const float fadeEnd   = g_cfg.aoFadeDist;
 	const float fadeStart = fadeEnd * 0.65f;
@@ -313,7 +301,7 @@ void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
 	int numSlices = 2, stepsPerSide = 4;
 	if (quality == 1)      { numSlices = 2; stepsPerSide = 3; }
 	else if (quality == 2) { numSlices = 2; stepsPerSide = 4; }
-	else                   { numSlices = 4; stepsPerSide = 5; } // UE4 @Cine r.GTAO.NumAngles=4
+	else                   { numSlices = 4; stepsPerSide = 5; }
 
 	GtaoCBData cb = {};
 	cb.sizeInv[0]     = (float)w;
@@ -346,7 +334,7 @@ void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
 	cb.flags[3]       = g_cfg.aoDebug ? 1.0f : 0.0f;
 
 	bool canReproj = false;
-	if (g_cfg.aoTemporal && cam.hasViewProj && m_hasPrevVP) {
+	if (cam.hasViewProj && m_hasPrevVP) {
 		float invCurVP[16];
 		if (InvertMat4(cam.viewProj, invCurVP)) {
 			MulMat4(invCurVP, m_prevVP, cb.reprojMat);
@@ -361,7 +349,7 @@ void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
 	ID3D11ShaderResourceView  *nullSrvs[5] = {};
 	ID3D11UnorderedAccessView *nullUavs[1] = {};
 
-	// ---- Pass 1A: Hardware Depth -> Linear Depth mip 0 ----
+	// Pass 1A: Hardware Depth -> Linear Depth mip 0
 	WriteCB(ctx, m_cb, cb);
 	ctx->CSSetShader(m_csPrefilter, nullptr, 0);
 	ctx->CSSetShaderResources(0, 1, &depthDirectSrv);
@@ -370,7 +358,7 @@ void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
 	ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
 	ctx->CSSetShaderResources(0, 1, nullSrvs);
 
-	// ---- Pass 1B: Build Linear Depth Mip Pyramid (mips 1..3) ----
+	// Pass 1B: Build Linear Depth Mip Pyramid (mips 1..3)
 	ctx->CSSetShader(m_csDownsample, nullptr, 0);
 	UINT srcW = w, srcH = h;
 	for (int m = 1; m < kDepthMips; ++m) {
@@ -389,65 +377,66 @@ void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
 		srcW = dstW; srcH = dstH;
 	}
 
-	// ---- Pass 2: Main Horizon-Based GTAO ----
-	WriteCB(ctx, m_cb, cb);
-	ctx->CSSetShader(m_csGtao, nullptr, 0);
-	ctx->CSSetShaderResources(0, 1, &m_linDepthSrv);
-	ctx->CSSetUnorderedAccessViews(0, 1, &m_rawAoUav, nullptr);
-	ctx->Dispatch((m_aoW + 7u) / 8u, (m_aoH + 7u) / 8u, 1u);
-	ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-	ctx->CSSetShaderResources(0, 1, nullSrvs);
-
-	// ---- Pass 3: Edge-Aware Bilateral Spatial Denoise (H then V) ----
-	ctx->CSSetShader(m_csDenoise, nullptr, 0);
-	cb.passDir[0] = 1.0f; cb.passDir[1] = 0.0f; cb.passDir[2] = halfRes ? 1.0f : 0.0f; cb.passDir[3] = 0.0f;
-	WriteCB(ctx, m_cb, cb);
-	{
-		ID3D11ShaderResourceView *srvs[2] = { m_rawAoSrv, m_linDepthMipSrv[0] };
-		ctx->CSSetShaderResources(0, 2, srvs);
-		ctx->CSSetUnorderedAccessViews(0, 1, &m_denoiseUav[0], nullptr);
-		ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
-		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-		ctx->CSSetShaderResources(0, 2, nullSrvs);
-	}
-	cb.passDir[0] = 0.0f; cb.passDir[1] = 1.0f; cb.passDir[2] = 0.0f; cb.passDir[3] = 0.0f;
-	WriteCB(ctx, m_cb, cb);
-	{
-		ID3D11ShaderResourceView *srvs[2] = { m_denoiseSrv[0], m_linDepthMipSrv[0] };
-		ctx->CSSetShaderResources(0, 2, srvs);
-		ctx->CSSetUnorderedAccessViews(0, 1, &m_denoiseUav[1], nullptr);
-		ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
-		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-		ctx->CSSetShaderResources(0, 2, nullSrvs);
-	}
-
-	// ---- Pass 4: Temporal Reprojection Filter (when ao_temporal=1) ----
-	ID3D11ShaderResourceView *finalAoSrv = m_denoiseSrv[1];
-	if (g_cfg.aoTemporal) {
-		const int prevIdx = m_histIdx;
-		const int curIdx  = m_histIdx ^ 1;
-		cb.passDir[0] = 0.0f; cb.passDir[1] = 0.0f; cb.passDir[2] = 0.0f;
-		cb.passDir[3] = canReproj ? 1.0f : 0.0f;
+	ID3D11ShaderResourceView *finalAoSrv = nullptr;
+	if (runAo) {
+		// Pass 2: Main Horizon-Based GTAO
 		WriteCB(ctx, m_cb, cb);
-
-		ID3D11ShaderResourceView *srvs[5] = {
-			m_denoiseSrv[1], m_histAoSrv[prevIdx], depthDirectSrv, m_linDepthMipSrv[0], m_prevDepthSrv
-		};
-		ctx->CSSetShader(m_csTemporal, nullptr, 0);
-		ctx->CSSetShaderResources(0, 5, srvs);
-		ctx->CSSetUnorderedAccessViews(0, 1, &m_histAoUav[curIdx], nullptr);
-		ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+		ctx->CSSetShader(m_csGtao, nullptr, 0);
+		ctx->CSSetShaderResources(0, 1, &m_linDepthSrv);
+		ctx->CSSetUnorderedAccessViews(0, 1, &m_rawAoUav, nullptr);
+		ctx->Dispatch((m_aoW + 7u) / 8u, (m_aoH + 7u) / 8u, 1u);
 		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-		ctx->CSSetShaderResources(0, 5, nullSrvs);
+		ctx->CSSetShaderResources(0, 1, nullSrvs);
 
-		// Copy linear depth mip 0 -> m_prevDepthTex for next frame's disocclusion check
-		ctx->CopySubresourceRegion(m_prevDepthTex, 0, 0, 0, 0, m_linDepthTex, 0, nullptr);
-		finalAoSrv = m_histAoSrv[curIdx];
-		m_histIdx = curIdx;
+		// Pass 3: Edge-Aware Bilateral Spatial Denoise (H then V)
+		ctx->CSSetShader(m_csDenoise, nullptr, 0);
+		cb.passDir[0] = 1.0f; cb.passDir[1] = 0.0f; cb.passDir[2] = halfRes ? 1.0f : 0.0f; cb.passDir[3] = 0.0f;
+		WriteCB(ctx, m_cb, cb);
+		{
+			ID3D11ShaderResourceView *srvs[2] = { m_rawAoSrv, m_linDepthMipSrv[0] };
+			ctx->CSSetShaderResources(0, 2, srvs);
+			ctx->CSSetUnorderedAccessViews(0, 1, &m_denoiseUav[0], nullptr);
+			ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+			ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+			ctx->CSSetShaderResources(0, 2, nullSrvs);
+		}
+		cb.passDir[0] = 0.0f; cb.passDir[1] = 1.0f; cb.passDir[2] = 0.0f; cb.passDir[3] = 0.0f;
+		WriteCB(ctx, m_cb, cb);
+		{
+			ID3D11ShaderResourceView *srvs[2] = { m_denoiseSrv[0], m_linDepthMipSrv[0] };
+			ctx->CSSetShaderResources(0, 2, srvs);
+			ctx->CSSetUnorderedAccessViews(0, 1, &m_denoiseUav[1], nullptr);
+			ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+			ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+			ctx->CSSetShaderResources(0, 2, nullSrvs);
+		}
+
+		finalAoSrv = m_denoiseSrv[1];
+		if (g_cfg.aoTemporal) {
+			const int prevIdx = m_histIdx;
+			const int curIdx  = m_histIdx ^ 1;
+			cb.passDir[0] = 0.0f; cb.passDir[1] = 0.0f; cb.passDir[2] = 0.0f;
+			cb.passDir[3] = canReproj ? 1.0f : 0.0f;
+			WriteCB(ctx, m_cb, cb);
+
+			ID3D11ShaderResourceView *srvs[5] = {
+				m_denoiseSrv[1], m_histAoSrv[prevIdx], depthDirectSrv, m_linDepthMipSrv[0], m_prevDepthSrv
+			};
+			ctx->CSSetShader(m_csTemporal, nullptr, 0);
+			ctx->CSSetShaderResources(0, 5, srvs);
+			ctx->CSSetUnorderedAccessViews(0, 1, &m_histAoUav[curIdx], nullptr);
+			ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+			ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+			ctx->CSSetShaderResources(0, 5, nullSrvs);
+
+			finalAoSrv = m_histAoSrv[curIdx];
+			m_histIdx = curIdx;
+		}
 	}
 	ctx->CSSetShader(nullptr, nullptr, 0);
 
-	// Update previous frame viewProj for temporal reprojection
+	// Always save linear depth mip 0 -> m_prevDepthTex so downstream temporal passes (TAA/SSR/AO) stay synchronized
+	ctx->CopySubresourceRegion(m_prevDepthTex, 0, 0, 0, 0, m_linDepthTex, 0, nullptr);
 	if (cam.hasViewProj) {
 		memcpy(m_prevVP, cam.viewProj, sizeof(m_prevVP));
 		m_hasPrevVP = true;
@@ -455,8 +444,25 @@ void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
 		m_hasPrevVP = false;
 	}
 	++m_frameIdx;
+	return finalAoSrv;
+}
 
-	// ---- Pass 5: Composite onto 3D Color Buffer (Linear-Space Multi-Bounce) ----
+void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
+                      ID3D11Texture2D *colorTex,
+                      ID3D11RenderTargetView *colorRtv,
+                      ID3D11ShaderResourceView *depthDirectSrv,
+                      UINT w, UINT h,
+                      const FrameCameraParams &cam)
+{
+	if (!ctx || !m_csGtao || !colorTex || !colorRtv || !depthDirectSrv || w < 64 || h < 64)
+		return;
+	ID3D11ShaderResourceView *finalAoSrv = ComputeDepthAndAO(ctx, depthDirectSrv, w, h, cam);
+	if (!finalAoSrv) return;
+
+	ctx->CopyResource(m_colorCopyTex, colorTex);
+
+	ID3D11ShaderResourceView *nullSrvs[2] = {};
+	ID3D11RenderTargetView   *nullRtvs[1] = {};
 	D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
 	ctx->OMSetRenderTargets(1, &colorRtv, nullptr);
 	ctx->RSSetViewports(1, &vp);
@@ -472,7 +478,6 @@ void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
 	ctx->PSSetShaderResources(0, 2, psSrvs);
 	ctx->Draw(3, 0);
 
-	// Cleanly unbind all SRVs/RTVs so caller's BindReplayTargets() never hits a DSV/RTV/SRV hazard
 	ctx->PSSetShaderResources(0, 2, nullSrvs);
 	ctx->OMSetRenderTargets(1, nullRtvs, nullptr);
 }

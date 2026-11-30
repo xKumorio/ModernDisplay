@@ -16,17 +16,45 @@ void ComputeDisplayViewport(UINT gameW, UINT gameH, UINT swapW, UINT swapH, Scal
                             float &vpX, float &vpY, float &vpW, float &vpH,
                             bool *usePointOut = nullptr, bool *needBarsOut = nullptr);
 
+struct GtaPointLight {
+	float pos[3]    = {};
+	float radius    = 0.0f;
+	float dir[3]    = {};
+	float type      = 0.0f; // 0=point, 1=spot/directional
+	float color[3]  = {};
+	float intensity = 0.0f;
+};
+
 struct FrameCameraParams {
-	float nearZ       = 0.9f;
-	float farZ        = 1000.0f;
-	float projScaleX  = 0.0f;
-	float projScaleY  = 1.428f;
-	float projA       = 0.0f;
-	float projB       = 0.0f;
-	float viewMat[16] = {};
-	float viewProj[16]= {};
-	bool  hasViewProj = false;
-	bool  inInterior  = false;
+	static constexpr int kMaxLights = 16;
+
+	float nearZ         = 0.9f;
+	float farZ          = 1000.0f;
+	float projScaleX    = 0.0f;
+	float projScaleY    = 1.428f;
+	float projA         = 0.0f;
+	float projB         = 0.0f;
+	float viewMat[16]   = {};
+	float viewProj[16]  = {};
+	float camPos[3]     = {};
+	float sunDir[3]     = { 0.3f, 0.5f, 0.8f };
+	float skyTop[3]     = { 0.35f, 0.55f, 0.85f };
+	float skyBot[3]     = { 0.65f, 0.78f, 0.92f };
+	float clockHours    = 12.0f;
+	int   oldWeather    = 0;
+	int   newWeather    = 0;
+	float weatherInterp = 0.0f;
+	float rain          = 0.0f;
+	float wetRoads      = 0.0f;
+	float heatHaze      = 0.0f;
+	float fogStart      = 10.0f;
+	float waterLevel    = 0.0f;
+	float underWater    = 0.0f;
+	float timeSec       = 0.0f;
+	int   numLights     = 0;
+	GtaPointLight lights[kMaxLights] = {};
+	bool  hasViewProj   = false;
+	bool  inInterior    = false;
 };
 
 struct PrePresentResult {

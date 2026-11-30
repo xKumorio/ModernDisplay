@@ -41,6 +41,18 @@ if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_denoise /Vn kTrilogyAoDenoiseCS /Fh build\obj\trilogy_ao_denoise_cs_bc.h src\gfx\shaders\trilogy_gtao.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_temporal /Vn kTrilogyAoTemporalCS /Fh build\obj\trilogy_ao_temporal_cs_bc.h src\gfx\shaders\trilogy_gtao.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_apply_ao /Vn kTrilogyAoApplyPS /Fh build\obj\trilogy_ao_apply_ps_bc.h src\gfx\shaders\trilogy_gtao.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T vs_5_0 /E vs_csm_inst /Vn kTrilogyCsmInstVS /Fh build\obj\trilogy_csm_inst_vs_bc.h src\gfx\shaders\trilogy_csm.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_csm_cutout /Vn kTrilogyCsmCutoutPS /Fh build\obj\trilogy_csm_cutout_ps_bc.h src\gfx\shaders\trilogy_csm.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_trilogy_base /Vn kTrilogyWorldCS /Fh build\obj\trilogy_world_cs_bc.h src\gfx\shaders\trilogy_world.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_trilogy_fx /Vn kTrilogyFxCS /Fh build\obj\trilogy_fx_cs_bc.h src\gfx\shaders\trilogy_fx.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_ssr_trace /Vn kTrilogySsrTraceCS /Fh build\obj\trilogy_ssr_trace_cs_bc.h src\gfx\shaders\trilogy_ssr.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_ssr_temporal /Vn kTrilogySsrTemporalCS /Fh build\obj\trilogy_ssr_temporal_cs_bc.h src\gfx\shaders\trilogy_ssr.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_ssr_composite /Vn kTrilogySsrCompositeCS /Fh build\obj\trilogy_ssr_composite_cs_bc.h src\gfx\shaders\trilogy_ssr.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_taa /Vn kTrilogyTaaCS /Fh build\obj\trilogy_taa_cs_bc.h src\gfx\shaders\trilogy_post.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_bloom_prefilter /Vn kTrilogyBloomPreCS /Fh build\obj\trilogy_bloom_pre_cs_bc.h src\gfx\shaders\trilogy_post.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_bloom_down /Vn kTrilogyBloomDownCS /Fh build\obj\trilogy_bloom_down_cs_bc.h src\gfx\shaders\trilogy_post.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_bloom_up /Vn kTrilogyBloomUpCS /Fh build\obj\trilogy_bloom_up_cs_bc.h src\gfx\shaders\trilogy_post.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_tonemap /Vn kTrilogyTonemapPS /Fh build\obj\trilogy_tonemap_ps_bc.h src\gfx\shaders\trilogy_post.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_blit /Vn kBlitVS /Fh build\obj\blit_vs_bc.h src\gfx\shaders\present_hud.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_blit_gamma /Vn kBlitGammaPS /Fh build\obj\blit_gamma_ps_bc.h src\gfx\shaders\present_hud.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_hud /Vn kHudVS /Fh build\obj\hud_vs_bc.h src\gfx\shaders\present_hud.hlsl || exit /b 1
@@ -61,7 +73,7 @@ if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_clear /Vn kUtilClearPS /Fh build\obj\util_clear_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 
 cl /nologo /MP /c /O2 /GL /Gw /arch:SSE2 /fp:fast /Z7 /MT /EHsc /W4 /WX- /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX /Isrc /Ibuild\obj /Fobuild\obj\ ^
-	src\main.cpp src\core\*.cpp src\gfx\*.cpp src\gfx\d3d11_backend\*.cpp || exit /b 1
+	src\main.cpp src\core\*.cpp src\gfx\*.cpp src\gfx\trilogy\*.cpp src\gfx\d3d11_backend\*.cpp || exit /b 1
 
 link /nologo /DLL /LTCG /DEBUG:FULL /INCREMENTAL:NO /OPT:REF /OPT:ICF "/PDB:build\ModernDisplay.pdb" "/OUT:build\ModernDisplay.asi" build\obj\*.obj ^
 	user32.lib kernel32.lib ole32.lib windowscodecs.lib d3d11.lib dxgi.lib dxguid.lib || exit /b 1

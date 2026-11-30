@@ -17,6 +17,8 @@
 #include "util_blit_ps_bc.h"
 #include "util_clear_vs_bc.h"
 #include "util_clear_ps_bc.h"
+#include "trilogy_csm_inst_vs_bc.h"
+#include "trilogy_csm_cutout_ps_bc.h"
 
 #include <algorithm>
 #include <intrin.h>
@@ -605,6 +607,46 @@ bool D3D11Executor::Init(ID3D11Device *dev)
 		D3D11_DEPTH_STENCIL_DESC dsd = {};
 		dsd.DepthEnable = FALSE;
 		dev->CreateDepthStencilState(&dsd, &m_utilDsOff);
+	}
+
+	// 3-Cascade UE4-style CSM shadow map resources (depth-only + alpha-cutout foliage + skinned peds)
+	{
+		dev->CreateVertexShader(kTrilogyCsmInstVS, sizeof(kTrilogyCsmInstVS), nullptr, &m_csmInstVS);
+		dev->CreatePixelShader(kTrilogyCsmCutoutPS, sizeof(kTrilogyCsmCutoutPS), nullptr, &m_csmCutoutPS);
+
+		D3D11_RASTERIZER_DESC crd = {};
+		crd.FillMode = D3D11_FILL_SOLID;
+		crd.CullMode = D3D11_CULL_NONE;
+		crd.DepthBias = 60;
+		crd.SlopeScaledDepthBias = 1.6f;
+		crd.DepthBiasClamp = 0.02f;
+		crd.DepthClipEnable = TRUE;
+		dev->CreateRasterizerState(&crd, &m_csmRast);
+
+		D3D11_DEPTH_STENCIL_DESC cdsd = {};
+		cdsd.DepthEnable = TRUE;
+		cdsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+		cdsd.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+		dev->CreateDepthStencilState(&cdsd, &m_csmDsState);
+
+		makeDynCB(64u, m_csmFrameCB);
+		makeDynCB(m_hasCbOffsetting ? (kCsmDrawCbMax * 256u) : 256u, m_csmDrawCB);
+
+		D3D11_BUFFER_DESC wbd = {};
+		wbd.ByteWidth = kCsmMaxWorlds * 64u;
+		wbd.Usage = D3D11_USAGE_DYNAMIC;
+		wbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		wbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		wbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+		wbd.StructureByteStride = 64u;
+		if (SUCCEEDED(dev->CreateBuffer(&wbd, nullptr, &m_csmWorldBuf)) && m_csmWorldBuf) {
+			D3D11_SHADER_RESOURCE_VIEW_DESC wsd = {};
+			wsd.Format = DXGI_FORMAT_UNKNOWN;
+			wsd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+			wsd.Buffer.FirstElement = 0;
+			wsd.Buffer.NumElements = kCsmMaxWorlds;
+			dev->CreateShaderResourceView(m_csmWorldBuf, &wsd, &m_csmWorldSrv);
+		}
 	}
 
 	// Pre-reserve CPU staging containers to avoid runtime allocations
@@ -3368,7 +3410,15 @@ void D3D11Executor::FlushChunk(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *c
 					ctx->ClearRenderTargetView(m_repHudRtv, untouched);
 				}
 				if (m_after3dFn) {
-					m_after3dFn(m_after3dUser, p.slot, ctx);
+					if (m_csmRecording && m_execCsmCam && m_execResPtr) {
+						RenderCsmShadowMaps(ctx, ctx1, *m_execCsmCam, *m_execResPtr);
+						m_csmRecording = false;
+					}
+					ExecuteResult snapRes = m_execResPtr ? *m_execResPtr : ExecuteResult{};
+					snapRes.jitterActive = m_execJitterActive;
+					snapRes.jitterX      = m_execJitterPxX;
+					snapRes.jitterY      = m_execJitterPxY;
+					m_after3dFn(m_after3dUser, p.slot, ctx, snapRes);
 					ResetContextCache();
 				}
 				BindReplayTargets(ctx);
@@ -3411,8 +3461,7 @@ void D3D11Executor::FlushChunk(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *c
 void D3D11Executor::ReleaseCsmTargets()
 {
 	SafeRel(m_csmSrv);
-	SafeRel(m_csmDsv[0]);
-	SafeRel(m_csmDsv[1]);
+	for (int c = 0; c < 3; ++c) SafeRel(m_csmDsv[c]);
 	SafeRel(m_csmTex);
 	m_csmRes = 0;
 }
@@ -3420,7 +3469,7 @@ void D3D11Executor::ReleaseCsmTargets()
 bool D3D11Executor::EnsureCsmTargets(UINT res)
 {
 	if (!m_dev || res < 256u || res > 4096u) return false;
-	if (m_csmTex && m_csmSrv && m_csmDsv[0] && m_csmDsv[1] && m_csmRes == res)
+	if (m_csmTex && m_csmSrv && m_csmDsv[0] && m_csmDsv[1] && m_csmDsv[2] && m_csmRes == res)
 		return true;
 	ReleaseCsmTargets();
 
@@ -3428,7 +3477,7 @@ bool D3D11Executor::EnsureCsmTargets(UINT res)
 	td.Width = res;
 	td.Height = res;
 	td.MipLevels = 1;
-	td.ArraySize = 2;
+	td.ArraySize = 3;
 	td.Format = DXGI_FORMAT_R32_TYPELESS;
 	td.SampleDesc.Count = 1;
 	td.Usage = D3D11_USAGE_DEFAULT;
@@ -3437,7 +3486,7 @@ bool D3D11Executor::EnsureCsmTargets(UINT res)
 		ReleaseCsmTargets();
 		return false;
 	}
-	for (UINT c = 0; c < 2; ++c) {
+	for (UINT c = 0; c < 3; ++c) {
 		D3D11_DEPTH_STENCIL_VIEW_DESC dsvd = {};
 		dsvd.Format = DXGI_FORMAT_D32_FLOAT;
 		dsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
@@ -3455,13 +3504,13 @@ bool D3D11Executor::EnsureCsmTargets(UINT res)
 	srvd.Texture2DArray.MostDetailedMip = 0;
 	srvd.Texture2DArray.MipLevels = 1;
 	srvd.Texture2DArray.FirstArraySlice = 0;
-	srvd.Texture2DArray.ArraySize = 2;
+	srvd.Texture2DArray.ArraySize = 3;
 	if (FAILED(m_dev->CreateShaderResourceView(m_csmTex, &srvd, &m_csmSrv)) || !m_csmSrv) {
 		ReleaseCsmTargets();
 		return false;
 	}
 	m_csmRes = res;
-	Log("CSM: 2-Cascade Shadow Maps ready (%ux%u D32F, 0%% CPU)", res, res);
+	Log("CSM: 3-Cascade UE4 Shadow Maps ready (%ux%u D32F, 0%% CPU)", res, res);
 	return true;
 }
 
@@ -3503,7 +3552,7 @@ static bool Invert4x4DoubleCsm(const double in[16], double out[16])
 void D3D11Executor::RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1,
                                         const CsmCameraInput &cam, ExecuteResult &outRes)
 {
-	if (!ctx || m_csmDraws.empty() || !m_csmTex || !m_csmSrv || !m_csmDsv[0] || !m_csmDsv[1] ||
+	if (!ctx || m_csmDraws.empty() || !m_csmTex || !m_csmSrv || !m_csmDsv[0] || !m_csmDsv[1] || !m_csmDsv[2] ||
 	    !m_csmInstVS || !m_csmCutoutPS || !m_csmRast || !m_csmDsState ||
 	    !m_csmFrameCB || !m_csmDrawCB || !m_csmWorldBuf || !m_csmWorldSrv)
 		return;
@@ -3545,21 +3594,27 @@ void D3D11Executor::RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceCo
 		lDir[0] * lRight[1] - lDir[1] * lRight[0],
 	};
 
-	// Build 2 texel-snapped orthographic cascade matrices (rotation-invariant, 0 texel crawl!)
-	static constexpr float kCenterFwd[2] = { 15.0f, 58.0f };
-	static constexpr float kRadius[2]    = { 24.0f, 84.0f };
+	// Build texel-snapped orthographic cascade matrices (Trilogy CascadeDistributionExponent=1.75)
+	// Sun: 3 cascades up to 155m; Moon: 2 cascades up to 85m (matches BP_Exterior_DL_Moon)
+	const int numCasc = cam.isMoonLight ? 2 : 3;
+	const float kSunFwd[3]  = { 12.0f, 40.0f, 102.0f };
+	const float kSunRad[3]  = { 18.0f, 52.0f, 130.0f };
+	const float kMoonFwd[3] = { 14.0f, 48.0f,  90.0f };
+	const float kMoonRad[3] = { 22.0f, 64.0f, 110.0f };
+	const float *cFwd = cam.isMoonLight ? kMoonFwd : kSunFwd;
+	const float *cRad = cam.isMoonLight ? kMoonRad : kSunRad;
 	static constexpr float kZNear        = -180.0f;
 	static constexpr float kZFar         =  220.0f;
 	static constexpr float kInvZSpan     = 1.0f / (kZFar - kZNear);
 
-	float lightVP[2][16] = {};
-	for (int c = 0; c < 2; ++c) {
+	float lightVP[3][16] = {};
+	for (int c = 0; c < numCasc; ++c) {
 		const float center[3] = {
-			camPos[0] + camFwd[0] * kCenterFwd[c],
-			camPos[1] + camFwd[1] * kCenterFwd[c],
-			camPos[2] + camFwd[2] * kCenterFwd[c],
+			camPos[0] + camFwd[0] * cFwd[c],
+			camPos[1] + camFwd[1] * cFwd[c],
+			camPos[2] + camFwd[2] * cFwd[c],
 		};
-		const float rad = kRadius[c];
+		const float rad = cRad[c];
 		const float texelWorld = (2.0f * rad) / (float)m_csmRes;
 		outRes.csmWorldTexel[c] = texelWorld;
 
@@ -3580,13 +3635,13 @@ void D3D11Executor::RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceCo
 
 	// Precompute T[c] = inv(sceneViewProj) * lightVP[c] for exact algebraic skinned-ped shadow reprojection
 	bool hasSkinTransform = false;
-	float skinT[2][16] = {};
+	float skinT[3][16] = {};
 	if (!m_csmSkinConsts.empty()) {
 		double vpD[16], invVpD[16];
 		for (int k = 0; k < 16; ++k) vpD[k] = (double)cam.viewProj[k];
 		if (Invert4x4DoubleCsm(vpD, invVpD)) {
 			hasSkinTransform = true;
-			for (int c = 0; c < 2; ++c) {
+			for (int c = 0; c < numCasc; ++c) {
 				for (int r = 0; r < 4; ++r) {
 					for (int col = 0; col < 4; ++col) {
 						double s = 0.0;
@@ -3663,7 +3718,7 @@ void D3D11Executor::RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceCo
 
 	float skinScratch[256 * 4];
 
-	for (int c = 0; c < 2; ++c) {
+	for (int c = 0; c < numCasc; ++c) {
 		ctx->ClearDepthStencilView(m_csmDsv[c], D3D11_CLEAR_DEPTH, 1.0f, 0);
 		ctx->OMSetRenderTargets(0, nullptr, m_csmDsv[c]);
 
@@ -3776,8 +3831,17 @@ void D3D11Executor::RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceCo
 
 	outRes.csmSrv          = m_csmSrv;
 	outRes.csmInvRes       = 1.0f / (float)m_csmRes;
-	outRes.csmSplitDist[0] = 24.0f;
-	outRes.csmSplitDist[1] = 122.0f;
+	outRes.csmCascadeCount = numCasc;
+	outRes.csmIsMoon       = cam.isMoonLight;
+	if (cam.isMoonLight) {
+		outRes.csmSplitDist[0] = 24.0f;
+		outRes.csmSplitDist[1] = 85.0f;
+		outRes.csmSplitDist[2] = 85.0f;
+	} else {
+		outRes.csmSplitDist[0] = 20.0f;
+		outRes.csmSplitDist[1] = 66.0f;
+		outRes.csmSplitDist[2] = 160.0f;
+	}
 	outRes.csmValid        = true;
 }
 
@@ -4045,6 +4109,8 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	m_csmWorlds.clear();
 	m_csmSkinConsts.clear();
 	m_csmSlot = profSlot;
+	m_execCsmCam = csmCam;
+	m_execResPtr = &execRes;
 
 	if (profSlot >= 0 && profSlot < 2) {
 		m_execSlot = profSlot;
@@ -5007,6 +5073,8 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	m_csmRecording = false;
 	m_planarRecording = false;
 	m_worldRecActive = false;
+	m_execCsmCam = nullptr;
+	m_execResPtr = nullptr;
 
 	// Cleanly unbind RTVs/SRVs before D3D11Presenter reads slot textures as SRVs
 	ID3D11RenderTargetView *nullRtvs[5] = {};

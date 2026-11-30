@@ -40,17 +40,40 @@ struct DisplayConfig {
 	bool          forceWindowed       = false;
 	bool          windowUiFix         = true;
 
-	// [Graphics] Trilogy UE4 GTAO (3D-only, live INI hot-reload)
-	int           aoQuality           = 2;     // 0=off, 1=low (half-res), 2=med (full-res), 3=high (4-slice full-res)
+	// [Graphics] Trilogy Graphics Pipeline (3D-only, live 250ms INI hot-reload, 0% HUD impact)
+	bool          trilogyEnabled      = true;  // master toggle: 0 = pure vanilla D3D11, 1 = Trilogy ON
+	bool          classicLighting     = true;  // 1 = VGD 2024 Classic Lighting (23 weathers x 24h)
+	int           taaQuality          = 1;     // 0 = off, 1 = UE4 TAA (4-sample Halton 3D jitter)
+	float         taaSharpen          = 0.25f; // 0.0..1.0 subtle post-TAA sharpen
+	bool          tonemapEnabled      = true;  // UE4 ACES Filmic Tonemapper + 6250K White Balance
+	float         exposure            = 1.00f; // 0.5..1.5 predictable fixed exposure (no overexposure)
+	float         saturation          = 1.05f; // 0.5..1.5 color saturation
+	float         bloomIntensity      = 0.75f; // 0.0..1.5 5-mip HDR Gaussian Bloom
+	int           aoQuality           = 2;     // 0=off, 1=low (half-res), 2=med (full-res), 3=high (4-slice)
 	float         aoStrength          = 1.00f; // 0.0..2.0
 	float         aoRadius            = 0.85f; // meters (Trilogy 0.50m * RadiusScale 1.5)
 	float         aoBias              = 0.04f; // horizon angle bias (0.0..0.30)
 	float         aoThickness         = 0.45f; // UE4 r.GTAO.ThicknessBlend (0.0..1.0)
-	float         aoPower             = 1.50f; // shadow contrast curve (Trilogy BP_InteriorPostProcess=1.5)
+	float         aoPower             = 1.50f; // shadow contrast curve
 	float         aoFadeDist          = 100.0f;// meters (Trilogy: 100m fade dist)
 	bool          aoMultiBounce       = true;  // Jimenez multi-bounce colored AO
 	bool          aoTemporal          = true;  // temporal reprojection filter
 	bool          aoDebug             = false; // 1 = visualize raw AO buffer
+	bool          skyClouds           = true;  // Trilogy sky, VGD 2-layer clouds, stars, sun/moon, rainbow
+	float         lightShafts         = 0.85f; // 0.0..1.5 sun light shafts
+	float         fogIntensity        = 1.00f; // 0.0..1.5 2-layer Exponential Height Fog + VGD MovingFog
+	float         atmosphere          = 1.00f; // 0.0..1.5 Uplighting, SkyLight hemisphere & night CityGlow
+	int           shadowsQuality      = 2;     // 0 = off, 1 = 1024, 2 = 2048 (3-cascade sun / 2-cascade moon)
+	float         shadowStrength      = 0.825f;// 0.0..1.0 (Trilogy BP_Exterior_DL_Sun = 0.825)
+	bool          contactShadows      = true;  // screen-space contact shadows
+	bool          waterEnabled        = true;  // MI_Water_SA + horizon anti-sparkle + shore froth + underwater
+	bool          wetRoads            = true;  // MI_WetRoads_Base puddles & wet asphalt darkening
+	bool          rainRipples         = true;  // M_RainDLSS screen-space ground raindrop ripples + HDR rain
+	bool          ssrEnabled          = true;  // temporal screen-space reflections (water, puddles, cars)
+	bool          carPbr              = true;  // M_Vehicle_Paint 2-layer ClearCoat + sky/SSR reflections
+	float         dynLights           = 1.00f; // 0.0..1.5 live CPointLights, IES headlights & analytical coronas
+	bool          foliageSss          = true;  // foliage backlit transmission & ped skin SSS
+	bool          weatherFx           = true;  // desert/LV heat haze & sandstorm / Hunter Quarry dust
 
 	// Runtime-only live renderer debug toggles (/md debug ...)
 	bool          dbgOpaqueBatch      = true;

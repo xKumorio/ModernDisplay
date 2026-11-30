@@ -400,8 +400,9 @@ struct CsmCameraInput {
 	bool  planarEnabled  = false;
 	bool  hasViewProj    = false;
 	bool  inInterior     = false;
-	int   quality        = 0; // 0=off, 1=1024, 2=2048
-	int   jitterPhases   = 0; // 0=off, 8=8-phase Halton(2,3) subpixel jitter (3D-only)
+	bool  isMoonLight    = false; // true at night (2 cascades up to 85m, ShadowAmount=0.50)
+	int   quality        = 0;     // 0=off, 1=1024, 2=2048
+	int   jitterPhases   = 0;     // 0=off, 4=Trilogy 4-phase Halton(2,3) subpixel jitter (3D-only)
 	UINT  renderW        = 0;
 	UINT  renderH        = 0;
 };
@@ -415,10 +416,12 @@ struct ExecuteResult {
 	float jitterX       = 0.0f;
 	float jitterY       = 0.0f;
 	ID3D11ShaderResourceView *csmSrv = nullptr;
-	float csmLightVP[2][16] = {};
-	float csmWorldTexel[2]  = {};
+	float csmLightVP[3][16] = {};
+	float csmWorldTexel[3]  = {};
 	float csmInvRes         = 0.0f;
-	float csmSplitDist[2]   = { 26.0f, 128.0f };
+	float csmSplitDist[3]   = { 18.0f, 56.0f, 155.0f };
+	int   csmCascadeCount   = 0;
+	bool  csmIsMoon         = false;
 	bool  csmValid          = false;
 	ID3D11ShaderResourceView *planarSrv = nullptr;
 	float planarGroundZ     = 0.0f;
@@ -441,7 +444,7 @@ public:
 	                         ID3D11RenderTargetView *const msaaMatMaskRtv[2], ID3D11ShaderResourceView *const msaaMatMaskSrv[2],
 	                         ID3D11DepthStencilView *const depthDsv[2], UINT msaaSamples, UINT msaaW, UINT msaaH);
 
-	using After3DFn = void (*)(void *user, int slot, ID3D11DeviceContext *ctx);
+	using After3DFn = void (*)(void *user, int slot, ID3D11DeviceContext *ctx, const ExecuteResult &execRes);
 	void SetAfter3DCallback(After3DFn fn, void *user) { m_after3dFn = fn; m_after3dUser = user; }
 
 	// Replays all commands in cmd onto ctx (always called on the D3D11 Render Thread!)
@@ -1057,9 +1060,11 @@ private:
 	ID3D11Buffer             *m_csmWorldBuf = nullptr;
 	ID3D11ShaderResourceView *m_csmWorldSrv = nullptr;
 	ID3D11Texture2D          *m_csmTex = nullptr;
-	ID3D11DepthStencilView   *m_csmDsv[2] = {};
+	ID3D11DepthStencilView   *m_csmDsv[3] = {};
 	ID3D11ShaderResourceView *m_csmSrv = nullptr;
 	UINT                      m_csmRes = 0;
+	const CsmCameraInput     *m_execCsmCam = nullptr;
+	ExecuteResult            *m_execResPtr = nullptr;
 	bool                      m_csmRecording = false;
 	bool                      m_planarRecording = false;
 	bool                      m_worldRecActive = false;

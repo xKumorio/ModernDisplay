@@ -1,0 +1,916 @@
+// ModernDisplay (Trilogy Branch) — Unified GTA:SA Definitive Edition Graphics Pipeline
+#include "trilogy_pipeline.h"
+#include "trilogy_curves_data.h"
+#include "../d3d11_presenter.h"
+#include "../d3d11_backend/d3d11_cmd_stream.h"
+#include "../../core/config.h"
+#include "../../core/log.h"
+
+#include "blit_vs_bc.h"
+#include "trilogy_world_cs_bc.h"
+#include "trilogy_fx_cs_bc.h"
+#include "trilogy_ssr_trace_cs_bc.h"
+#include "trilogy_ssr_temporal_cs_bc.h"
+#include "trilogy_ssr_composite_cs_bc.h"
+#include "trilogy_taa_cs_bc.h"
+#include "trilogy_bloom_pre_cs_bc.h"
+#include "trilogy_bloom_down_cs_bc.h"
+#include "trilogy_bloom_up_cs_bc.h"
+#include "trilogy_tonemap_ps_bc.h"
+
+#include <math.h>
+#include <string.h>
+
+namespace {
+
+template <typename T>
+static inline void SafeRel(T *&p) { if (p) { p->Release(); p = nullptr; } }
+
+static inline float ClampF(float v, float lo, float hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
+static inline float LerpF(float a, float b, float t) { return a + (b - a) * t; }
+
+static bool InvertMat4(const float m[16], float out[16])
+{
+	double inv[16];
+	inv[0]  =  (double)m[5]*m[10]*m[15] - (double)m[5]*m[11]*m[14] - (double)m[9]*m[6]*m[15] + (double)m[9]*m[7]*m[14] + (double)m[13]*m[6]*m[11] - (double)m[13]*m[7]*m[10];
+	inv[4]  = -(double)m[4]*m[10]*m[15] + (double)m[4]*m[11]*m[14] + (double)m[8]*m[6]*m[15] - (double)m[8]*m[7]*m[14] - (double)m[12]*m[6]*m[11] + (double)m[12]*m[7]*m[10];
+	inv[8]  =  (double)m[4]*m[9]*m[15]  - (double)m[4]*m[11]*m[13] - (double)m[8]*m[5]*m[15] + (double)m[8]*m[7]*m[13] + (double)m[12]*m[5]*m[11] - (double)m[12]*m[7]*m[9];
+	inv[12] = -(double)m[4]*m[9]*m[14]  + (double)m[4]*m[10]*m[13] + (double)m[8]*m[5]*m[14] - (double)m[8]*m[6]*m[13] - (double)m[12]*m[5]*m[10] + (double)m[12]*m[6]*m[9];
+	inv[1]  = -(double)m[1]*m[10]*m[15] + (double)m[1]*m[11]*m[14] + (double)m[9]*m[2]*m[15] - (double)m[9]*m[3]*m[14] - (double)m[13]*m[2]*m[11] + (double)m[13]*m[3]*m[10];
+	inv[5]  =  (double)m[0]*m[10]*m[15] - (double)m[0]*m[11]*m[14] - (double)m[8]*m[2]*m[15] + (double)m[8]*m[3]*m[14] + (double)m[12]*m[2]*m[11] - (double)m[12]*m[3]*m[10];
+	inv[9]  = -(double)m[0]*m[9]*m[15]  + (double)m[0]*m[11]*m[13] + (double)m[8]*m[1]*m[15] - (double)m[8]*m[3]*m[13] - (double)m[12]*m[1]*m[11] + (double)m[12]*m[3]*m[9];
+	inv[13] =  (double)m[0]*m[9]*m[14]  - (double)m[0]*m[10]*m[13] - (double)m[8]*m[1]*m[14] + (double)m[8]*m[2]*m[13] + (double)m[12]*m[1]*m[10] - (double)m[12]*m[2]*m[9];
+	inv[2]  =  (double)m[1]*m[6]*m[15]  - (double)m[1]*m[7]*m[14]  - (double)m[5]*m[2]*m[15] + (double)m[5]*m[3]*m[14] + (double)m[13]*m[2]*m[7]  - (double)m[13]*m[3]*m[6];
+	inv[6]  = -(double)m[0]*m[6]*m[15]  + (double)m[0]*m[7]*m[14]  + (double)m[4]*m[2]*m[15] - (double)m[4]*m[3]*m[14] - (double)m[12]*m[2]*m[7]  + (double)m[12]*m[3]*m[6];
+	inv[10] =  (double)m[0]*m[5]*m[15]  - (double)m[0]*m[7]*m[13]  - (double)m[4]*m[1]*m[15] + (double)m[4]*m[3]*m[13] + (double)m[12]*m[1]*m[7]  - (double)m[12]*m[3]*m[5];
+	inv[14] = -(double)m[0]*m[5]*m[14]  + (double)m[0]*m[6]*m[13]  + (double)m[4]*m[1]*m[14] - (double)m[4]*m[2]*m[13] - (double)m[12]*m[1]*m[6]  + (double)m[12]*m[2]*m[5];
+	inv[3]  = -(double)m[1]*m[6]*m[11]  + (double)m[1]*m[7]*m[10]  + (double)m[5]*m[2]*m[11] - (double)m[5]*m[3]*m[10] - (double)m[9]*m[2]*m[7]   + (double)m[9]*m[3]*m[6];
+	inv[7]  =  (double)m[0]*m[6]*m[11]  - (double)m[0]*m[7]*m[10]  - (double)m[4]*m[2]*m[11] + (double)m[4]*m[3]*m[10] + (double)m[8]*m[2]*m[7]   - (double)m[8]*m[3]*m[6];
+	inv[11] = -(double)m[0]*m[5]*m[11]  + (double)m[0]*m[7]*m[9]   + (double)m[4]*m[1]*m[11] - (double)m[4]*m[3]*m[9]  - (double)m[8]*m[1]*m[7]   + (double)m[8]*m[3]*m[5];
+	inv[15] =  (double)m[0]*m[5]*m[10]  - (double)m[0]*m[6]*m[9]   - (double)m[4]*m[1]*m[10] + (double)m[4]*m[2]*m[9]  + (double)m[8]*m[1]*m[6]   - (double)m[8]*m[2]*m[5];
+	double det = (double)m[0]*inv[0] + (double)m[1]*inv[4] + (double)m[2]*inv[8] + (double)m[3]*inv[12];
+	if (fabs(det) < 1e-12) return false;
+	double invDet = 1.0 / det;
+	for (int i = 0; i < 16; ++i) out[i] = (float)(inv[i] * invDet);
+	return true;
+}
+
+static void MulMat4(const float a[16], const float b[16], float out[16])
+{
+	for (int r = 0; r < 4; ++r) {
+		for (int c = 0; c < 4; ++c) {
+			double s = 0.0;
+			for (int k = 0; k < 4; ++k) s += (double)a[r * 4 + k] * (double)b[k * 4 + c];
+			out[r * 4 + c] = (float)s;
+		}
+	}
+}
+
+template <typename T>
+static void WriteCB(ID3D11DeviceContext *ctx, ID3D11Buffer *cb, const T &data)
+{
+	D3D11_MAPPED_SUBRESOURCE ms = {};
+	if (SUCCEEDED(ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+		memcpy(ms.pData, &data, sizeof(data));
+		ctx->Unmap(cb, 0);
+	}
+}
+
+static void Lerp4(float out[4], const float a[4], const float b[4], float t)
+{
+	for (int i = 0; i < 4; ++i) out[i] = a[i] + (b[i] - a[i]) * t;
+}
+
+static void SampleWeatherHour(int weatherId, float clockHours, TrilogyHourSample &out)
+{
+	int w = (weatherId >= 0 && weatherId < kTrilogyWeatherCount) ? weatherId : 0;
+	float h = fmodf(clockHours, 24.0f);
+	if (h < 0.0f) h += 24.0f;
+	int h0 = (int)floorf(h) % 24;
+	int h1 = (h0 + 1) % 24;
+	float f = h - floorf(h);
+
+	const TrilogyHourSample &a = kTrilogyWeatherData[w][h0];
+	const TrilogyHourSample &b = kTrilogyWeatherData[w][h1];
+	Lerp4(out.sunColor,    a.sunColor,    b.sunColor,    f);
+	Lerp4(out.skyUpper,    a.skyUpper,    b.skyUpper,    f);
+	Lerp4(out.skyLower,    a.skyLower,    b.skyLower,    f);
+	Lerp4(out.skylight,    a.skylight,    b.skylight,    f);
+	Lerp4(out.skyRefl,     a.skyRefl,     b.skyRefl,     f);
+	Lerp4(out.uplight,     a.uplight,     b.uplight,     f);
+	Lerp4(out.fogColor,    a.fogColor,    b.fogColor,    f);
+	Lerp4(out.fogParams,   a.fogParams,   b.fogParams,   f);
+	Lerp4(out.cloudUpper,  a.cloudUpper,  b.cloudUpper,  f);
+	Lerp4(out.cloudLower,  a.cloudLower,  b.cloudLower,  f);
+	Lerp4(out.cloudParams, a.cloudParams, b.cloudParams, f);
+	Lerp4(out.extras,      a.extras,      b.extras,      f);
+}
+
+static void SampleBlendedWeather(int oldW, int newW, float interp, float clockHours, TrilogyHourSample &out)
+{
+	TrilogyHourSample a = {}, b = {};
+	SampleWeatherHour(oldW, clockHours, a);
+	if (oldW == newW || interp <= 0.001f) {
+		out = a;
+		return;
+	}
+	SampleWeatherHour(newW, clockHours, b);
+	float t = ClampF(interp, 0.0f, 1.0f);
+	Lerp4(out.sunColor,    a.sunColor,    b.sunColor,    t);
+	Lerp4(out.skyUpper,    a.skyUpper,    b.skyUpper,    t);
+	Lerp4(out.skyLower,    a.skyLower,    b.skyLower,    t);
+	Lerp4(out.skylight,    a.skylight,    b.skylight,    t);
+	Lerp4(out.skyRefl,     a.skyRefl,     b.skyRefl,     t);
+	Lerp4(out.uplight,     a.uplight,     b.uplight,     t);
+	Lerp4(out.fogColor,    a.fogColor,    b.fogColor,    t);
+	Lerp4(out.fogParams,   a.fogParams,   b.fogParams,   t);
+	Lerp4(out.cloudUpper,  a.cloudUpper,  b.cloudUpper,  t);
+	Lerp4(out.cloudLower,  a.cloudLower,  b.cloudLower,  t);
+	Lerp4(out.cloudParams, a.cloudParams, b.cloudParams, t);
+	Lerp4(out.extras,      a.extras,      b.extras,      t);
+}
+
+static void SamplePostSettings(float clockHours, float out[4])
+{
+	float h = fmodf(clockHours, 24.0f);
+	if (h < 0.0f) h += 24.0f;
+	int h0 = (int)floorf(h) % 24;
+	int h1 = (h0 + 1) % 24;
+	float f = h - floorf(h);
+	Lerp4(out, kTrilogyPostSettings[h0], kTrilogyPostSettings[h1], f);
+}
+
+struct alignas(16) TrilogyWorldCBData {
+	float sizeInv[4];
+	float projInfo[4];
+	float depthTime[4];
+	float camPosW[4];
+	float camFwdW[4];
+	float sunDirW[4];
+	float sunPosScreen[4];
+	float sunColor[4];
+	float skyUpper[4];
+	float skyLower[4];
+	float skylightCol[4];
+	float skyReflCol[4];
+	float uplightCol[4];
+	float fogColor[4];
+	float fogParams[4];
+	float cloudUpper[4];
+	float cloudLower[4];
+	float weatherParams[4];
+	float waterParams[4];
+	float shadowParams[4];
+	float csmSplitDist[4];
+	float csmWorldTexel[4];
+	float featureFlags[4];
+	float featureFlags2[4];
+	float ssrFlags[4];
+	float mInvViewProj[16];
+	float mCsmVP[3][16];
+	float lightPosRad[16][4];
+	float lightDirType[16][4];
+	float lightColInt[16][4];
+	float lightMeta[4];
+};
+
+struct alignas(16) TrilogySsrCBData {
+	float fullSizeInv[4];
+	float halfSizeInv[4];
+	float camPosW[4];
+	float skyReflCol[4];
+	float ssrParams[4];
+	float mViewProj[16];
+	float mInvViewProj[16];
+	float mReproj[16];
+};
+
+struct alignas(16) TrilogyPostCBData {
+	float sizeInv[4];
+	float mipSizeInv[4];
+	float jitterParams[4];
+	float taaParams[4];
+	float bloomParams[4];
+	float acesParams[4];
+	float gradeParams[4];
+	float whiteBal[4];
+	float mReproj[16];
+};
+
+} // namespace
+
+bool TrilogyPipeline::Init(ID3D11Device *dev)
+{
+	Shutdown();
+	if (!dev || dev->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return false;
+	m_dev = dev;
+
+	if (!m_ao.Init(dev)) {
+		Shutdown();
+		return false;
+	}
+
+	if (FAILED(dev->CreateComputeShader(kTrilogyWorldCS,        sizeof(kTrilogyWorldCS),        nullptr, &m_csWorld)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyFxCS,           sizeof(kTrilogyFxCS),           nullptr, &m_csFx)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogySsrTraceCS,     sizeof(kTrilogySsrTraceCS),     nullptr, &m_csSsrTrace)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogySsrTemporalCS,  sizeof(kTrilogySsrTemporalCS),  nullptr, &m_csSsrTemporal)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogySsrCompositeCS, sizeof(kTrilogySsrCompositeCS), nullptr, &m_csSsrComposite)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyTaaCS,          sizeof(kTrilogyTaaCS),          nullptr, &m_csTaa)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyBloomPreCS,     sizeof(kTrilogyBloomPreCS),     nullptr, &m_csBloomPrefilter)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyBloomDownCS,    sizeof(kTrilogyBloomDownCS),    nullptr, &m_csBloomDown)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyBloomUpCS,      sizeof(kTrilogyBloomUpCS),      nullptr, &m_csBloomUp)) ||
+	    FAILED(dev->CreateVertexShader(kBlitVS,                 sizeof(kBlitVS),                nullptr, &m_vsFullscreen)) ||
+	    FAILED(dev->CreatePixelShader(kTrilogyTonemapPS,        sizeof(kTrilogyTonemapPS),      nullptr, &m_psTonemap))) {
+		Shutdown();
+		return false;
+	}
+
+	auto makeCB = [&](UINT bytes, ID3D11Buffer *&out) -> bool {
+		D3D11_BUFFER_DESC bd = {};
+		bd.ByteWidth = (bytes + 15u) & ~15u;
+		bd.Usage = D3D11_USAGE_DYNAMIC;
+		bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		return SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &out));
+	};
+	if (!makeCB(sizeof(TrilogyWorldCBData), m_cbWorld) ||
+	    !makeCB(sizeof(TrilogySsrCBData),   m_cbSsr) ||
+	    !makeCB(sizeof(TrilogyPostCBData),  m_cbPost)) {
+		Shutdown();
+		return false;
+	}
+
+	D3D11_SAMPLER_DESC sd = {};
+	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+	sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+	sd.MaxLOD = D3D11_FLOAT32_MAX;
+	if (FAILED(dev->CreateSamplerState(&sd, &m_smpPoint))) { Shutdown(); return false; }
+
+	sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+	if (FAILED(dev->CreateSamplerState(&sd, &m_smpLinear))) { Shutdown(); return false; }
+
+	D3D11_SAMPLER_DESC csd = {};
+	csd.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+	csd.AddressU = csd.AddressV = csd.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
+	csd.BorderColor[0] = csd.BorderColor[1] = csd.BorderColor[2] = csd.BorderColor[3] = 1.0f;
+	csd.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+	csd.MaxLOD = D3D11_FLOAT32_MAX;
+	if (FAILED(dev->CreateSamplerState(&csd, &m_smpCmp))) { Shutdown(); return false; }
+
+	D3D11_RASTERIZER_DESC rd = {};
+	rd.FillMode = D3D11_FILL_SOLID;
+	rd.CullMode = D3D11_CULL_NONE;
+	rd.DepthClipEnable = FALSE;
+	if (FAILED(dev->CreateRasterizerState(&rd, &m_rsNoCull))) { Shutdown(); return false; }
+
+	D3D11_BLEND_DESC bd = {};
+	bd.RenderTarget[0].BlendEnable = FALSE;
+	bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+	if (FAILED(dev->CreateBlendState(&bd, &m_bsOpaque))) { Shutdown(); return false; }
+
+	D3D11_DEPTH_STENCIL_DESC dsd = {};
+	dsd.DepthEnable = FALSE;
+	dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+	if (FAILED(dev->CreateDepthStencilState(&dsd, &m_dsOff))) { Shutdown(); return false; }
+
+	// 1x1 white fallback (for AO=off)
+	{
+		uint8_t px = 255;
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = td.Height = td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+		td.Format = DXGI_FORMAT_R8_UNORM;
+		td.Usage = D3D11_USAGE_IMMUTABLE;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		D3D11_SUBRESOURCE_DATA init = { &px, 1, 0 };
+		if (FAILED(dev->CreateTexture2D(&td, &init, &m_whiteTex)) ||
+		    FAILED(dev->CreateShaderResourceView(m_whiteTex, nullptr, &m_whiteSrv))) {
+			Shutdown();
+			return false;
+		}
+	}
+	// 1x1 neutral MatMask fallback (zero normal -> shader falls back to depth normal, tag=0)
+	{
+		uint32_t px = 0x00808080u;
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = td.Height = td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+		td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		td.Usage = D3D11_USAGE_IMMUTABLE;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		D3D11_SUBRESOURCE_DATA init = { &px, 4, 0 };
+		if (FAILED(dev->CreateTexture2D(&td, &init, &m_neutralMatTex)) ||
+		    FAILED(dev->CreateShaderResourceView(m_neutralMatTex, nullptr, &m_neutralMatSrv))) {
+			Shutdown();
+			return false;
+		}
+	}
+	// 1x1x3 dummy CSM Texture2DArray fallback (depth=1.0 -> fully lit when shadows off)
+	{
+		float ones[3] = { 1.0f, 1.0f, 1.0f };
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = td.Height = td.MipLevels = td.SampleDesc.Count = 1;
+		td.ArraySize = 3;
+		td.Format = DXGI_FORMAT_R32_FLOAT;
+		td.Usage = D3D11_USAGE_IMMUTABLE;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		D3D11_SUBRESOURCE_DATA init[3] = { { &ones[0], 4, 0 }, { &ones[1], 4, 0 }, { &ones[2], 4, 0 } };
+		if (FAILED(dev->CreateTexture2D(&td, init, &m_dummyCsmTex)) ||
+		    FAILED(dev->CreateShaderResourceView(m_dummyCsmTex, nullptr, &m_dummyCsmSrv))) {
+			Shutdown();
+			return false;
+		}
+	}
+
+	Log("TrilogyPipeline: Full GTA:SA Definitive Edition D3D11 pipeline ready (23 weathers, 3-CSM, GTAO, SSR, TAA, 5-mip Bloom, UE4 ACES)");
+	return true;
+}
+
+void TrilogyPipeline::ReleaseTargets()
+{
+	SafeRel(m_colorCopySrv); SafeRel(m_colorCopyTex);
+	for (int i = 0; i < 2; ++i) {
+		SafeRel(m_hdrUav[i]);     SafeRel(m_hdrSrv[i]);     SafeRel(m_hdrTex[i]);
+		SafeRel(m_taaUav[i]);     SafeRel(m_taaSrv[i]);     SafeRel(m_taaTex[i]);
+		SafeRel(m_ssrHistUav[i]); SafeRel(m_ssrHistSrv[i]); SafeRel(m_ssrHistTex[i]);
+	}
+	SafeRel(m_ssrRawUav); SafeRel(m_ssrRawSrv); SafeRel(m_ssrRawTex);
+	for (int m = 0; m < kBloomMips; ++m) {
+		SafeRel(m_bloomDownUav[m]); SafeRel(m_bloomDownSrv[m]); SafeRel(m_bloomDownTex[m]);
+		SafeRel(m_bloomUpUav[m]);   SafeRel(m_bloomUpSrv[m]);   SafeRel(m_bloomUpTex[m]);
+		m_bloomW[m] = m_bloomH[m] = 0;
+	}
+	m_w = m_h = m_halfW = m_halfH = 0;
+	m_hasPrevVP = false;
+}
+
+void TrilogyPipeline::Shutdown()
+{
+	ReleaseTargets();
+	m_ao.Shutdown();
+	SafeRel(m_dummyCsmSrv);   SafeRel(m_dummyCsmTex);
+	SafeRel(m_neutralMatSrv); SafeRel(m_neutralMatTex);
+	SafeRel(m_whiteSrv);      SafeRel(m_whiteTex);
+	SafeRel(m_dsOff);
+	SafeRel(m_bsOpaque);
+	SafeRel(m_rsNoCull);
+	SafeRel(m_smpCmp);
+	SafeRel(m_smpLinear);
+	SafeRel(m_smpPoint);
+	SafeRel(m_cbPost);
+	SafeRel(m_cbSsr);
+	SafeRel(m_cbWorld);
+	SafeRel(m_psTonemap);
+	SafeRel(m_vsFullscreen);
+	SafeRel(m_csBloomUp);
+	SafeRel(m_csBloomDown);
+	SafeRel(m_csBloomPrefilter);
+	SafeRel(m_csTaa);
+	SafeRel(m_csSsrComposite);
+	SafeRel(m_csSsrTemporal);
+	SafeRel(m_csSsrTrace);
+	SafeRel(m_csFx);
+	SafeRel(m_csWorld);
+	m_dev = nullptr;
+}
+
+void TrilogyPipeline::ResetHistory()
+{
+	m_ao.ResetHistory();
+	m_hasPrevVP = false;
+}
+
+bool TrilogyPipeline::EnsureSize(UINT w, UINT h)
+{
+	if (!m_dev || w < 64 || h < 64) return false;
+	if (m_w == w && m_h == h && m_hdrTex[0]) return true;
+
+	ReleaseTargets();
+
+	const UINT hw = (w + 1u) / 2u;
+	const UINT hh = (h + 1u) / 2u;
+
+	auto makeHdr = [&](UINT tw, UINT th, ID3D11Texture2D *&tex, ID3D11ShaderResourceView *&srv, ID3D11UnorderedAccessView *&uav) -> bool {
+		D3D11_TEXTURE2D_DESC td = {};
+		td.Width = tw; td.Height = th; td.MipLevels = 1; td.ArraySize = 1;
+		td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+		td.SampleDesc.Count = 1;
+		td.Usage = D3D11_USAGE_DEFAULT;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+		return SUCCEEDED(m_dev->CreateTexture2D(&td, nullptr, &tex)) &&
+		       SUCCEEDED(m_dev->CreateShaderResourceView(tex, nullptr, &srv)) &&
+		       SUCCEEDED(m_dev->CreateUnorderedAccessView(tex, nullptr, &uav));
+	};
+
+	D3D11_TEXTURE2D_DESC cd = {};
+	cd.Width = w; cd.Height = h; cd.MipLevels = 1; cd.ArraySize = 1;
+	cd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+	cd.SampleDesc.Count = 1;
+	cd.Usage = D3D11_USAGE_DEFAULT;
+	cd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	if (FAILED(m_dev->CreateTexture2D(&cd, nullptr, &m_colorCopyTex)) ||
+	    FAILED(m_dev->CreateShaderResourceView(m_colorCopyTex, nullptr, &m_colorCopySrv))) {
+		ReleaseTargets();
+		return false;
+	}
+
+	for (int i = 0; i < 2; ++i) {
+		if (!makeHdr(w, h, m_hdrTex[i], m_hdrSrv[i], m_hdrUav[i]) ||
+		    !makeHdr(w, h, m_taaTex[i], m_taaSrv[i], m_taaUav[i]) ||
+		    !makeHdr(hw, hh, m_ssrHistTex[i], m_ssrHistSrv[i], m_ssrHistUav[i])) {
+			ReleaseTargets();
+			return false;
+		}
+	}
+	if (!makeHdr(hw, hh, m_ssrRawTex, m_ssrRawSrv, m_ssrRawUav)) {
+		ReleaseTargets();
+		return false;
+	}
+
+	UINT bw = hw, bh = hh;
+	for (int m = 0; m < kBloomMips; ++m) {
+		m_bloomW[m] = bw;
+		m_bloomH[m] = bh;
+		if (!makeHdr(bw, bh, m_bloomDownTex[m], m_bloomDownSrv[m], m_bloomDownUav[m]) ||
+		    !makeHdr(bw, bh, m_bloomUpTex[m],   m_bloomUpSrv[m],   m_bloomUpUav[m])) {
+			ReleaseTargets();
+			return false;
+		}
+		bw = (bw > 2u) ? (bw / 2u) : 1u;
+		bh = (bh > 2u) ? (bh / 2u) : 1u;
+	}
+
+	m_w = w; m_h = h; m_halfW = hw; m_halfH = hh;
+	m_hasPrevVP = false;
+	return true;
+}
+
+void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
+                              ID3D11Texture2D *colorTex,
+                              ID3D11RenderTargetView *colorRtv,
+                              ID3D11ShaderResourceView *depthDirectSrv,
+                              ID3D11ShaderResourceView *matMaskSrv,
+                              UINT w, UINT h,
+                              const FrameCameraParams &cam,
+                              const d11::ExecuteResult &execRes)
+{
+	if (!ctx || !m_csWorld || !colorTex || !colorRtv || !depthDirectSrv || w < 64 || h < 64)
+		return;
+	if (!g_cfg.trilogyEnabled) {
+		ResetHistory();
+		return;
+	}
+	if (!EnsureSize(w, h)) return;
+
+	// ---- Pass 1: Shared 4-Mip Linear Depth Pyramid + UE4 GTAO ----
+	ID3D11ShaderResourceView *aoSrv = m_ao.ComputeDepthAndAO(ctx, depthDirectSrv, w, h, cam);
+	ID3D11ShaderResourceView *linDepthSrv = m_ao.LinDepthSrv();
+	ID3D11ShaderResourceView *prevDepthSrv = m_ao.PrevDepthSrv();
+	if (!linDepthSrv || !prevDepthSrv) return;
+
+	// Snapshot 3D color buffer cleanly
+	ID3D11RenderTargetView *nullRtvs[5] = {};
+	ctx->OMSetRenderTargets(5, nullRtvs, nullptr);
+	ctx->CopyResource(m_colorCopyTex, colorTex);
+
+	// Sample exact 23-weather x 24h Trilogy VGD Classic Lighting curves on CPU
+	TrilogyHourSample env = {};
+	SampleBlendedWeather(cam.oldWeather, cam.newWeather, cam.weatherInterp, cam.clockHours, env);
+	float postS[4] = { 2.0f, 1.05f, 1.10f, 1.0f };
+	SamplePostSettings(cam.clockHours, postS);
+
+	// Detect camera cut / teleport (> 6m jump) -> reset temporal history cleanly!
+	bool canReproj = false;
+	float invCurVP[16] = {};
+	float reprojMat[16] = {};
+	bool hasInvVP = cam.hasViewProj && InvertMat4(cam.viewProj, invCurVP);
+	if (hasInvVP && m_hasPrevVP) {
+		float dx = cam.camPos[0] - m_prevCamPos[0];
+		float dy = cam.camPos[1] - m_prevCamPos[1];
+		float dz = cam.camPos[2] - m_prevCamPos[2];
+		if (dx*dx + dy*dy + dz*dz < 36.0f) {
+			MulMat4(invCurVP, m_prevVP, reprojMat);
+			canReproj = true;
+		}
+	}
+
+	// Determine Sun vs Moon direction & color
+	const bool isNight = (cam.clockHours < 5.3f || cam.clockHours >= 20.6f) || (cam.sunDir[2] < 0.02f);
+	float sunDir[3] = { cam.sunDir[0], cam.sunDir[1], cam.sunDir[2] };
+	if (isNight) {
+		// Trilogy Moon light direction (elevated soft night directional light)
+		sunDir[0] = -0.35f; sunDir[1] = 0.55f; sunDir[2] = 0.76f;
+	}
+	float sLen = sqrtf(sunDir[0]*sunDir[0] + sunDir[1]*sunDir[1] + sunDir[2]*sunDir[2]);
+	if (sLen > 1e-4f) { sunDir[0] /= sLen; sunDir[1] /= sLen; sunDir[2] /= sLen; }
+	else { sunDir[0] = 0.3f; sunDir[1] = 0.5f; sunDir[2] = 0.8f; }
+
+	// Camera forward from view matrix
+	float camFwd[3] = { cam.viewMat[2], cam.viewMat[6], cam.viewMat[10] };
+	float fLen = sqrtf(camFwd[0]*camFwd[0] + camFwd[1]*camFwd[1] + camFwd[2]*camFwd[2]);
+	if (fLen > 1e-4f) { camFwd[0] /= fLen; camFwd[1] /= fLen; camFwd[2] /= fLen; }
+	else { camFwd[0] = 0.0f; camFwd[1] = 1.0f; camFwd[2] = 0.0f; }
+
+	// Project sun direction onto screen UV for Light Shafts & Contact Shadows
+	float sunScreenU = 0.5f, sunScreenV = 0.5f, sunVis = 0.0f;
+	float sunDotFwd = sunDir[0]*camFwd[0] + sunDir[1]*camFwd[1] + sunDir[2]*camFwd[2];
+	if (cam.hasViewProj && sunDotFwd > 0.05f) {
+		float farSun[3] = { cam.camPos[0] + sunDir[0]*500.0f, cam.camPos[1] + sunDir[1]*500.0f, cam.camPos[2] + sunDir[2]*500.0f };
+		float cx = farSun[0]*cam.viewProj[0] + farSun[1]*cam.viewProj[4] + farSun[2]*cam.viewProj[8]  + cam.viewProj[12];
+		float cy = farSun[0]*cam.viewProj[1] + farSun[1]*cam.viewProj[5] + farSun[2]*cam.viewProj[9]  + cam.viewProj[13];
+		float cw = farSun[0]*cam.viewProj[3] + farSun[1]*cam.viewProj[7] + farSun[2]*cam.viewProj[11] + cam.viewProj[15];
+		if (cw > 0.1f) {
+			sunScreenU = (cx / cw) * 0.5f + 0.5f;
+			sunScreenV = 0.5f - (cy / cw) * 0.5f;
+			sunVis = 1.0f;
+		}
+	}
+
+	// Sanitize skyLower & fogColor:
+	// 1) At dusk/night when PAK curve encodes 0, fall back smoothly to fogColor / skyUpper
+	// 2) Correct UE4 BP_SkySphere cyan-green curve bias (e.g. SunnyLA skyLower=(0.068, 1.0, 1.0))
+	//    into true physical Rayleigh Los Angeles azure -> warm sunlit pale-blue horizon!
+	auto sanitizeSkyColor = [](float c[3], float maxPeak) {
+		if (c[1] > c[2] * 0.80f && c[0] < c[1] * 0.45f) {
+			const float blue = c[2];
+			c[1] = LerpF(c[1], blue * 0.78f, 0.68f);
+			c[0] = (c[0] > blue * 0.42f) ? c[0] : LerpF(c[0], blue * 0.44f, 0.72f);
+		}
+		float mx = (c[0] > c[1]) ? (c[0] > c[2] ? c[0] : c[2]) : (c[1] > c[2] ? c[1] : c[2]);
+		if (mx > maxPeak && mx > 1e-4f) {
+			float s = maxPeak / mx;
+			c[0] *= s; c[1] *= s; c[2] *= s;
+		}
+	};
+	float skyUp[3]   = { env.skyUpper[0], env.skyUpper[1], env.skyUpper[2] };
+	float skyLow[3]  = { env.skyLower[0], env.skyLower[1], env.skyLower[2] };
+	float fogCol[3]  = { env.fogColor[0], env.fogColor[1], env.fogColor[2] };
+	float skyRefl[3] = { env.skyRefl[0],  env.skyRefl[1],  env.skyRefl[2]  };
+	if (skyLow[0] + skyLow[1] + skyLow[2] < 0.008f) {
+		if (fogCol[0] + fogCol[1] + fogCol[2] > 0.012f) {
+			skyLow[0] = fogCol[0]; skyLow[1] = fogCol[1]; skyLow[2] = fogCol[2];
+		} else {
+			skyLow[0] = skyUp[0] * 0.8f + 0.015f;
+			skyLow[1] = skyUp[1] * 0.8f + 0.020f;
+			skyLow[2] = skyUp[2] * 0.8f + 0.032f;
+		}
+	}
+	sanitizeSkyColor(skyUp,   0.52f);
+	sanitizeSkyColor(skyLow,  0.62f);
+	sanitizeSkyColor(fogCol,  0.52f);
+	sanitizeSkyColor(skyRefl, 0.45f);
+	// Ensure Sun/Moon color has sensible floor
+	float sunC[3] = { env.sunColor[0], env.sunColor[1], env.sunColor[2] };
+	if (isNight) {
+		sunC[0] = 0.42f; sunC[1] = 0.52f; sunC[2] = 0.72f;
+	} else if (sunC[0] + sunC[1] + sunC[2] < 0.15f) {
+		sunC[0] = 1.0f; sunC[1] = 0.88f; sunC[2] = 0.72f;
+	}
+
+	// Physical fog parameters derived from Trilogy BP_ExteriorHeightFog + weather
+	const bool isFoggyWeather = (cam.oldWeather == 9 || cam.newWeather == 9 || cam.oldWeather == 8 || cam.newWeather == 8 ||
+	                             cam.oldWeather == 16 || cam.newWeather == 16 || cam.oldWeather == 19 || cam.newWeather == 19);
+	const bool isSandstorm    = (cam.oldWeather == 19 || cam.newWeather == 19);
+	float fogDens  = isFoggyWeather ? 0.0042f : (0.0014f + cam.rain * 0.0028f);
+	float fogStart = isFoggyWeather ? 28.0f   : LerpF(55.0f, 30.0f, ClampF(cam.rain, 0.0f, 1.0f));
+	float fogMaxOp = isFoggyWeather ? 0.62f   : (0.35f + cam.rain * 0.20f);
+
+	// ---- Pass 2: Unified Trilogy World Lighting, Shadows, Sky, Fog, Water, Wet/Ripples & Materials ----
+	TrilogyWorldCBData wcb = {};
+	wcb.sizeInv[0]       = (float)w;
+	wcb.sizeInv[1]       = (float)h;
+	wcb.sizeInv[2]       = 1.0f / (float)w;
+	wcb.sizeInv[3]       = 1.0f / (float)h;
+	wcb.projInfo[0]      = cam.projScaleX;
+	wcb.projInfo[1]      = cam.projScaleY;
+	wcb.projInfo[2]      = cam.projA;
+	wcb.projInfo[3]      = cam.projB;
+	wcb.depthTime[0]     = cam.nearZ;
+	wcb.depthTime[1]     = cam.farZ;
+	wcb.depthTime[2]     = cam.timeSec;
+	wcb.depthTime[3]     = (float)(m_frameIdx & 255u);
+	wcb.camPosW[0]       = cam.camPos[0];
+	wcb.camPosW[1]       = cam.camPos[1];
+	wcb.camPosW[2]       = cam.camPos[2];
+	wcb.camPosW[3]       = cam.inInterior ? 1.0f : 0.0f;
+	wcb.camFwdW[0]       = camFwd[0];
+	wcb.camFwdW[1]       = camFwd[1];
+	wcb.camFwdW[2]       = camFwd[2];
+	wcb.camFwdW[3]       = ClampF(cam.underWater, 0.0f, 1.0f);
+	wcb.sunDirW[0]       = sunDir[0];
+	wcb.sunDirW[1]       = sunDir[1];
+	wcb.sunDirW[2]       = sunDir[2];
+	wcb.sunDirW[3]       = isNight ? 1.0f : 0.0f;
+	wcb.sunPosScreen[0]  = sunScreenU;
+	wcb.sunPosScreen[1]  = sunScreenV;
+	wcb.sunPosScreen[2]  = sunVis;
+	wcb.sunPosScreen[3]  = ClampF(sunDotFwd, 0.0f, 1.0f);
+	wcb.sunColor[0]      = sunC[0];
+	wcb.sunColor[1]      = sunC[1];
+	wcb.sunColor[2]      = sunC[2];
+	wcb.sunColor[3]      = ClampF(env.extras[0] * 0.45f, 0.25f, 1.5f);
+	wcb.skyUpper[0]      = skyUp[0];
+	wcb.skyUpper[1]      = skyUp[1];
+	wcb.skyUpper[2]      = skyUp[2];
+	wcb.skyUpper[3]      = isNight ? ClampF(env.extras[3] * 0.55f, 0.35f, 1.0f) : 0.0f;
+	wcb.skyLower[0]      = skyLow[0];
+	wcb.skyLower[1]      = skyLow[1];
+	wcb.skyLower[2]      = skyLow[2];
+	wcb.skyLower[3]      = isNight ? ClampF(env.extras[1], 0.0f, 1.2f) : 0.0f;
+	wcb.skylightCol[0]   = env.skylight[0];
+	wcb.skylightCol[1]   = env.skylight[1];
+	wcb.skylightCol[2]   = env.skylight[2];
+	wcb.skylightCol[3]   = g_cfg.atmosphere;
+	wcb.skyReflCol[0]    = skyRefl[0] > 0.02f ? skyRefl[0] : skyLow[0];
+	wcb.skyReflCol[1]    = skyRefl[1] > 0.02f ? skyRefl[1] : skyLow[1];
+	wcb.skyReflCol[2]    = skyRefl[2] > 0.02f ? skyRefl[2] : skyLow[2];
+	wcb.skyReflCol[3]    = g_cfg.classicLighting ? 1.0f : 0.0f;
+	wcb.uplightCol[0]    = env.uplight[0];
+	wcb.uplightCol[1]    = env.uplight[1];
+	wcb.uplightCol[2]    = env.uplight[2];
+	wcb.uplightCol[3]    = ClampF(env.extras[2] + (isFoggyWeather ? 0.35f : 0.0f), 0.0f, 1.0f);
+	wcb.fogColor[0]      = fogCol[0] > 0.01f ? fogCol[0] : skyLow[0];
+	wcb.fogColor[1]      = fogCol[1] > 0.01f ? fogCol[1] : skyLow[1];
+	wcb.fogColor[2]      = fogCol[2] > 0.01f ? fogCol[2] : skyLow[2];
+	wcb.fogColor[3]      = g_cfg.fogIntensity;
+	wcb.fogParams[0]     = fogDens;
+	wcb.fogParams[1]     = 0.55f;
+	wcb.fogParams[2]     = fogStart;
+	wcb.fogParams[3]     = fogMaxOp;
+	wcb.cloudUpper[0]    = isNight ? (env.cloudUpper[0] > 0.02f ? env.cloudUpper[0] : 0.09f) : LerpF(0.82f, env.cloudUpper[0] * 1.4f, 0.35f);
+	wcb.cloudUpper[1]    = isNight ? (env.cloudUpper[1] > 0.02f ? env.cloudUpper[1] : 0.11f) : LerpF(0.80f, env.cloudUpper[1] * 1.4f, 0.35f);
+	wcb.cloudUpper[2]    = isNight ? (env.cloudUpper[2] > 0.02f ? env.cloudUpper[2] : 0.15f) : LerpF(0.76f, env.cloudUpper[2] * 1.4f, 0.35f);
+	wcb.cloudUpper[3]    = ClampF(0.42f + cam.rain * 0.42f, 0.28f, 0.88f);
+	wcb.cloudLower[0]    = isNight ? 0.035f : LerpF(0.28f, env.cloudLower[0] * 1.5f, 0.35f);
+	wcb.cloudLower[1]    = isNight ? 0.042f : LerpF(0.30f, env.cloudLower[1] * 1.5f, 0.35f);
+	wcb.cloudLower[2]    = isNight ? 0.058f : LerpF(0.36f, env.cloudLower[2] * 1.5f, 0.35f);
+	wcb.cloudLower[3]    = g_cfg.skyClouds ? 1.0f : 0.0f;
+	wcb.weatherParams[0] = ClampF(cam.rain, 0.0f, 1.0f);
+	wcb.weatherParams[1] = ClampF(cam.wetRoads, 0.0f, 1.0f);
+	wcb.weatherParams[2] = ClampF(cam.heatHaze, 0.0f, 1.0f);
+	wcb.weatherParams[3] = isSandstorm ? 0.85f : 0.0f;
+	wcb.waterParams[0]   = cam.waterLevel;
+	wcb.waterParams[1]   = g_cfg.waterEnabled ? 1.0f : 0.0f;
+	wcb.waterParams[2]   = g_cfg.wetRoads ? 1.0f : 0.0f;
+	wcb.waterParams[3]   = g_cfg.rainRipples ? 1.0f : 0.0f;
+	const bool csmOk     = execRes.csmValid && execRes.csmSrv != nullptr && g_cfg.shadowsQuality > 0;
+	wcb.shadowParams[0]  = csmOk ? 1.0f : 0.0f;
+	wcb.shadowParams[1]  = g_cfg.shadowStrength;
+	wcb.shadowParams[2]  = execRes.csmInvRes;
+	wcb.shadowParams[3]  = (g_cfg.contactShadows && g_cfg.shadowsQuality > 0) ? 1.0f : 0.0f;
+	wcb.csmSplitDist[0]  = execRes.csmSplitDist[0];
+	wcb.csmSplitDist[1]  = execRes.csmSplitDist[1];
+	wcb.csmSplitDist[2]  = execRes.csmSplitDist[2];
+	wcb.csmSplitDist[3]  = (float)execRes.csmCascadeCount;
+	wcb.csmWorldTexel[0] = execRes.csmWorldTexel[0];
+	wcb.csmWorldTexel[1] = execRes.csmWorldTexel[1];
+	wcb.csmWorldTexel[2] = execRes.csmWorldTexel[2];
+	wcb.csmWorldTexel[3] = g_cfg.lightShafts;
+	wcb.featureFlags[0]  = (aoSrv != nullptr) ? 1.0f : 0.0f;
+	wcb.featureFlags[1]  = g_cfg.aoMultiBounce ? 1.0f : 0.0f;
+	wcb.featureFlags[2]  = g_cfg.aoDebug ? 1.0f : 0.0f;
+	wcb.featureFlags[3]  = g_cfg.aoStrength;
+	wcb.featureFlags2[0] = g_cfg.carPbr ? 1.0f : 0.0f;
+	wcb.featureFlags2[1] = g_cfg.dynLights;
+	wcb.featureFlags2[2] = g_cfg.foliageSss ? 1.0f : 0.0f;
+	wcb.featureFlags2[3] = g_cfg.weatherFx ? 1.0f : 0.0f;
+	wcb.ssrFlags[0]      = g_cfg.ssrEnabled ? 1.0f : 0.0f;
+	wcb.ssrFlags[1]      = cam.inInterior ? 0.58f : 0.85f;
+	wcb.ssrFlags[2]      = (float)cam.oldWeather;
+	wcb.ssrFlags[3]      = cam.clockHours;
+	memcpy(wcb.mInvViewProj, invCurVP, 64);
+	for (int c = 0; c < 3; ++c) memcpy(wcb.mCsmVP[c], execRes.csmLightVP[c], 64);
+	int nLights = (cam.numLights > FrameCameraParams::kMaxLights) ? FrameCameraParams::kMaxLights : cam.numLights;
+	wcb.lightMeta[0] = (float)nLights;
+	for (int i = 0; i < nLights; ++i) {
+		const auto &L = cam.lights[i];
+		wcb.lightPosRad[i][0]  = L.pos[0];   wcb.lightPosRad[i][1]  = L.pos[1];   wcb.lightPosRad[i][2]  = L.pos[2];   wcb.lightPosRad[i][3]  = L.radius;
+		wcb.lightDirType[i][0] = L.dir[0];   wcb.lightDirType[i][1] = L.dir[1];   wcb.lightDirType[i][2] = L.dir[2];   wcb.lightDirType[i][3] = L.type;
+		wcb.lightColInt[i][0]  = L.color[0]; wcb.lightColInt[i][1]  = L.color[1]; wcb.lightColInt[i][2]  = L.color[2]; wcb.lightColInt[i][3]  = L.intensity;
+	}
+
+	ID3D11SamplerState *smps[3] = { m_smpPoint, m_smpLinear, m_smpCmp };
+	ID3D11ShaderResourceView  *nullSrvs[6] = {};
+	ID3D11UnorderedAccessView *nullUavs[1] = {};
+
+	WriteCB(ctx, m_cbWorld, wcb);
+	ctx->CSSetSamplers(0, 3, smps);
+	ctx->CSSetConstantBuffers(0, 1, &m_cbWorld);
+	ctx->CSSetShader(m_csWorld, nullptr, 0);
+	ID3D11ShaderResourceView *worldSrvs[6] = {
+		m_colorCopySrv,
+		depthDirectSrv,
+		linDepthSrv,
+		matMaskSrv ? matMaskSrv : m_neutralMatSrv,
+		aoSrv ? aoSrv : m_whiteSrv,
+		csmOk ? execRes.csmSrv : m_dummyCsmSrv
+	};
+	ctx->CSSetShaderResources(0, 6, worldSrvs);
+	ctx->CSSetUnorderedAccessViews(0, 1, &m_hdrUav[0], nullptr);
+	ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+	ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+	ctx->CSSetShaderResources(0, 6, nullSrvs);
+
+	// ---- Pass 2B: Water, Wet Roads/Ripples, Dynamic Lights/Coronas, Height Fog, Light Shafts & Rain ----
+	ctx->CSSetShader(m_csFx, nullptr, 0);
+	ID3D11ShaderResourceView *fxSrvs[5] = {
+		m_hdrSrv[0],
+		m_colorCopySrv,
+		depthDirectSrv,
+		linDepthSrv,
+		matMaskSrv ? matMaskSrv : m_neutralMatSrv
+	};
+	ctx->CSSetShaderResources(0, 5, fxSrvs);
+	ctx->CSSetUnorderedAccessViews(0, 1, &m_hdrUav[1], nullptr);
+	ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+	ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+	ctx->CSSetShaderResources(0, 5, nullSrvs);
+
+	ID3D11ShaderResourceView *curHdrSrv = m_hdrSrv[1];
+
+	// ---- Pass 3: Half-Res Temporal SSR (only when ssr=1 and not in AO debug) ----
+	if (g_cfg.ssrEnabled && !g_cfg.aoDebug && hasInvVP) {
+		TrilogySsrCBData scb = {};
+		scb.fullSizeInv[0] = (float)w;       scb.fullSizeInv[1] = (float)h;
+		scb.fullSizeInv[2] = 1.0f / (float)w; scb.fullSizeInv[3] = 1.0f / (float)h;
+		scb.halfSizeInv[0] = (float)m_halfW;       scb.halfSizeInv[1] = (float)m_halfH;
+		scb.halfSizeInv[2] = 1.0f / (float)m_halfW; scb.halfSizeInv[3] = 1.0f / (float)m_halfH;
+		scb.camPosW[0]     = cam.camPos[0]; scb.camPosW[1] = cam.camPos[1]; scb.camPosW[2] = cam.camPos[2]; scb.camPosW[3] = cam.farZ;
+		scb.skyReflCol[0]  = wcb.skyReflCol[0]; scb.skyReflCol[1] = wcb.skyReflCol[1]; scb.skyReflCol[2] = wcb.skyReflCol[2];
+		scb.skyReflCol[3]  = (float)(m_frameIdx & 255u);
+		scb.ssrParams[0]   = canReproj ? 1.0f : 0.0f;
+		scb.ssrParams[1]   = cam.inInterior ? 1.0f : 0.0f;
+		scb.ssrParams[2]   = cam.inInterior ? 0.58f : 0.85f;
+		memcpy(scb.mViewProj,    cam.viewProj, 64);
+		memcpy(scb.mInvViewProj, invCurVP,     64);
+		memcpy(scb.mReproj,      reprojMat,    64);
+		WriteCB(ctx, m_cbSsr, scb);
+		ctx->CSSetConstantBuffers(0, 1, &m_cbSsr);
+
+		// 3A: Half-res raymarch (reads Pass 2B m_hdrSrv[1])
+		ID3D11ShaderResourceView *traceSrvs[6] = {
+			m_hdrSrv[1], nullptr, depthDirectSrv, linDepthSrv, matMaskSrv ? matMaskSrv : m_neutralMatSrv, prevDepthSrv
+		};
+		ctx->CSSetShader(m_csSsrTrace, nullptr, 0);
+		ctx->CSSetShaderResources(0, 6, traceSrvs);
+		ctx->CSSetUnorderedAccessViews(0, 1, &m_ssrRawUav, nullptr);
+		ctx->Dispatch((m_halfW + 7u) / 8u, (m_halfH + 7u) / 8u, 1u);
+		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+		ctx->CSSetShaderResources(0, 6, nullSrvs);
+
+		// 3B: Temporal stabilization
+		const int prevSsr = m_ssrIdx;
+		const int curSsr  = m_ssrIdx ^ 1;
+		ID3D11ShaderResourceView *tempSrvs[6] = {
+			m_ssrRawSrv, m_ssrHistSrv[prevSsr], depthDirectSrv, linDepthSrv, nullptr, prevDepthSrv
+		};
+		ctx->CSSetShader(m_csSsrTemporal, nullptr, 0);
+		ctx->CSSetShaderResources(0, 6, tempSrvs);
+		ctx->CSSetUnorderedAccessViews(0, 1, &m_ssrHistUav[curSsr], nullptr);
+		ctx->Dispatch((m_halfW + 7u) / 8u, (m_halfH + 7u) / 8u, 1u);
+		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+		ctx->CSSetShaderResources(0, 6, nullSrvs);
+		m_ssrIdx = curSsr;
+
+		// 3C: Composite SSR cleanly into m_hdrTex[0] (ping-pong!)
+		ID3D11ShaderResourceView *compSrvs[2] = { m_hdrSrv[1], m_ssrHistSrv[curSsr] };
+		ctx->CSSetShader(m_csSsrComposite, nullptr, 0);
+		ctx->CSSetShaderResources(0, 2, compSrvs);
+		ctx->CSSetUnorderedAccessViews(0, 1, &m_hdrUav[0], nullptr);
+		ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+		ctx->CSSetShaderResources(0, 2, nullSrvs);
+		curHdrSrv = m_hdrSrv[0];
+	}
+
+	// ---- Pass 4: UE4 TAA (Linear HDR, Trilogy: Samples=4, Weight=0.065) ----
+	// Build PostCB shared across TAA, 5-Mip Bloom & ACES Tonemapper
+	TrilogyPostCBData pcb = {};
+	pcb.sizeInv[0]      = (float)w;       pcb.sizeInv[1]      = (float)h;
+	pcb.sizeInv[2]      = 1.0f / (float)w; pcb.sizeInv[3]     = 1.0f / (float)h;
+	pcb.jitterParams[0] = execRes.jitterActive ? execRes.jitterX : 0.0f;
+	pcb.jitterParams[1] = execRes.jitterActive ? execRes.jitterY : 0.0f;
+	pcb.jitterParams[2] = canReproj ? 1.0f : 0.0f;
+	pcb.jitterParams[3] = (g_cfg.taaQuality > 0) ? 1.0f : 0.0f;
+	pcb.taaParams[0]    = 0.065f; // exact Trilogy r.TemporalAACurrentFrameWeight
+	pcb.taaParams[1]    = g_cfg.taaSharpen;
+	pcb.taaParams[2]    = (float)(m_frameIdx & 255u);
+	pcb.taaParams[3]    = cam.farZ;
+	// Soft-knee Bloom threshold: slightly tighter in daytime, richer glow at night (matches PostSettings)
+	const float nightBloomMod = ClampF(postS[0] * 0.28f, 0.70f, 1.35f);
+	pcb.bloomParams[0]  = isNight ? 0.85f : 1.05f;
+	pcb.bloomParams[1]  = 0.45f;
+	pcb.bloomParams[2]  = g_cfg.bloomIntensity * nightBloomMod;
+	pcb.bloomParams[3]  = 0.75f;
+	// Exact Trilogy ACES Filmic curve (BP_ExteriorPostProcess)
+	pcb.acesParams[0]   = 0.85f;  // FilmSlope
+	pcb.acesParams[1]   = 0.58f;  // FilmToe
+	pcb.acesParams[2]   = 0.35f;  // FilmShoulder
+	pcb.acesParams[3]   = 0.002f; // FilmBlackClip
+	// Predictable fixed exposure (zero auto-exposure pumping/blowout!)
+	const float baseExp = cam.inInterior ? 0.94f : (isNight ? 1.06f : 1.02f);
+	pcb.gradeParams[0]  = g_cfg.exposure * baseExp;
+	pcb.gradeParams[1]  = g_cfg.saturation * ClampF(postS[1] * 0.95f, 0.92f, 1.10f);
+	pcb.gradeParams[2]  = isNight ? 1.06f : 1.02f; // subtle filmic contrast
+	pcb.gradeParams[3]  = g_cfg.tonemapEnabled ? 1.0f : 0.0f;
+	// Trilogy 6250K warm-neutral white balance (subtle cinematic warmth)
+	pcb.whiteBal[0]     = 1.018f;
+	pcb.whiteBal[1]     = 1.000f;
+	pcb.whiteBal[2]     = 0.978f;
+	pcb.whiteBal[3]     = g_cfg.aoDebug ? 1.0f : 0.0f;
+	memcpy(pcb.mReproj, reprojMat, 64);
+
+	ID3D11ShaderResourceView *postSrcSrv = curHdrSrv;
+	if (g_cfg.taaQuality > 0 && !g_cfg.aoDebug) {
+		const int prevTaa = m_taaIdx;
+		const int curTaa  = m_taaIdx ^ 1;
+		WriteCB(ctx, m_cbPost, pcb);
+		ctx->CSSetConstantBuffers(0, 1, &m_cbPost);
+		ctx->CSSetShader(m_csTaa, nullptr, 0);
+		ID3D11ShaderResourceView *taaSrvs[5] = { curHdrSrv, m_taaSrv[prevTaa], depthDirectSrv, linDepthSrv, prevDepthSrv };
+		ctx->CSSetShaderResources(0, 5, taaSrvs);
+		ctx->CSSetUnorderedAccessViews(0, 1, &m_taaUav[curTaa], nullptr);
+		ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+		ctx->CSSetShaderResources(0, 5, nullSrvs);
+		postSrcSrv = m_taaSrv[curTaa];
+		m_taaIdx = curTaa;
+	}
+
+	// ---- Pass 5: 5-Mip UE4 Gaussian HDR Bloom ----
+	ID3D11ShaderResourceView *bloomFinalSrv = m_whiteSrv;
+	if (g_cfg.bloomIntensity > 0.005f && !g_cfg.aoDebug) {
+		ctx->CSSetConstantBuffers(0, 1, &m_cbPost);
+		// Mip 0 prefilter from full-res HDR
+		pcb.mipSizeInv[0] = (float)m_bloomW[0]; pcb.mipSizeInv[1] = (float)m_bloomH[0];
+		pcb.mipSizeInv[2] = 1.0f / (float)w;    pcb.mipSizeInv[3] = 1.0f / (float)h;
+		WriteCB(ctx, m_cbPost, pcb);
+		ctx->CSSetShader(m_csBloomPrefilter, nullptr, 0);
+		ctx->CSSetShaderResources(0, 1, &postSrcSrv);
+		ctx->CSSetUnorderedAccessViews(0, 1, &m_bloomDownUav[0], nullptr);
+		ctx->Dispatch((m_bloomW[0] + 7u) / 8u, (m_bloomH[0] + 7u) / 8u, 1u);
+		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+		ctx->CSSetShaderResources(0, 1, nullSrvs);
+
+		// Downsample mips 1..4
+		ctx->CSSetShader(m_csBloomDown, nullptr, 0);
+		for (int m = 1; m < kBloomMips; ++m) {
+			pcb.mipSizeInv[0] = (float)m_bloomW[m];           pcb.mipSizeInv[1] = (float)m_bloomH[m];
+			pcb.mipSizeInv[2] = 1.0f / (float)m_bloomW[m - 1]; pcb.mipSizeInv[3] = 1.0f / (float)m_bloomH[m - 1];
+			WriteCB(ctx, m_cbPost, pcb);
+			ctx->CSSetShaderResources(0, 1, &m_bloomDownSrv[m - 1]);
+			ctx->CSSetUnorderedAccessViews(0, 1, &m_bloomDownUav[m], nullptr);
+			ctx->Dispatch((m_bloomW[m] + 7u) / 8u, (m_bloomH[m] + 7u) / 8u, 1u);
+			ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+			ctx->CSSetShaderResources(0, 1, nullSrvs);
+		}
+
+		// Upsample & accumulate 4 -> 3 -> 2 -> 1 -> 0
+		ctx->CSSetShader(m_csBloomUp, nullptr, 0);
+		ID3D11ShaderResourceView *prevUpSrv = m_bloomDownSrv[kBloomMips - 1];
+		for (int m = kBloomMips - 2; m >= 0; --m) {
+			pcb.mipSizeInv[0] = (float)m_bloomW[m];           pcb.mipSizeInv[1] = (float)m_bloomH[m];
+			pcb.mipSizeInv[2] = 1.0f / (float)m_bloomW[m + 1]; pcb.mipSizeInv[3] = 1.0f / (float)m_bloomH[m + 1];
+			WriteCB(ctx, m_cbPost, pcb);
+			ID3D11ShaderResourceView *upSrvs[2] = { prevUpSrv, m_bloomDownSrv[m] };
+			ctx->CSSetShaderResources(0, 2, upSrvs);
+			ctx->CSSetUnorderedAccessViews(0, 1, &m_bloomUpUav[m], nullptr);
+			ctx->Dispatch((m_bloomW[m] + 7u) / 8u, (m_bloomH[m] + 7u) / 8u, 1u);
+			ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+			ctx->CSSetShaderResources(0, 2, nullSrvs);
+			prevUpSrv = m_bloomUpSrv[m];
+		}
+		bloomFinalSrv = prevUpSrv;
+	}
+	ctx->CSSetShader(nullptr, nullptr, 0);
+
+	// ---- Pass 6: Analytical UE4 ACES Filmic Tonemapper + Sharpen + Dither -> 3D Color RTV ----
+	WriteCB(ctx, m_cbPost, pcb);
+	D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+	ctx->OMSetRenderTargets(1, &colorRtv, nullptr);
+	ctx->RSSetViewports(1, &vp);
+	ctx->RSSetState(m_rsNoCull);
+	ctx->OMSetBlendState(m_bsOpaque, nullptr, 0xFFFFFFFFu);
+	ctx->OMSetDepthStencilState(m_dsOff, 0);
+	ctx->IASetInputLayout(nullptr);
+	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ctx->VSSetShader(m_vsFullscreen, nullptr, 0);
+	ctx->PSSetShader(m_psTonemap, nullptr, 0);
+	ctx->PSSetConstantBuffers(0, 1, &m_cbPost);
+	ctx->PSSetSamplers(0, 2, smps);
+	ID3D11ShaderResourceView *psSrvs[2] = { postSrcSrv, bloomFinalSrv };
+	ctx->PSSetShaderResources(0, 2, psSrvs);
+	ctx->Draw(3, 0);
+
+	// Cleanly unbind all resources so D3D11Executor resumes 2D HUD/chat/nametags with 0 hazards!
+	ctx->PSSetShaderResources(0, 2, nullSrvs);
+	ctx->OMSetRenderTargets(1, nullRtvs, nullptr);
+
+	// Save camera state for next frame's temporal reprojection
+	if (cam.hasViewProj) {
+		memcpy(m_prevVP, cam.viewProj, sizeof(m_prevVP));
+		memcpy(m_prevCamPos, cam.camPos, sizeof(m_prevCamPos));
+		m_hasPrevVP = true;
+	} else {
+		m_hasPrevVP = false;
+	}
+	++m_frameIdx;
+}

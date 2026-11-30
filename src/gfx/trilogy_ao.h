@@ -21,6 +21,16 @@ public:
 	           UINT w, UINT h,
 	           const FrameCameraParams &cam);
 
+	// Shared compute front-end used by TrilogyPipeline: builds the 4-mip linear depth pyramid
+	// and (when ao > 0) computes temporally stabilized GTAO, returning the final AO SRV (or nullptr if AO off).
+	ID3D11ShaderResourceView *ComputeDepthAndAO(ID3D11DeviceContext *ctx,
+	                                            ID3D11ShaderResourceView *depthDirectSrv,
+	                                            UINT w, UINT h,
+	                                            const FrameCameraParams &cam);
+	ID3D11ShaderResourceView *LinDepthSrv() const { return m_linDepthSrv; }
+	ID3D11ShaderResourceView *LinDepthMip0Srv() const { return m_linDepthMipSrv[0]; }
+	ID3D11ShaderResourceView *PrevDepthSrv() const { return m_prevDepthSrv; }
+
 private:
 	bool EnsureSize(UINT w, UINT h, bool halfRes);
 	void ReleaseTargets();

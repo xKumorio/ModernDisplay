@@ -641,7 +641,7 @@ D3D11Device9::~D3D11Device9()
 	}
 	ReleaseSRWLockExclusive(&m_texScratchLock);
 	ReleaseGameTargets();
-	m_trilogyAo.Shutdown();
+	m_trilogy.Shutdown();
 	m_executor.Shutdown();
 	ShutdownShaderTranspiler();
 	m_presenter.Shutdown();
@@ -777,7 +777,7 @@ bool D3D11Device9::Initialize()
 		Log("D3D11Backend: D3D11Executor::Init failed");
 		return false;
 	}
-	if (m_trilogyAo.Init(m_presenter.Device()))
+	if (m_trilogy.Init(m_presenter.Device()))
 		m_executor.SetAfter3DCallback(After3DCallback, this);
 
 	D3DSURFACE_DESC bbDesc = {};
@@ -828,7 +828,7 @@ bool D3D11Device9::Initialize()
 void D3D11Device9::ReleaseGameTargets()
 {
 	m_presenter.DrainAsync();
-	m_trilogyAo.ResetHistory();
+	m_trilogy.ResetHistory();
 	m_executor.ClearBoundResources();
 	DrainResourcePool(false);
 	m_presenter.UnbindSharedTextures();
@@ -837,7 +837,7 @@ void D3D11Device9::ReleaseGameTargets()
 	for (int i = 0; i < 2; ++i) {
 		SafeRel(m_colorSrv[i]); SafeRel(m_colorRtv[i]); SafeRel(m_colorTex[i]);
 		SafeRel(m_hudWeightSrv[i]); SafeRel(m_hudWeightRtv[i]);
-		SafeRel(m_matMaskSrv[i]); SafeRel(m_matMaskRtv[i]);
+		SafeRel(m_matMaskSrv[i]); SafeRel(m_matMaskRtv[i]); SafeRel(m_matMaskTex[i]);
 		SafeRel(m_world3dSrv[i]); SafeRel(m_world3dTex[i]);
 		SafeRel(m_depthDirectSrv[i]); SafeRel(m_depthDsv[i]); SafeRel(m_depthTex[i]);
 		SafeRel(m_depthSnapSrv[i]); SafeRel(m_depthSnapTex[i]);
@@ -883,6 +883,13 @@ bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 	dsSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 	dsSrvDesc.Texture2D.MipLevels = 1;
 
+	D3D11_TEXTURE2D_DESC mmDesc = {};
+	mmDesc.Width = w; mmDesc.Height = h; mmDesc.MipLevels = 1; mmDesc.ArraySize = 1;
+	mmDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	mmDesc.SampleDesc.Count = 1;
+	mmDesc.Usage = D3D11_USAGE_DEFAULT;
+	mmDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
 	for (int i = 0; i < 2; ++i) {
 		if (FAILED(dev->CreateTexture2D(&cDesc, nullptr, &m_colorTex[i])) ||
 		    FAILED(dev->CreateRenderTargetView(m_colorTex[i], nullptr, &m_colorRtv[i])) ||
@@ -895,13 +902,17 @@ bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 			return false;
 		}
 		dev->CreateShaderResourceView(m_depthTex[i], &dsSrvDesc, &m_depthDirectSrv[i]);
+		if (SUCCEEDED(dev->CreateTexture2D(&mmDesc, nullptr, &m_matMaskTex[i]))) {
+			dev->CreateRenderTargetView(m_matMaskTex[i], nullptr, &m_matMaskRtv[i]);
+			dev->CreateShaderResourceView(m_matMaskTex[i], nullptr, &m_matMaskSrv[i]);
+		}
 	}
 
 	m_activeMsaaSamples = 1u;
 	m_appliedMsaaCfg = 0;
 
 	const bool directDepthOk = (m_depthDirectSrv[0] != nullptr && m_depthDirectSrv[1] != nullptr);
-	m_executor.BindSlotTargets(m_colorTex, nullptr, m_depthTex, m_depthSnapTex, nullptr, nullptr, directDepthOk, nullptr);
+	m_executor.BindSlotTargets(m_colorTex, nullptr, m_depthTex, m_depthSnapTex, nullptr, nullptr, directDepthOk, m_matMaskRtv);
 	m_executor.BindMsaaSlotTargets(nullptr, nullptr, nullptr, nullptr,
 	                               nullptr, nullptr, m_depthDsv, 1u, w, h);
 	m_presenter.BindNativeTextures(m_colorTex, m_colorSrv, m_depthSnapTex, m_depthSnapSrv, w, h, m_depthDirectSrv);
@@ -4338,32 +4349,44 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE 
 // 3D/2D Boundary, Player Reflection, Camera Read, Present & Reset
 // ============================================================================
 
-void D3D11Device9::After3DCallback(void *user, int slot, ID3D11DeviceContext *ctx)
+void D3D11Device9::After3DCallback(void *user, int slot, ID3D11DeviceContext *ctx, const ExecuteResult &execRes)
 {
 	auto *self = static_cast<D3D11Device9 *>(user);
 	if (!self || !ctx || slot < 0 || slot >= 2 || !self->m_execCam) return;
-	self->m_trilogyAo.Apply(ctx,
+	self->m_trilogy.Execute(ctx,
 	                        self->m_colorTex[slot],
 	                        self->m_colorRtv[slot],
 	                        self->m_depthDirectSrv[slot],
+	                        self->m_matMaskSrv[slot],
 	                        self->m_pp.BackBufferWidth,
 	                        self->m_pp.BackBufferHeight,
-	                        *self->m_execCam);
+	                        *self->m_execCam,
+	                        execRes);
 }
 
 PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11DeviceContext *ctx, const FrameCameraParams &cam)
 {
 	auto *self = static_cast<D3D11Device9 *>(user);
 	if (!self || slot < 0 || slot >= 2) return PrePresentResult{};
+	const bool trilogyOn = g_cfg.trilogyEnabled;
+	const bool isNight = (cam.clockHours < 5.3f || cam.clockHours >= 20.6f) || (cam.sunDir[2] < 0.02f);
 	CsmCameraInput csmIn = {};
-	csmIn.quality       = 0;
+	csmIn.quality       = (trilogyOn && !g_cfg.aoDebug) ? g_cfg.shadowsQuality : 0;
 	csmIn.hasViewProj   = cam.hasViewProj;
 	csmIn.inInterior    = cam.inInterior;
+	csmIn.isMoonLight   = isNight;
+	csmIn.rain          = cam.rain;
+	csmIn.fogStart      = cam.fogStart;
 	csmIn.farZ          = cam.farZ;
 	csmIn.renderW       = self->m_pp.BackBufferWidth;
 	csmIn.renderH       = self->m_pp.BackBufferHeight;
 	csmIn.planarEnabled = false;
-	csmIn.jitterPhases  = 0;
+	csmIn.jitterPhases  = (trilogyOn && g_cfg.taaQuality > 0 && !g_cfg.aoDebug) ? 4 : 0;
+	if (isNight) {
+		csmIn.sunDirWorld[0] = -0.35f; csmIn.sunDirWorld[1] = 0.55f; csmIn.sunDirWorld[2] = 0.76f;
+	} else {
+		csmIn.sunDirWorld[0] = cam.sunDir[0]; csmIn.sunDirWorld[1] = cam.sunDir[1]; csmIn.sunDirWorld[2] = cam.sunDir[2];
+	}
 	memcpy(csmIn.viewMat, cam.viewMat, sizeof(csmIn.viewMat));
 	memcpy(csmIn.viewProj, cam.viewProj, sizeof(csmIn.viewProj));
 
@@ -4442,6 +4465,9 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 		out.projA      = m_sceneProjMat._33;
 		out.projB      = m_sceneProjMat._43;
 		memcpy(out.viewMat, v, 64);
+		out.camPos[0]  = -(v[0] * v[12] + v[1] * v[13] + v[2] * v[14]);
+		out.camPos[1]  = -(v[4] * v[12] + v[5] * v[13] + v[6] * v[14]);
+		out.camPos[2]  = -(v[8] * v[12] + v[9] * v[13] + v[10] * v[14]);
 		for (int r = 0; r < 4; ++r)
 			for (int c = 0; c < 4; ++c) {
 				double s = 0.0;
@@ -4450,6 +4476,7 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 			}
 		out.hasViewProj = true;
 	}
+	out.timeSec = (float)((double)GetTickCount64() * 0.001);
 
 	if (!IsGtaSaUs10()) return;
 	__try {
@@ -4469,6 +4496,81 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 		}
 		int area = *(const int *)0x00B72914;
 		out.inInterior = (area != 0);
+
+		// Live GTA:SA clock, weather, rain, wetness, underwater & sun direction
+		const uint8_t hr  = *(const uint8_t *)0x00B70153;
+		const uint8_t mn  = *(const uint8_t *)0x00B70152;
+		out.clockHours    = (float)(hr % 24u) + (float)(mn % 60u) / 60.0f;
+		out.oldWeather    = (int)(*(const uint16_t *)0x00C81320);
+		out.newWeather    = (int)(*(const uint16_t *)0x00C8131C);
+		out.weatherInterp = *(const float *)0x00C8130C;
+		out.rain          = *(const float *)0x00C81324;
+		out.wetRoads      = *(const float *)0x00C81308;
+		out.heatHaze      = *(const float *)0x00C81314;
+		out.underWater    = *(const float *)0x00C8132C;
+		out.waterLevel    = 0.0f;
+
+		const int sunIdx = *(const int *)0x00B79FD0;
+		if (sunIdx >= 0 && sunIdx < 32) {
+			const float *sv = reinterpret_cast<const float *>(0x00B7CA50u + (uintptr_t)sunIdx * 12u);
+			float l2 = sv[0]*sv[0] + sv[1]*sv[1] + sv[2]*sv[2];
+			if (l2 > 0.01f && l2 < 100.0f) {
+				float inv = 1.0f / sqrtf(l2);
+				out.sunDir[0] = sv[0] * inv;
+				out.sunDir[1] = sv[1] * inv;
+				out.sunDir[2] = sv[2] * inv;
+			}
+		}
+
+		// CTimeCycle::m_CurrentColours
+		const float fStart = *(const float *)0x00B7C500;
+		if (fStart > 0.0f && fStart < 5000.0f) out.fogStart = fStart;
+
+		// Live CPointLights (headlights, streetlamps, fires, explosions, muzzle flashes)
+		const int totalLights = *(const int *)0x00C3F0D0;
+		if (totalLights > 0 && totalLights <= 64) {
+			struct RawPointLight {
+				float px, py, pz;
+				float dx, dy, dz;
+				float radius;
+				float r, g, b;
+				uint8_t type;
+				uint8_t fogType;
+				uint8_t genShadows;
+				uint8_t pad;
+			};
+			const auto *arr = reinterpret_cast<const RawPointLight *>(0x00C3F0E0);
+			int outCnt = 0;
+			const int lim = (totalLights < 32) ? totalLights : 32;
+			for (int i = 0; i < lim && outCnt < FrameCameraParams::kMaxLights; ++i) {
+				const RawPointLight &pl = arr[i];
+				if (pl.type >= 2u || pl.radius < 0.5f || pl.radius > 200.0f) continue;
+				const float cMax = (pl.r > pl.g ? (pl.r > pl.b ? pl.r : pl.b) : (pl.g > pl.b ? pl.g : pl.b));
+				if (cMax < 0.04f) continue;
+				const float dx = pl.px - out.camPos[0];
+				const float dy = pl.py - out.camPos[1];
+				const float dz = pl.pz - out.camPos[2];
+				if (dx*dx + dy*dy + dz*dz > 145.0f * 145.0f) continue;
+				GtaPointLight &dst = out.lights[outCnt++];
+				dst.pos[0] = pl.px; dst.pos[1] = pl.py; dst.pos[2] = pl.pz;
+				dst.radius = pl.radius;
+				dst.dir[0] = pl.dx; dst.dir[1] = pl.dy; dst.dir[2] = pl.dz;
+				dst.type   = (pl.type == 1u) ? 1.0f : 0.0f;
+				// Trilogy warm halogen headlight tint (255, 249, 218) for directional spots
+				if (pl.type == 1u) {
+					dst.color[0] = pl.r * 1.00f;
+					dst.color[1] = pl.g * 0.976f;
+					dst.color[2] = pl.b * 0.855f;
+					dst.intensity = 1.25f;
+				} else {
+					dst.color[0] = pl.r;
+					dst.color[1] = pl.g;
+					dst.color[2] = pl.b;
+					dst.intensity = 1.0f;
+				}
+			}
+			out.numLights = outCnt;
+		}
 	} __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
@@ -4526,9 +4628,9 @@ void D3D11Device9::OnBefore2dStuff()
 	ReadGtaCameraParams(m_curCamParams);
 	m_hasCameraParamsThisFrame = true;
 
-	const bool wantHiz = g_cfg.hizCull;
-	const bool wantAo  = (g_cfg.aoQuality > 0) && (g_cfg.aoDebug || g_cfg.aoStrength > 0.001f);
-	if (wantHiz || wantAo) {
+	const bool wantHiz     = g_cfg.hizCull;
+	const bool wantTrilogy = g_cfg.trilogyEnabled;
+	if (wantHiz || wantTrilogy) {
 		PaySnapshot3D ps = { m_writeSlot, 0, (uint8_t)(wantHiz ? 1 : 0), 0, 0 };
 		m_cmdBuf[m_writeSlot].Emit(CmdOp::Snapshot3D, ps);
 		m_hasDepthThisFrame = wantHiz;

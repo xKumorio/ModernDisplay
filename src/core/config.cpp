@@ -165,27 +165,57 @@ void ConfigSave()
 			"; Background FPS cap when unfocused: 0 = off or 10..240 (/md bgfps)\n"
 			"bg_fps_limit=%d\n\n"
 			"[Graphics]\n"
-			"; Trilogy UE4 GTAO Ambient Occlusion (3D-only, live INI hot-reload on save)\n"
-			"; Quality: 0 = off, 1 = Low (half-res), 2 = Medium (full-res), 3 = High (4-slice)\n"
+			"; GTA:SA Trilogy Definitive Edition Graphics Pipeline (3D-only, live INI hot-reload on save)\n"
+			"; Master toggle: 0 = pure vanilla D3D11, 1 = Trilogy pipeline enabled\n"
+			"trilogy=%d\n"
+			"; VGD 2024 Classic Lighting (23 weathers x 24h): 0 = off, 1 = on\n"
+			"classic_lighting=%d\n"
+			"; UE4 Temporal Anti-Aliasing (3D Halton jitter, 0%% HUD blur): 0 = off, 1 = on\n"
+			"taa=%d\n"
+			"; Subtle post-TAA sharpen (0.00..1.00)\n"
+			"taa_sharpen=%.2f\n"
+			"; Analytical UE4 ACES Filmic Tonemapper + 6250K White Balance: 0 = off, 1 = on\n"
+			"tonemap=%d\n"
+			"; Exposure multiplier (0.50..1.50; fixed predictable exposure, zero overexposure)\n"
+			"exposure=%.2f\n"
+			"; Color saturation (0.50..1.50)\n"
+			"saturation=%.2f\n"
+			"; 5-mip UE4 HDR Gaussian Bloom (0.00..1.50; headlights/lamps/sun/coronas only)\n"
+			"bloom=%.2f\n"
+			"; Trilogy UE4 GTAO Ambient Occlusion: 0 = off, 1 = Low, 2 = Med, 3 = High\n"
 			"ao=%d\n"
-			"; Occlusion strength (0.00..2.00)\n"
 			"ao_strength=%.2f\n"
-			"; Contact radius in meters (0.15..3.00; Trilogy default 0.50 ext / 0.60 int)\n"
 			"ao_radius=%.2f\n"
-			"; Horizon bias to prevent self-shadowing on flat surfaces (0.00..0.30)\n"
 			"ao_bias=%.3f\n"
-			"; Thickness blend to prevent dark halos behind peds/poles (0.00..1.00)\n"
 			"ao_thickness=%.2f\n"
-			"; Contrast curve power (0.50..3.00)\n"
 			"ao_power=%.2f\n"
-			"; Distance fadeout in meters (20..250; Trilogy default 100)\n"
 			"ao_fade_dist=%.1f\n"
-			"; Jimenez colored multi-bounce light (1 = natural colored crevices, 0 = grayscale)\n"
 			"ao_multibounce=%d\n"
-			"; Temporal reprojection filter (1 = smooth/noise-free, 0 = spatial only)\n"
 			"ao_temporal=%d\n"
-			"; Debug view (0 = normal game, 1 = raw AO buffer)\n"
-			"ao_debug=%d\n\n"
+			"ao_debug=%d\n"
+			"; Sky, VGD 2-layer clouds, stars, sun/moon, rainbow & sun light shafts\n"
+			"sky_clouds=%d\n"
+			"light_shafts=%.2f\n"
+			"; 2-layer Exponential Height Fog + VGD Moving Fog (0.00..1.50)\n"
+			"fog=%.2f\n"
+			"; Ground-bounce uplighting, SkyLight hemisphere & night City Glow (0.00..1.50)\n"
+			"atmosphere=%.2f\n"
+			"; 3-Cascade UE4 CSM Shadows (sun & moon): 0 = off, 1 = 1024, 2 = 2048\n"
+			"shadows=%d\n"
+			"shadow_strength=%.3f\n"
+			"contact_shadows=%d\n"
+			"; Trilogy Water (MI_Water_SA, anti-sparkle horizon, shore froth, underwater)\n"
+			"water=%d\n"
+			"; Wet asphalt puddles & screen-space ground raindrop ripples (M_WetRoads + M_RainDLSS)\n"
+			"wet_roads=%d\n"
+			"rain_ripples=%d\n"
+			"; Temporal Screen-Space Reflections (water, puddles, car clearcoat)\n"
+			"ssr=%d\n"
+			"; Vehicle ClearCoat PBR, dynamic lights/IES/coronas, foliage/skin SSS & weather FX\n"
+			"car_pbr=%d\n"
+			"dyn_lights=%.2f\n"
+			"foliage_sss=%d\n"
+			"weather_fx=%d\n\n"
 			"[Display]\n"
 			"; Scaling mode: stretch | aspect | integer (/md scale)\n"
 			"scaling=%s\n"
@@ -208,6 +238,14 @@ void ConfigSave()
 			g_cfg.asyncScreenshot ? 1 : 0,
 			fpsStr,
 			g_cfg.bgFpsLimit,
+			g_cfg.trilogyEnabled ? 1 : 0,
+			g_cfg.classicLighting ? 1 : 0,
+			g_cfg.taaQuality,
+			g_cfg.taaSharpen,
+			g_cfg.tonemapEnabled ? 1 : 0,
+			g_cfg.exposure,
+			g_cfg.saturation,
+			g_cfg.bloomIntensity,
 			g_cfg.aoQuality,
 			g_cfg.aoStrength,
 			g_cfg.aoRadius,
@@ -218,6 +256,21 @@ void ConfigSave()
 			g_cfg.aoMultiBounce ? 1 : 0,
 			g_cfg.aoTemporal ? 1 : 0,
 			g_cfg.aoDebug ? 1 : 0,
+			g_cfg.skyClouds ? 1 : 0,
+			g_cfg.lightShafts,
+			g_cfg.fogIntensity,
+			g_cfg.atmosphere,
+			g_cfg.shadowsQuality,
+			g_cfg.shadowStrength,
+			g_cfg.contactShadows ? 1 : 0,
+			g_cfg.waterEnabled ? 1 : 0,
+			g_cfg.wetRoads ? 1 : 0,
+			g_cfg.rainRipples ? 1 : 0,
+			g_cfg.ssrEnabled ? 1 : 0,
+			g_cfg.carPbr ? 1 : 0,
+			g_cfg.dynLights,
+			g_cfg.foliageSss ? 1 : 0,
+			g_cfg.weatherFx ? 1 : 0,
 			ScalingModeName(g_cfg.scaling),
 			g_cfg.overlay ? 1 : 0,
 			g_cfg.forceWindowed ? 1 : 0,
@@ -262,28 +315,58 @@ void ConfigSave()
 			"; Лимит FPS в фоне: 0 = выкл или 10..240 (/md bgfps)\n"
 			"bg_fps_limit=%d\n\n"
 			"[Graphics]\n"
-			"; Ambient Occlusion из GTA Trilogy (UE4 GTAO, строго в 3D, не трогает чат/HUD)\n"
-			"; Все параметры применяются СРАЗУ В ИГРЕ при сохранении INI (hot-reload)!\n"
-			"; Качество: 0 = выкл, 1 = Low (half-res), 2 = Medium (full-res), 3 = High (4 среза)\n"
+			"; Графический пайплайн GTA:SA Trilogy Definitive Edition (строго в 3D, 0%% влияния на HUD/чат)\n"
+			"; Все параметры применяются СРАЗУ В ИГРЕ при сохранении INI (hot-reload 250 мс)!\n"
+			"; Главный переключатель: 0 = чистая ваниль D3D11, 1 = графика Trilogy включена\n"
+			"trilogy=%d\n"
+			"; VGD 2024 Classic Lighting (все 23 погоды x 24ч): 0 = выкл, 1 = вкл\n"
+			"classic_lighting=%d\n"
+			"; Сглаживание UE4 TAA (3D Halton-джиттер, 0 лесенок, 0 мыла на шрифтах): 0 = выкл, 1 = вкл\n"
+			"taa=%d\n"
+			"; Лёгкая резкость после TAA (0.00..1.00)\n"
+			"taa_sharpen=%.2f\n"
+			"; Аналитический UE4 ACES Filmic Tonemapper + баланс белого 6250K: 0 = выкл, 1 = вкл\n"
+			"tonemap=%d\n"
+			"; Экспозиция (0.50..1.50; фиксированная предсказуемая экспозиция, 0 пересветов)\n"
+			"exposure=%.2f\n"
+			"; Насыщенность цвета (0.50..1.50)\n"
+			"saturation=%.2f\n"
+			"; 5-уровневый UE4 HDR Gaussian Bloom (0.00..1.50; только фары/фонари/солнце/короны)\n"
+			"bloom=%.2f\n"
+			"; Ambient Occlusion из Трилогии (UE4 GTAO): 0 = выкл, 1 = Low, 2 = Med, 3 = High\n"
 			"ao=%d\n"
-			"; Сила затемнения (0.00..2.00)\n"
 			"ao_strength=%.2f\n"
-			"; Контактный радиус в метрах (0.15..3.00; в Трилогии 0.50 улица / 0.60 интерьер)\n"
 			"ao_radius=%.2f\n"
-			"; Смещение горизонта от самозатенения плоских поверхностей (0.00..0.30)\n"
 			"ao_bias=%.3f\n"
-			"; Защита от тёмных ореолов за педами и столбами — ThicknessBlend (0.00..1.00)\n"
 			"ao_thickness=%.2f\n"
-			"; Контраст кривой AO — UE4 Power (0.50..3.00)\n"
 			"ao_power=%.2f\n"
-			"; Дальность затухания в метрах (20..250; в Трилогии 100 м)\n"
 			"ao_fade_dist=%.1f\n"
-			"; Многократный цветной отскок света (1 = живые цветные тени, 0 = серые)\n"
 			"ao_multibounce=%d\n"
-			"; Темпоральная стабилизация (1 = без шума и ряби, 0 = только пространственный фильтр)\n"
 			"ao_temporal=%d\n"
-			"; Отладка: 0 = игра, 1 = показать чистый AO-буфер\n"
-			"ao_debug=%d\n\n"
+			"ao_debug=%d\n"
+			"; Небо Трилогии, 2-слойные облака VGD, звёзды, солнце/луна, радуга и лучи солнца\n"
+			"sky_clouds=%d\n"
+			"light_shafts=%.2f\n"
+			"; Двухслойный высотный туман Exponential Height Fog + VGD Moving Fog (0.00..1.50)\n"
+			"fog=%.2f\n"
+			"; Отражённый свет снизу (Uplighting), полусфера SkyLight и ночное зарево CityGlow (0.00..1.50)\n"
+			"atmosphere=%.2f\n"
+			"; 3-каскадные мягкие тени CSM (солнце и луна): 0 = выкл, 1 = 1024, 2 = 2048\n"
+			"shadows=%d\n"
+			"shadow_strength=%.3f\n"
+			"contact_shadows=%d\n"
+			"; Вода Трилогии (MI_Water_SA, анти-рябь горизонта, пена, подводный эффект)\n"
+			"water=%d\n"
+			"; Мокрый асфальт с лужами и круги от капель дождя на земле (M_WetRoads + M_RainDLSS)\n"
+			"wet_roads=%d\n"
+			"rain_ripples=%d\n"
+			"; Темпоральные отражения SSR (вода, лужи, лак автомобилей)\n"
+			"ssr=%d\n"
+			"; ClearCoat на авто, динамический свет/IES-фары/короны, просвет листвы/кожи и погодные FX\n"
+			"car_pbr=%d\n"
+			"dyn_lights=%.2f\n"
+			"foliage_sss=%d\n"
+			"weather_fx=%d\n\n"
 			"[Display]\n"
 			"; Масштабирование: stretch | aspect | integer (/md scale)\n"
 			"scaling=%s\n"
@@ -306,6 +389,14 @@ void ConfigSave()
 			g_cfg.asyncScreenshot ? 1 : 0,
 			fpsStr,
 			g_cfg.bgFpsLimit,
+			g_cfg.trilogyEnabled ? 1 : 0,
+			g_cfg.classicLighting ? 1 : 0,
+			g_cfg.taaQuality,
+			g_cfg.taaSharpen,
+			g_cfg.tonemapEnabled ? 1 : 0,
+			g_cfg.exposure,
+			g_cfg.saturation,
+			g_cfg.bloomIntensity,
 			g_cfg.aoQuality,
 			g_cfg.aoStrength,
 			g_cfg.aoRadius,
@@ -316,6 +407,21 @@ void ConfigSave()
 			g_cfg.aoMultiBounce ? 1 : 0,
 			g_cfg.aoTemporal ? 1 : 0,
 			g_cfg.aoDebug ? 1 : 0,
+			g_cfg.skyClouds ? 1 : 0,
+			g_cfg.lightShafts,
+			g_cfg.fogIntensity,
+			g_cfg.atmosphere,
+			g_cfg.shadowsQuality,
+			g_cfg.shadowStrength,
+			g_cfg.contactShadows ? 1 : 0,
+			g_cfg.waterEnabled ? 1 : 0,
+			g_cfg.wetRoads ? 1 : 0,
+			g_cfg.rainRipples ? 1 : 0,
+			g_cfg.ssrEnabled ? 1 : 0,
+			g_cfg.carPbr ? 1 : 0,
+			g_cfg.dynLights,
+			g_cfg.foliageSss ? 1 : 0,
+			g_cfg.weatherFx ? 1 : 0,
 			ScalingModeName(g_cfg.scaling),
 			g_cfg.overlay ? 1 : 0,
 			g_cfg.forceWindowed ? 1 : 0,
@@ -410,6 +516,22 @@ void ConfigLoad()
 			g_cfg.forceWindowed = parseBool(val);
 		} else if (_stricmp(key, "window_ui_fix") == 0) {
 			g_cfg.windowUiFix = parseBool(val);
+		} else if (_stricmp(key, "trilogy") == 0) {
+			g_cfg.trilogyEnabled = parseBool(val);
+		} else if (_stricmp(key, "classic_lighting") == 0) {
+			g_cfg.classicLighting = parseBool(val);
+		} else if (_stricmp(key, "taa") == 0) {
+			g_cfg.taaQuality = parseBool(val) ? 1 : 0;
+		} else if (_stricmp(key, "taa_sharpen") == 0) {
+			g_cfg.taaSharpen = clampF((float)atof(val), 0.0f, 1.0f);
+		} else if (_stricmp(key, "tonemap") == 0) {
+			g_cfg.tonemapEnabled = parseBool(val);
+		} else if (_stricmp(key, "exposure") == 0) {
+			g_cfg.exposure = clampF((float)atof(val), 0.5f, 1.5f);
+		} else if (_stricmp(key, "saturation") == 0) {
+			g_cfg.saturation = clampF((float)atof(val), 0.5f, 1.5f);
+		} else if (_stricmp(key, "bloom") == 0) {
+			g_cfg.bloomIntensity = clampF((float)atof(val), 0.0f, 1.5f);
 		} else if (_stricmp(key, "ao") == 0) {
 			if (_stricmp(val, "off") == 0) g_cfg.aoQuality = 0;
 			else if (_stricmp(val, "low") == 0) g_cfg.aoQuality = 1;
@@ -437,6 +559,37 @@ void ConfigLoad()
 			g_cfg.aoTemporal = parseBool(val);
 		} else if (_stricmp(key, "ao_debug") == 0) {
 			g_cfg.aoDebug = parseBool(val);
+		} else if (_stricmp(key, "sky_clouds") == 0) {
+			g_cfg.skyClouds = parseBool(val);
+		} else if (_stricmp(key, "light_shafts") == 0) {
+			g_cfg.lightShafts = clampF((float)atof(val), 0.0f, 1.5f);
+		} else if (_stricmp(key, "fog") == 0) {
+			g_cfg.fogIntensity = clampF((float)atof(val), 0.0f, 1.5f);
+		} else if (_stricmp(key, "atmosphere") == 0) {
+			g_cfg.atmosphere = clampF((float)atof(val), 0.0f, 1.5f);
+		} else if (_stricmp(key, "shadows") == 0) {
+			int n = atoi(val);
+			g_cfg.shadowsQuality = (n < 0) ? 0 : (n > 2 ? 2 : n);
+		} else if (_stricmp(key, "shadow_strength") == 0) {
+			g_cfg.shadowStrength = clampF((float)atof(val), 0.0f, 1.0f);
+		} else if (_stricmp(key, "contact_shadows") == 0) {
+			g_cfg.contactShadows = parseBool(val);
+		} else if (_stricmp(key, "water") == 0) {
+			g_cfg.waterEnabled = parseBool(val);
+		} else if (_stricmp(key, "wet_roads") == 0) {
+			g_cfg.wetRoads = parseBool(val);
+		} else if (_stricmp(key, "rain_ripples") == 0) {
+			g_cfg.rainRipples = parseBool(val);
+		} else if (_stricmp(key, "ssr") == 0) {
+			g_cfg.ssrEnabled = parseBool(val);
+		} else if (_stricmp(key, "car_pbr") == 0) {
+			g_cfg.carPbr = parseBool(val);
+		} else if (_stricmp(key, "dyn_lights") == 0) {
+			g_cfg.dynLights = clampF((float)atof(val), 0.0f, 1.5f);
+		} else if (_stricmp(key, "foliage_sss") == 0) {
+			g_cfg.foliageSss = parseBool(val);
+		} else if (_stricmp(key, "weather_fx") == 0) {
+			g_cfg.weatherFx = parseBool(val);
 		}
 	}
 	fclose(f);
