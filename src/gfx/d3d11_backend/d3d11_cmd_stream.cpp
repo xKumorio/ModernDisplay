@@ -3435,6 +3435,68 @@ void D3D11Executor::FlushChunk(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *c
 		case ReplayKind::UploadTex2D: {
 			++profUpTex;
 			const auto &p = op.u.upTex;
+			if (p.gpuDxtFmt != 0 && m_dev && p.tex && p.w >= 4u && p.h >= 4u) {
+				// Zero-CPU hardware BC1/BC2/BC3 decode on GPU -> mip-0 BGRA8 RTV -> hardware GenerateMips!
+				DXGI_FORMAT bcFmt = (p.gpuDxtFmt == 1u) ? DXGI_FORMAT_BC1_UNORM :
+				                    ((p.gpuDxtFmt == 2u) ? DXGI_FORMAT_BC2_UNORM : DXGI_FORMAT_BC3_UNORM);
+				D3D11_TEXTURE2D_DESC sd = {};
+				sd.Width = p.w; sd.Height = p.h; sd.MipLevels = 1; sd.ArraySize = 1;
+				sd.Format = bcFmt; sd.SampleDesc.Count = 1;
+				sd.Usage = D3D11_USAGE_IMMUTABLE;
+				sd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+				D3D11_SUBRESOURCE_DATA initD = { arena + p.arenaOff, p.rowPitch, 0 };
+				ID3D11Texture2D *bcTex = nullptr;
+				ID3D11ShaderResourceView *bcSrv = nullptr;
+				ID3D11RenderTargetView *dstRtv = nullptr;
+				D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+				rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+				rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+				rd.Texture2D.MipSlice = p.subres;
+				if (SUCCEEDED(m_dev->CreateTexture2D(&sd, &initD, &bcTex)) && bcTex &&
+				    SUCCEEDED(m_dev->CreateShaderResourceView(bcTex, nullptr, &bcSrv)) && bcSrv &&
+				    SUCCEEDED(m_dev->CreateRenderTargetView(p.tex, &rd, &dstRtv)) && dstRtv) {
+					ID3D11ShaderResourceView *nullSrvs[16] = {};
+					ctx->PSSetShaderResources(0, 16, nullSrvs);
+					for (int i = 0; i < 16; ++i) { m_boundSrv[i] = nullptr; m_boundSrvTex[i] = nullptr; }
+					D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)p.w, (float)p.h, 0.0f, 1.0f };
+					ctx->OMSetRenderTargets(1, &dstRtv, nullptr);
+					ctx->RSSetViewports(1, &vp);
+					ctx->RSSetState(m_utilRast);
+					ctx->OMSetBlendState(m_utilBlendAll, nullptr, 0xFFFFFFFFu);
+					ctx->OMSetDepthStencilState(m_utilDsOff, 0);
+					ctx->IASetInputLayout(nullptr);
+					ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+					ctx->VSSetShader(m_blitVS, nullptr, 0);
+					ctx->PSSetShader(m_blitPS, nullptr, 0);
+					D3D11_MAPPED_SUBRESOURCE ms = {};
+					if (SUCCEEDED(ctx->Map(m_utilCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+						auto *cb = (UtilCBData *)ms.pData;
+						cb->p0[0] = 0.0f; cb->p0[1] = 0.0f; cb->p0[2] = 1.0f; cb->p0[3] = 1.0f;
+						cb->p1[0] = -1.0f; cb->p1[1] = 1.0f; cb->p1[2] = 2.0f; cb->p1[3] = -2.0f;
+						cb->p2[0] = 0.0f; cb->p2[1] = 0.0f; cb->p2[2] = 0.0f; cb->p2[3] = 0.0f;
+						ctx->Unmap(m_utilCB, 0);
+					}
+					ctx->VSSetConstantBuffers(0, 1, &m_utilCB);
+					ctx->PSSetConstantBuffers(0, 1, &m_utilCB);
+					ctx->PSSetSamplers(0, 1, &m_utilSmpPoint);
+					ctx->PSSetShaderResources(0, 1, &bcSrv);
+					ctx->Draw(4, 0);
+					ctx->PSSetShaderResources(0, 1, nullSrvs);
+					ID3D11RenderTargetView *nullRtv = nullptr;
+					ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+					if (p.genMips && p.srv) ctx->GenerateMips(p.srv);
+					BindReplayTargets(ctx);
+					ApplyReplayViewportAndScissor(ctx);
+					m_boundVS = nullptr; m_boundPS = nullptr; m_boundIL = nullptr;
+					m_boundBlend = nullptr; m_boundDepth = nullptr; m_boundRast = nullptr;
+					m_boundSmp[0] = nullptr; m_boundTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+					m_boundVsCb[0] = {}; m_boundPsCb[0] = {};
+				}
+				SafeRel(dstRtv);
+				SafeRel(bcSrv);
+				SafeRel(bcTex);
+				break;
+			}
 			if (p.fullSubres) {
 				ctx->UpdateSubresource(p.tex, p.subres, nullptr, arena + p.arenaOff, p.rowPitch, 0);
 			} else {

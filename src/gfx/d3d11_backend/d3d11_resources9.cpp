@@ -800,6 +800,14 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 			                         conv, rw * 4u, m_autogenMips && m_subresource == 0, fullSub, false);
 		}
 	} else if (fi.isBlockCompressed) {
+		const bool gpuDxtAutogen = (m_autogenMips && m_subresource == 0);
+		uint8_t gpuDxtFmt = 0;
+		if (gpuDxtAutogen) {
+			rc = { 0, 0, (LONG)m_desc.Width, (LONG)m_desc.Height };
+			if (m_desc.Format == D3DFMT_DXT1) gpuDxtFmt = 1u;
+			else if (m_desc.Format == D3DFMT_DXT2 || m_desc.Format == D3DFMT_DXT3) gpuDxtFmt = 2u;
+			else gpuDxtFmt = 3u;
+		}
 		// Align to 4x4 block boundaries for D3D11 BC UpdateSubresource
 		UINT x0 = ((UINT)rc.left) & ~3u;
 		UINT y0 = ((UINT)rc.top)  & ~3u;
@@ -818,7 +826,7 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 		if (x0 == 0 && (UINT)m_cpuPitch == subPitch) {
 			const uint8_t *srcBase = srcMem + (size_t)(y0 / 4u) * (size_t)m_cpuPitch;
 			m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, 0, y0, bw, bh,
-			                         srcBase, subPitch, false, fullSub, true);
+			                         srcBase, subPitch, gpuDxtAutogen, fullSub, true, false, gpuDxtFmt);
 		} else {
 			uint8_t *packed = GetUnlockScratch((size_t)subPitch * colBlocks);
 			if (packed) {
@@ -827,7 +835,7 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 					memcpy(packed + (size_t)by * subPitch, srcRow, subPitch);
 				}
 				m_dev->RecordUploadTex2D(this, m_tex, m_srv, m_subresource, x0, y0, bw, bh,
-				                         packed, subPitch, false, fullSub, true);
+				                         packed, subPitch, gpuDxtAutogen, fullSub, true, false, gpuDxtFmt);
 			}
 		}
 	} else {

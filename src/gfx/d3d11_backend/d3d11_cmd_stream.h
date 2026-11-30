@@ -265,7 +265,8 @@ struct PayUploadTex2D {
 	uint32_t                  arenaOff;
 	uint8_t                   genMips;
 	uint8_t                   fullSubres;
-	uint8_t                   pad[2];
+	uint8_t                   gpuDxtFmt; // 0 = direct upload, 1 = BC1->BGRA8 GPU blit, 2 = BC2, 3 = BC3
+	uint8_t                   pad;
 };
 
 struct PayGenerateMips {

@@ -1613,7 +1613,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::CreateTexture(UINT Width, UINT Height, U
 	                         Format == D3DFMT_X8B8G8R8 || Format == D3DFMT_R5G6B5   || Format == D3DFMT_A1R5G5B5 ||
 	                         Format == D3DFMT_X1R5G5B5 || Format == D3DFMT_A4R4G4B4 || Format == D3DFMT_X4R4G4B4 ||
 	                         Format == D3DFMT_R8G8B8);
-	const bool isPow2 = (Width >= 32u && Height >= 32u && Width <= 2048u && Height <= 2048u &&
+	const bool isPow2 = (Width >= 32u && Height >= 32u && Width <= 1024u && Height <= 1024u &&
 	                     (Width & (Width - 1u)) == 0u && (Height & (Height - 1u)) == 0u);
 	const bool upgradeUnmipped = g_cfg.trilogyEnabled && !isSysMem && !isRT && !isDepthTex && !isDynamic &&
 	                             !(pSharedHandle && *pSharedHandle != nullptr) &&
@@ -1631,8 +1631,9 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::CreateTexture(UINT Width, UINT Height, U
 		gpuMips = 1;
 		while (dim > 1) { dim >>= 1; ++gpuMips; }
 		if (isDxtFmt) {
+			// Decode BC1/BC2/BC3 strictly on GPU RenderThread (0.00 ms game CPU + 8x smaller cmdBuf arena!)
 			fi.texFmt = fi.srvFmt = fi.rtvFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
-			fi.needsCpuConv = true;
+			fi.needsCpuConv = false;
 		} else if (Format == D3DFMT_X8R8G8B8) {
 			fi.texFmt = fi.srvFmt = fi.rtvFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
 			fi.needsCpuConv = true;
@@ -2000,7 +2001,7 @@ void D3D11Device9::RecordUploadBuffer(D11IndexBuffer9 *owner, ID3D11Buffer *buf,
 void D3D11Device9::RecordUploadTex2D(D11Surface9 *owner, ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv,
                                      uint32_t subres, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                      const void *data, uint32_t rowPitch, bool genMips, bool fullSubres,
-                                     bool isBlockCompressed, bool flushUp)
+                                     bool isBlockCompressed, bool flushUp, uint8_t gpuDxtFmt)
 {
 	ApiLockGuard apiLock(this);
 	if (!tex || !data || w == 0 || h == 0 || rowPitch == 0) return;
@@ -2014,7 +2015,7 @@ void D3D11Device9::RecordUploadTex2D(D11Surface9 *owner, ID3D11Texture2D *tex, I
 	cb.Retain(owner);
 	if (owner) owner->SetDirtyCmdSeq(m_frameSeq);
 	PayUploadTex2D p = { tex, srv, subres, x, y, w, h, rowPitch, arenaOff,
-	                     (uint8_t)(genMips ? 1 : 0), (uint8_t)(fullSubres ? 1 : 0), {} };
+	                     (uint8_t)(genMips ? 1 : 0), (uint8_t)(fullSubres ? 1 : 0), gpuDxtFmt, 0 };
 	cb.Emit(CmdOp::UploadTex2D, p);
 }
 

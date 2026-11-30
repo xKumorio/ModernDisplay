@@ -162,7 +162,7 @@ public:
 	void RecordUploadTex2D(D11Surface9 *owner, ID3D11Texture2D *tex, ID3D11ShaderResourceView *srv,
 	                       uint32_t subres, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
 	                       const void *data, uint32_t rowPitch, bool genMips, bool fullSubres = false,
-	                       bool isBlockCompressed = false, bool flushUp = true);
+	                       bool isBlockCompressed = false, bool flushUp = true, uint8_t gpuDxtFmt = 0);
 	void QueueDeferredTexUpload(D11Surface9 *surf, const RECT &rc, bool genMips);
 	inline void FlushDeferredTexUploads() { if (!m_deferredTexUploads.empty()) FlushDeferredTexUploadsSlow(); }
 	void FlushDeferredTexUploadsSlow();
