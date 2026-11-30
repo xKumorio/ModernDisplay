@@ -22,6 +22,10 @@ void LogInit()
 	char path[MAX_PATH];
 	sprintf_s(path, "%s\\" MD_NAME ".log", g_dir);
 	g_logFile = _fsopen(path, "w", _SH_DENYWR);
+	if (!g_logFile) {
+		sprintf_s(path, "%s\\" MD_NAME "_%lu.log", g_dir, (unsigned long)GetCurrentProcessId());
+		g_logFile = _fsopen(path, "w", _SH_DENYWR);
+	}
 }
 
 void Log(const char *fmt, ...)

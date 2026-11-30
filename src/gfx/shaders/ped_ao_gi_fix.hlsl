@@ -11,13 +11,9 @@ SamplerState smpLinear : register(s1);
 
 float4 ps_ao_ped_filter(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
-	// 5-tap footprint check so half-res AO (ao=1) and MSAA silhouette edges never bleed faceted ped AO
-	float m0 = matMaskTex.SampleLevel(smpPoint, uv, 0).a;
-	float m1 = matMaskTex.SampleLevel(smpPoint, uv + float2( 0.0008,  0.0014), 0).a;
-	float m2 = matMaskTex.SampleLevel(smpPoint, uv + float2(-0.0008,  0.0014), 0).a;
-	float m3 = matMaskTex.SampleLevel(smpPoint, uv + float2( 0.0008, -0.0014), 0).a;
-	float m4 = matMaskTex.SampleLevel(smpPoint, uv + float2(-0.0008, -0.0014), 0).a;
-	float matCode = max(m0, max(max(m1, m2), max(m3, m4)));
+	// Exact center-pixel material mask check (matches msaa_resolve chosen subsample 1:1).
+	// Never dilate outward onto surrounding background/asphalt pixels, or AO=1.0 creates a bright silhouette halo!
+	float matCode = matMaskTex.SampleLevel(smpPoint, uv, 0).a;
 	if (matCode <= 0.38)
 		return srcTex.SampleLevel(smpPoint, uv, 0);
 
@@ -29,15 +25,8 @@ float4 ps_ao_ped_filter(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Ta
 
 float4 ps_ssgi_ped_filter(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0
 {
-	// Check center + 4 half-res footprint corners so bilinear SSGI upsampling never bleeds
-	// faceted ped-edge texels onto character silhouettes.
-	float m0 = matMaskTex.SampleLevel(smpPoint, uv, 0).a;
-	float m1 = matMaskTex.SampleLevel(smpPoint, uv + float2( 0.0010,  0.0018), 0).a;
-	float m2 = matMaskTex.SampleLevel(smpPoint, uv + float2(-0.0010,  0.0018), 0).a;
-	float m3 = matMaskTex.SampleLevel(smpPoint, uv + float2( 0.0010, -0.0018), 0).a;
-	float m4 = matMaskTex.SampleLevel(smpPoint, uv + float2(-0.0010, -0.0018), 0).a;
-	float matCode = max(m0, max(max(m1, m2), max(m3, m4)));
-
+	// Exact center-pixel check (no outward dilation onto surrounding background pixels).
+	float matCode = matMaskTex.SampleLevel(smpPoint, uv, 0).a;
 	if (matCode <= 0.38)
 		return srcTex.SampleLevel(smpPoint, uv, 0);
 

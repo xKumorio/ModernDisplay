@@ -629,11 +629,18 @@ public:
 		FlushDeferredMouseMove();
 		// Run Reflex Sleep / ULL waitable sync FIRST, then phase-locked Stage-1 FramePacer SECOND
 		// so FramePacer automatically accounts for any Reflex sleep time and never double-sleeps.
-		if (!g_cfg.asyncPresent && m_presenter.Reflex().Active() && !m_isMinimized && m_hasPresented)
-			m_presenter.WaitSubmitIdle();
-		m_presenter.Reflex().PreInputSync(!m_isMinimized && m_hasPresented);
-		m_curTargetFps = ComputeTargetFps();
-		m_curTargetPresentQpc = m_presenter.Pacer().PaceInput(m_curTargetFps);
+		const bool extSubtick = (QueryExternalSubtickState() & 2) != 0;
+		m_presenter.Reflex().SetExternalSubtickPause(extSubtick);
+		if (extSubtick) {
+			m_curTargetFps = 0.0;
+			m_curTargetPresentQpc = 0;
+		} else {
+			if (!g_cfg.asyncPresent && m_presenter.Reflex().Active() && !m_isMinimized && m_hasPresented)
+				m_presenter.WaitSubmitIdle();
+			m_presenter.Reflex().PreInputSync(!m_isMinimized && m_hasPresented);
+			m_curTargetFps = ComputeTargetFps();
+			m_curTargetPresentQpc = m_presenter.Pacer().PaceInput(m_curTargetFps);
+		}
 		LARGE_INTEGER qpcNow = {};
 		QueryPerformanceCounter(&qpcNow);
 		m_curInputQpc = qpcNow.QuadPart;
@@ -4369,8 +4376,23 @@ bool IsGameWindowDeactivating()
 	return g_activeDev ? g_activeDev->IsDeactivating() : false;
 }
 
+int QueryExternalSubtickState()
+{
+	typedef int(__cdecl *GetStateFn_t)(void);
+	static bool s_resolved = false;
+	static GetStateFn_t s_fn = nullptr;
+	if (!s_resolved) {
+		s_resolved = true;
+		if (HMODULE hMt = GetModuleHandleA("ModernTick.asi"))
+			s_fn = reinterpret_cast<GetStateFn_t>(GetProcAddress(hMt, "ModernTick_GetState"));
+	}
+	return s_fn ? s_fn() : 0;
+}
+
 void NotifyInputSample()
 {
+	// Skip Reflex sleep / FramePacer / RM_INPUT_SAMPLE on ModernTick's sim-only Idle(nullptr) ticks
+	if ((QueryExternalSubtickState() & 1) != 0) return;
 	if (auto *d = d11::GetActiveD3D11Device()) { d->MarkInputSampled(); return; }
 	if (g_activeDev) g_activeDev->MarkInputSampled();
 }

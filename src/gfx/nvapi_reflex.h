@@ -44,6 +44,7 @@ public:
 	bool Init(ID3D11Device *dev11, ID3D11DeviceContext *ctx11,
 	          UINT vendorId, ReflexMode initialMode, bool forceUniversal = false);
 	void ApplyMode(ReflexMode mode);
+	void SetExternalSubtickPause(bool paused);
 	void Disable();
 	void Shutdown();
 
@@ -104,6 +105,7 @@ private:
 	UINT                 m_vendorId = 0;
 	LowLatencyBackend    m_backend = LowLatencyBackend::None;
 	volatile LONG        m_modeAtomic = (LONG)ReflexMode::Boost;
+	volatile LONG        m_extPaused = 0;
 	bool                 m_available = false;
 	bool                 m_initialized = false;
 	bool                 m_verifiedLogged = false;

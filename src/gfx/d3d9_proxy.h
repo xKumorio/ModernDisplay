@@ -25,6 +25,7 @@ void             MapPhysicalClientToGame(LONG &x, LONG &y);
 void             MapGameToPhysicalClient(LONG &x, LONG &y);
 bool             IsGameWindowDeactivating();
 void             FlushDeferredMouseMove();
+int              QueryExternalSubtickState();
 void             NotifyInputSample();
 void             NotifyBefore2dStuff();
 bool             IsObsGameCaptureAttached();

@@ -301,12 +301,13 @@ void NvReflex::ApplyMode(ReflexMode mode)
 	InterlockedExchange(&m_modeAtomic, (LONG)mode);
 
 	if (m_backend == LowLatencyBackend::NvidiaReflex && g_fnSetSM) {
-		const bool wantLowLat = (mode != ReflexMode::Off);
+		const bool paused = InterlockedCompareExchange(&m_extPaused, 0, 0) != 0;
+		const bool wantLowLat = !paused && (mode != ReflexMode::Off);
 		const bool useOptMarkers = wantLowLat && (g_fnSleep != nullptr);
 		NV_SET_SLEEP_MODE_PARAMS_V1 sm = {};
 		sm.version = MAKE_NVAPI_VER(NV_SET_SLEEP_MODE_PARAMS_V1, 1);
 		sm.bLowLatencyMode = wantLowLat ? 1 : 0;
-		sm.bLowLatencyBoost = (mode == ReflexMode::Boost) ? 1 : 0;
+		sm.bLowLatencyBoost = (wantLowLat && mode == ReflexMode::Boost) ? 1 : 0;
 		sm.minimumIntervalUs = 0;
 		sm.bUseMarkersToOptimize = useOptMarkers ? 1 : 0;
 		g_fnSetSM(m_dev, &sm);
@@ -331,6 +332,26 @@ void NvReflex::ApplyMode(ReflexMode mode)
 	}
 }
 
+void NvReflex::SetExternalSubtickPause(bool paused)
+{
+	if (!m_available || !m_dev) return;
+	const LONG want = paused ? 1 : 0;
+	if (InterlockedExchange(&m_extPaused, want) == want) return;
+	if (m_backend == LowLatencyBackend::NvidiaReflex && g_fnSetSM) {
+		const ReflexMode mode = GetMode();
+		const bool wantLowLat = !paused && (mode != ReflexMode::Off);
+		const bool useOptMarkers = wantLowLat && (g_fnSleep != nullptr);
+		NV_SET_SLEEP_MODE_PARAMS_V1 sm = {};
+		sm.version = MAKE_NVAPI_VER(NV_SET_SLEEP_MODE_PARAMS_V1, 1);
+		sm.bLowLatencyMode = wantLowLat ? 1 : 0;
+		sm.bLowLatencyBoost = (wantLowLat && mode == ReflexMode::Boost) ? 1 : 0;
+		sm.minimumIntervalUs = 0;
+		sm.bUseMarkersToOptimize = useOptMarkers ? 1 : 0;
+		g_fnSetSM(m_dev, &sm);
+		Log("NVAPI: Reflex %s for external subtick driver", paused ? "paused" : "resumed");
+	}
+}
+
 void NvReflex::Disable()
 {
 	if (m_available && m_backend == LowLatencyBackend::NvidiaReflex && m_dev && g_fnSetSM) {
@@ -349,6 +370,7 @@ void NvReflex::Disable()
 	if (m_dxgiDev2) { m_dxgiDev2->Release(); m_dxgiDev2 = nullptr; }
 	m_paceReady = false;
 	InterlockedExchange(&m_paceWrite, 0);
+	InterlockedExchange(&m_extPaused, 0);
 	m_available = false;
 	m_backend = LowLatencyBackend::None;
 	m_dev = nullptr;
@@ -380,6 +402,7 @@ uint64_t NvReflex::NextFrameId()
 void NvReflex::MarkFrame(uint64_t frameId, ReflexMarker type)
 {
 	if (!m_available || !m_dev || frameId == 0) return;
+	if (InterlockedCompareExchange(&m_extPaused, 0, 0) != 0) return;
 	if (m_backend == LowLatencyBackend::NvidiaReflex && g_fnMark) {
 		NV_LATENCY_MARKER_PARAMS_V1 mp = {};
 		mp.version = MAKE_NVAPI_VER(NV_LATENCY_MARKER_PARAMS_V1, 1);

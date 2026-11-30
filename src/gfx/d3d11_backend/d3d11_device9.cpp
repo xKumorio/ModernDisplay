@@ -4560,22 +4560,31 @@ void D3D11Device9::MarkInputSampled()
 	FlushDeferredMouseMove();
 	const bool prof = ProfIsActive();
 	if (prof) ProfStackFrameEnd();
-	if (!g_cfg.asyncPresent && m_presenter.Reflex().Active() && !m_isMinimized && m_hasPresented)
-		m_presenter.WaitSubmitIdle();
-	// Run NvAPI_D3D_Sleep() FIRST, then high-res FramePacer SECOND so FramePacer automatically
-	// accounts for any Reflex sleep time and the two pacers never double-sleep on the same frame!
-	const int64_t t0 = prof ? ProfQpcNow() : 0;
-	if (prof && m_profLastPresentExitQpc > 0 && t0 > m_profLastPresentExitQpc)
-		ProfSlot(m_writeSlot).preInputMs = ProfTicksToMs(t0 - m_profLastPresentExitQpc);
-	m_presenter.Reflex().PreInputSync(!m_isMinimized && m_hasPresented);
-	const int64_t t1 = prof ? ProfQpcNow() : 0;
-	m_curTargetFps = ComputeTargetFps();
-	m_curTargetPresentQpc = m_presenter.Pacer().PaceInput(m_curTargetFps);
-	const int64_t t2 = prof ? ProfQpcNow() : 0;
-	if (prof) {
-		auto &ps = ProfSlot(m_writeSlot);
-		ps.reflexMs += ProfTicksToMs(t1 - t0);
-		ps.paceMs   += ProfTicksToMs(t2 - t1);
+	const bool extSubtick = (QueryExternalSubtickState() & 2) != 0;
+	m_presenter.Reflex().SetExternalSubtickPause(extSubtick);
+	if (extSubtick) {
+		// External 1ms subtick driver (ModernTick) owns render pacing: never stall the main thread
+		// with NvAPI_D3D_Sleep() or FramePacer::PaceInput() while subticks are active.
+		m_curTargetFps = 0.0;
+		m_curTargetPresentQpc = 0;
+	} else {
+		if (!g_cfg.asyncPresent && m_presenter.Reflex().Active() && !m_isMinimized && m_hasPresented)
+			m_presenter.WaitSubmitIdle();
+		// Run NvAPI_D3D_Sleep() FIRST, then high-res FramePacer SECOND so FramePacer automatically
+		// accounts for any Reflex sleep time and the two pacers never double-sleep on the same frame!
+		const int64_t t0 = prof ? ProfQpcNow() : 0;
+		if (prof && m_profLastPresentExitQpc > 0 && t0 > m_profLastPresentExitQpc)
+			ProfSlot(m_writeSlot).preInputMs = ProfTicksToMs(t0 - m_profLastPresentExitQpc);
+		m_presenter.Reflex().PreInputSync(!m_isMinimized && m_hasPresented);
+		const int64_t t1 = prof ? ProfQpcNow() : 0;
+		m_curTargetFps = ComputeTargetFps();
+		m_curTargetPresentQpc = m_presenter.Pacer().PaceInput(m_curTargetFps);
+		const int64_t t2 = prof ? ProfQpcNow() : 0;
+		if (prof) {
+			auto &ps = ProfSlot(m_writeSlot);
+			ps.reflexMs += ProfTicksToMs(t1 - t0);
+			ps.paceMs   += ProfTicksToMs(t2 - t1);
+		}
 	}
 	LARGE_INTEGER qpcNow = {};
 	QueryPerformanceCounter(&qpcNow);
