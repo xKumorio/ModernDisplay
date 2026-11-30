@@ -2043,11 +2043,12 @@ void D3D11Device9::FlushPendingCmdsSync(bool flushUp)
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
 	if (cb.Empty()) return;
 	BoundTexPin pin(this);
-	struct FlushCtx { D3D11Executor *exec; FrameCmdBuffer *cb; uint32_t nextSeq; };
-	FlushCtx fc = { &m_executor, &cb, ++m_frameSeq };
+	struct FlushCtx { D3D11Executor *exec; FrameCmdBuffer *cb; uint32_t nextSeq; int slot; };
+	FlushCtx fc = { &m_executor, &cb, ++m_frameSeq, m_writeSlot };
 	m_presenter.RunOnRenderThread([](void *u, ID3D11DeviceContext *ctx) {
 		auto *f = static_cast<FlushCtx *>(u);
-		f->exec->Execute(ctx, *f->cb);
+		// Negative encoded slot (-2 - slot) tells Executor this is a mid-frame flush for `slot`
+		f->exec->Execute(ctx, *f->cb, -2 - f->slot);
 		f->cb->Reset(f->nextSeq);
 	}, &fc);
 }
@@ -4424,11 +4425,12 @@ PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11
 	auto *self = static_cast<D3D11Device9 *>(user);
 	if (!self || slot < 0 || slot >= 2) return PrePresentResult{};
 	const bool trilogyOn = g_cfg.trilogyEnabled;
-	const bool isNight = (cam.clockHours < 5.3f || cam.clockHours >= 20.6f) || (cam.sunDir[2] < 0.02f);
+	const bool isNight = (cam.clockHours < 4.9f || cam.clockHours >= 21.0f);
 	CsmCameraInput csmIn = {};
-	csmIn.quality       = (trilogyOn && !g_cfg.aoDebug) ? g_cfg.shadowsQuality : 0;
+	csmIn.quality       = (trilogyOn && !g_cfg.aoDebug && !self->m_frontEndFrame) ? g_cfg.shadowsQuality : 0;
 	csmIn.hasViewProj   = cam.hasViewProj;
 	csmIn.inInterior    = cam.inInterior;
+	csmIn.frontEnd      = self->m_frontEndFrame;
 	csmIn.isMoonLight   = isNight;
 	csmIn.rain          = cam.rain;
 	csmIn.fogStart      = cam.fogStart;
@@ -4553,55 +4555,67 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 		out.inInterior = (area != 0);
 
 		// Live GTA:SA clock, weather, rain, wetness, underwater & sun direction
+		auto safeF01 = [](float v) -> float {
+			return (v == v && v > -1e20f && v < 1e20f) ? (v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v)) : 0.0f;
+		};
 		const uint8_t hr  = *(const uint8_t *)0x00B70153;
 		const uint8_t mn  = *(const uint8_t *)0x00B70152;
 		out.clockHours    = (float)(hr % 24u) + (float)(mn % 60u) / 60.0f;
-		out.oldWeather    = (int)(*(const uint16_t *)0x00C81320);
-		out.newWeather    = (int)(*(const uint16_t *)0x00C8131C);
-		out.weatherInterp = *(const float *)0x00C8130C;
-		out.rain          = *(const float *)0x00C81324;
-		out.wetRoads      = *(const float *)0x00C81308;
-		out.heatHaze      = *(const float *)0x00C81314;
-		out.underWater    = *(const float *)0x00C8132C;
+		const int oldW    = (int)(*(const int16_t *)0x00C81320);
+		const int newW    = (int)(*(const int16_t *)0x00C8131C);
+		out.oldWeather    = (oldW >= 0 && oldW < 23) ? oldW : 0;
+		out.newWeather    = (newW >= 0 && newW < 23) ? newW : out.oldWeather;
+		out.weatherInterp = safeF01(*(const float *)0x00C8130C);
+		out.rain          = safeF01(*(const float *)0x00C81324);
+		out.wetRoads      = safeF01(*(const float *)0x00C81308);
+		out.heatHaze      = 0.0f; // 0x00C81314 is int16 CWeather::WeatherRegion, not a float
+		out.underWater    = safeF01(*(const float *)0x00C8132C);
 		out.waterLevel    = 0.0f;
 
 		const int sunIdx = *(const int *)0x00B79FD0;
-		if (sunIdx >= 0 && sunIdx < 32) {
+		if (sunIdx >= 0 && sunIdx < 16) {
 			const float *sv = reinterpret_cast<const float *>(0x00B7CA50u + (uintptr_t)sunIdx * 12u);
-			float l2 = sv[0]*sv[0] + sv[1]*sv[1] + sv[2]*sv[2];
-			if (l2 > 0.01f && l2 < 100.0f) {
-				float inv = 1.0f / sqrtf(l2);
-				out.sunDir[0] = sv[0] * inv;
-				out.sunDir[1] = sv[1] * inv;
-				out.sunDir[2] = sv[2] * inv;
+			if (sv[0] == sv[0] && sv[1] == sv[1] && sv[2] == sv[2]) {
+				float l2 = sv[0]*sv[0] + sv[1]*sv[1] + sv[2]*sv[2];
+				if (l2 > 0.01f && l2 < 100.0f) {
+					float inv = 1.0f / sqrtf(l2);
+					out.sunDir[0] = sv[0] * inv;
+					out.sunDir[1] = sv[1] * inv;
+					out.sunDir[2] = sv[2] * inv;
+				}
 			}
 		}
 
 		// CTimeCycle::m_CurrentColours
 		const float fStart = *(const float *)0x00B7C500;
-		if (fStart > 0.0f && fStart < 5000.0f) out.fogStart = fStart;
+		if (fStart == fStart && fStart > 0.0f && fStart < 5000.0f) out.fogStart = fStart;
 
 		// Live CPointLights (headlights, streetlamps, fires, explosions, muzzle flashes)
+		// Exact GTA:SA 1.0 US tPointLight stride = 0x30 (48 bytes): CEntity* at +0x28, type at +0x2C!
 		const int totalLights = *(const int *)0x00C3F0D0;
 		if (totalLights > 0 && totalLights <= 64) {
 			struct RawPointLight {
-				float px, py, pz;
-				float dx, dy, dz;
-				float radius;
-				float r, g, b;
-				uint8_t type;
-				uint8_t fogType;
-				uint8_t genShadows;
-				uint8_t pad;
+				float px, py, pz;        // +0x00
+				float dx, dy, dz;        // +0x0C
+				float radius;            // +0x18
+				float r, g, b;           // +0x1C
+				uint32_t entityAffected; // +0x28 (CEntity*)
+				uint8_t type;            // +0x2C (0=point, 1=directional spot, 2=dark, 3=fog)
+				uint8_t fogType;         // +0x2D
+				uint8_t genShadows;      // +0x2E
+				uint8_t pad;             // +0x2F
 			};
+			static_assert(sizeof(RawPointLight) == 0x30, "GTA:SA CPointLight must be 48 bytes");
 			const auto *arr = reinterpret_cast<const RawPointLight *>(0x00C3F0E0);
 			int outCnt = 0;
 			const int lim = (totalLights < 32) ? totalLights : 32;
 			for (int i = 0; i < lim && outCnt < FrameCameraParams::kMaxLights; ++i) {
 				const RawPointLight &pl = arr[i];
-				if (pl.type >= 2u || pl.radius < 0.5f || pl.radius > 200.0f) continue;
+				if (pl.type >= 2u || !(pl.radius >= 0.5f && pl.radius <= 200.0f)) continue;
+				if (!(pl.px == pl.px && pl.py == pl.py && pl.pz == pl.pz)) continue;
+				if (!(pl.r == pl.r && pl.g == pl.g && pl.b == pl.b)) continue;
 				const float cMax = (pl.r > pl.g ? (pl.r > pl.b ? pl.r : pl.b) : (pl.g > pl.b ? pl.g : pl.b));
-				if (cMax < 0.04f) continue;
+				if (cMax < 0.04f || cMax > 20.0f) continue;
 				const float dx = pl.px - out.camPos[0];
 				const float dy = pl.py - out.camPos[1];
 				const float dz = pl.pz - out.camPos[2];
@@ -4659,6 +4673,7 @@ static void SampleGtaScenePools(FrameProfSample &ps)
 
 void D3D11Device9::OnBefore2dStuff()
 {
+	ApiLockGuard apiLock(this);
 	FlushUpBatch();
 	if (m_frontEndFrame || m_captured3dThisFrame) return;
 	m_captured3dThisFrame = true;
@@ -5592,6 +5607,7 @@ void D3D11Device9::UnhookWindowProc()
 
 void D3D11Device9::SetEntityMaterialTag(uint8_t tag)
 {
+	ApiLockGuard apiLock(this);
 	if (m_curMatTag == tag) return;
 	FlushUpBatch();
 	m_curMatTag = tag;

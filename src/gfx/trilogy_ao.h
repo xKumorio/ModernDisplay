@@ -23,10 +23,14 @@ public:
 
 	// Shared compute front-end used by TrilogyPipeline: builds the 4-mip linear depth pyramid
 	// and (when ao > 0) computes temporally stabilized GTAO, returning the final AO SRV (or nullptr if AO off).
+	// When autoCommitPrevDepth=false (default for TrilogyPipeline), caller MUST invoke CommitPrevDepth()
+	// AFTER downstream temporal passes (SSR / TAA) finish reading PrevDepthSrv()!
 	ID3D11ShaderResourceView *ComputeDepthAndAO(ID3D11DeviceContext *ctx,
 	                                            ID3D11ShaderResourceView *depthDirectSrv,
 	                                            UINT w, UINT h,
-	                                            const FrameCameraParams &cam);
+	                                            const FrameCameraParams &cam,
+	                                            bool autoCommitPrevDepth = false);
+	void CommitPrevDepth(ID3D11DeviceContext *ctx, const FrameCameraParams &cam);
 	ID3D11ShaderResourceView *LinDepthSrv() const { return m_linDepthSrv; }
 	ID3D11ShaderResourceView *LinDepthMip0Srv() const { return m_linDepthMipSrv[0]; }
 	ID3D11ShaderResourceView *PrevDepthSrv() const { return m_prevDepthSrv; }
@@ -88,4 +92,6 @@ private:
 	uint32_t m_frameIdx = 0;
 	bool     m_hasPrevVP = false;
 	float    m_prevVP[16] = {};
+	float    m_prevCamPos[3] = {};
+	bool     m_hasPrevCamPos = false;
 };

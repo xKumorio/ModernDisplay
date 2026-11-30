@@ -108,6 +108,8 @@ private:
 	int      m_ssrIdx    = 0;
 	uint32_t m_frameIdx  = 0;
 	bool     m_hasPrevVP = false;
+	bool     m_ssrWasEnabled = false;
+	bool     m_taaWasEnabled = false;
 	float    m_prevVP[16] = {};
 	float    m_prevCamPos[3] = {};
 };

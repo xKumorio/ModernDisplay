@@ -629,10 +629,10 @@ bool D3D11Executor::Init(ID3D11Device *dev)
 		D3D11_RASTERIZER_DESC crd = {};
 		crd.FillMode = D3D11_FILL_SOLID;
 		crd.CullMode = D3D11_CULL_NONE;
-		crd.DepthBias = 60;
-		crd.SlopeScaledDepthBias = 1.6f;
-		crd.DepthBiasClamp = 0.02f;
-		crd.DepthClipEnable = TRUE;
+		crd.DepthBias = 25;
+		crd.SlopeScaledDepthBias = 1.2f;
+		crd.DepthBiasClamp = 0.015f;
+		crd.DepthClipEnable = FALSE; // Depth-clamp (pancake) tall buildings sunward of cascade near plane!
 		dev->CreateRasterizerState(&crd, &m_csmRast);
 
 		D3D11_DEPTH_STENCIL_DESC cdsd = {};
@@ -928,6 +928,16 @@ bool D3D11Executor::ShouldUseA2c() const
 	if (!ShouldUseMsaaForPhase1()) return false;
 	if (m_ps != nullptr) return false;
 	if (!m_texSrv[0]) return false;
+	if (m_tss[0][D3DTSS_COLOROP] == D3DTOP_DISABLE) return false;
+	// Never enable A2C when stage 0 does not actually sample g_tex0 (ps_ffp_notex skips A2C alpha rescaling)
+	const DWORD cA1 = m_tss[0][D3DTSS_COLORARG1] & 0x0Fu;
+	const DWORD cA2 = m_tss[0][D3DTSS_COLORARG2] & 0x0Fu;
+	const DWORD aOp = m_tss[0][D3DTSS_ALPHAOP];
+	const DWORD aA1 = m_tss[0][D3DTSS_ALPHAARG1] & 0x0Fu;
+	const DWORD aA2 = m_tss[0][D3DTSS_ALPHAARG2] & 0x0Fu;
+	const bool usesTex0 = (cA1 == D3DTA_TEXTURE || cA2 == D3DTA_TEXTURE) ||
+	                      (aOp != D3DTOP_DISABLE && (aA1 == D3DTA_TEXTURE || aA2 == D3DTA_TEXTURE));
+	if (!usesTex0) return false;
 	if (m_rs[D3DRS_ALPHATESTENABLE] == 0) return false;
 	if (m_rs[D3DRS_ALPHABLENDENABLE] != 0) return false;
 	if (m_rs[D3DRS_ZWRITEENABLE] == 0) return false;
@@ -1238,8 +1248,12 @@ ID3D11BlendState *D3D11Executor::ResolveBlendState()
 	const bool trackMatMask = !trackHud && !m_sawSnapshot && hasSlotMatMask &&
 	                          m_curRtTex[0] == m_slotColorTex[m_execSlot];
 	const bool additiveBlend = blendEn && (dstB == D3DBLEND_ONE);
-	const bool matMaskWrite = trackMatMask && !additiveBlend && m_rs[D3DRS_ZWRITEENABLE] != 0 &&
-	                          m_ps == nullptr && (m0 & 7u) != 0;
+	const bool isRhw = (m_vdecl && m_vdecl->IsRhw());
+	const bool isWaterDraw = (m_matTag == 3u);
+	// Write smooth normals + matTag for opaque Z-writing 3D draws AND all CWaterLevel::RenderWater draws.
+	// Exclude RHW 2D overlays and non-water alpha-blended glass/decals so they never clobber background normals!
+	const bool matMaskWrite = trackMatMask && !isRhw && !additiveBlend && m_ps == nullptr && (m0 & 7u) != 0 &&
+	                          ((!blendEn && m_rs[D3DRS_ZWRITEENABLE] != 0) || isWaterDraw);
 	const bool useA2c = ShouldUseA2c();
 
 	bool hudTrackActive = false;
@@ -1444,15 +1458,14 @@ ID3D11SamplerState *D3D11Executor::ResolveSampler(UINT s)
 	float lodBias = DwordToFloat(m_ss[s][D3DSAMP_MIPMAPLODBIAS]);
 
 	// Upgrade 3D world samplers to crisp 16x Anisotropic Filtering (eliminates blurry GTA:SA roads & walls!)
-	// Never touch 2D UI / SA-MP chat / fonts (after Snapshot3D or RHW draws).
-	const bool is3dWorld = !m_sawSnapshot && (!m_vdecl || !m_vdecl->IsRhw());
+	// Strictly gated to main 3D color target, never 2D UI / ESC menu / offscreen RTs / explicit no-mip textures.
+	const bool is3dWorld = !m_sawSnapshot && !m_execFrontEnd && (!m_vdecl || !m_vdecl->IsRhw()) &&
+	                       m_execSlot >= 0 && m_execSlot < 2 && m_curRtTex[0] == m_slotColorTex[m_execSlot];
 	if (is3dWorld && g_cfg.trilogyEnabled && g_cfg.anisoLevel > 1 &&
 	    minF >= D3DTEXF_LINEAR && magF >= D3DTEXF_LINEAR) {
 		minF = D3DTEXF_ANISOTROPIC;
 		magF = D3DTEXF_ANISOTROPIC;
-		if (mipF == D3DTEXF_NONE) mipF = D3DTEXF_LINEAR;
 		if ((int)af < g_cfg.anisoLevel) af = (DWORD)g_cfg.anisoLevel;
-		if (lodBias > -0.20f) lodBias = -0.20f;
 	}
 
 	const bool isAniso = (minF == D3DTEXF_ANISOTROPIC || magF == D3DTEXF_ANISOTROPIC) && af > 1;
@@ -3621,10 +3634,11 @@ void D3D11Executor::RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceCo
 	// Build texel-snapped orthographic cascade matrices (Trilogy CascadeDistributionExponent=1.75)
 	// Sun: 3 cascades up to 155m; Moon: 2 cascades up to 85m (matches BP_Exterior_DL_Moon)
 	const int numCasc = cam.isMoonLight ? 2 : 3;
-	const float kSunFwd[3]  = { 12.0f, 40.0f, 102.0f };
-	const float kSunRad[3]  = { 18.0f, 52.0f, 130.0f };
-	const float kMoonFwd[3] = { 14.0f, 48.0f,  90.0f };
-	const float kMoonRad[3] = { 22.0f, 64.0f, 110.0f };
+	// Wide cascade spheres covering full 16:9 horizontal frustum + corners (no screen-edge shadow cutoffs!)
+	const float kSunFwd[3]  = { 11.0f, 38.0f,  96.0f };
+	const float kSunRad[3]  = { 26.0f, 76.0f, 190.0f };
+	const float kMoonFwd[3] = { 13.0f, 46.0f,  90.0f };
+	const float kMoonRad[3] = { 30.0f, 92.0f, 140.0f };
 	const float *cFwd = cam.isMoonLight ? kMoonFwd : kSunFwd;
 	const float *cRad = cam.isMoonLight ? kMoonRad : kSunRad;
 	static constexpr float kZNear        = -180.0f;
@@ -4132,26 +4146,31 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	m_csmDraws.clear();
 	m_csmWorlds.clear();
 	m_csmSkinConsts.clear();
+	const bool isMidFlush = (profSlot <= -2);
+	const int  resolvedSlot = (profSlot >= 0 && profSlot < 2) ? profSlot
+	                        : (isMidFlush ? (-2 - profSlot)
+	                        : ((m_curRtTex[0] && m_curRtTex[0] == m_slotColorTex[0]) ? 0
+	                        : ((m_curRtTex[0] && m_curRtTex[0] == m_slotColorTex[1]) ? 1 : -1)));
+	const bool isContinuation = (!isMidFlush && resolvedSlot >= 0 && resolvedSlot == m_midFrameActiveSlot);
+	if (isMidFlush && resolvedSlot >= 0 && resolvedSlot < 2)
+		m_midFrameActiveSlot = resolvedSlot;
+	else if (!isMidFlush)
+		m_midFrameActiveSlot = -1;
+
 	m_csmSlot = profSlot;
 	m_execCsmCam = csmCam;
 	m_execResPtr = &execRes;
+	m_execSlot = (resolvedSlot >= 0 && resolvedSlot < 2) ? resolvedSlot : -1;
+	m_execFrontEnd = (csmCam != nullptr && csmCam->frontEnd);
 
-	if (profSlot >= 0 && profSlot < 2) {
-		m_execSlot = profSlot;
-	} else if (m_curRtTex[0] && m_curRtTex[0] == m_slotColorTex[0]) {
-		m_execSlot = 0;
-	} else if (m_curRtTex[0] && m_curRtTex[0] == m_slotColorTex[1]) {
-		m_execSlot = 1;
-	} else {
-		m_execSlot = -1;
-	}
-
-	m_msaaActive = (m_slotMsaaSamples > 1u && m_execSlot >= 0 && m_execSlot < 2 &&
+	m_msaaActive = (!m_execFrontEnd && m_slotMsaaSamples > 1u && m_execSlot >= 0 && m_execSlot < 2 &&
 	                m_slotMsaaColorTex[m_execSlot] != nullptr && m_slotMsaaColorRtv[m_execSlot] != nullptr &&
 	                m_slotMsaaDepthDsv[m_execSlot] != nullptr && m_slotMsaaDepthSrv[m_execSlot] != nullptr &&
 	                m_msaaResolvePS != nullptr && m_msaaResolveCB != nullptr && m_msaaResolveDs != nullptr);
-	m_repResolvedMsaa = false;
-	m_repEverUsedMsaa = false;
+	if (!isContinuation) {
+		m_repResolvedMsaa = false;
+		m_repEverUsedMsaa = false;
+	}
 
 	if (csmCam && csmCam->jitterPhases > 0 && csmCam->renderW > 0 && csmCam->renderH > 0) {
 		m_jitterPhase = (m_jitterPhase + 1u) % (uint32_t)csmCam->jitterPhases;
@@ -4168,10 +4187,12 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	m_dirtyFfpDraw = true;
 	m_dirtyVsMeta = true;
 
-	const bool wantCsm = (csmCam != nullptr && csmCam->quality > 0 && csmCam->hasViewProj &&
+	const bool wantCsm = (csmCam != nullptr && !csmCam->frontEnd && csmCam->quality > 0 && csmCam->hasViewProj &&
 	                      !csmCam->inInterior && csmCam->sunDirWorld[2] > 0.03f && csmCam->rain < 0.88f &&
 	                      profSlot >= 0 && profSlot < 2 && m_csmInstVS && m_csmCutoutPS && m_csmWorldSrv);
 	const UINT csmRes = (csmCam && csmCam->quality >= 2) ? 2048u : 1024u;
+	if (!wantCsm && profSlot >= 0 && !m_execFrontEnd && (!g_cfg.trilogyEnabled || g_cfg.shadowsQuality == 0) && m_csmTex)
+		ReleaseCsmTargets();
 	m_csmRecording = wantCsm && EnsureCsmTargets(csmRes);
 
 	const bool wantPlanar = (csmCam != nullptr && csmCam->planarEnabled && csmCam->hasViewProj &&
@@ -4185,13 +4206,15 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	m_after3dColor = nullptr;
 	m_hudRtv = nullptr;
 	m_hudCoverageValid = false;
-	m_sawSnapshot = false;
-	m_snapFlushedEarly = false;
-	m_snapSlot = -1;
-	m_snapOpIdx = (size_t)-1;
-	m_post3dWroteColor = false;
-	m_post3dWroteDepth = false;
-	m_matTag = 0;
+	if (!isContinuation) {
+		m_sawSnapshot = false;
+		m_snapFlushedEarly = false;
+		m_snapSlot = -1;
+		m_snapOpIdx = (size_t)-1;
+		m_post3dWroteColor = false;
+		m_post3dWroteDepth = false;
+		m_matTag = 0;
+	}
 	m_dirtyBlend = true;
 	m_dirtyFfpPs = true;
 
@@ -4214,14 +4237,16 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	m_repScissor = m_curScissor;
 	m_repAfter3dColor = nullptr;
 	m_repHudRtv = nullptr;
-	m_repMatMaskRtv   = (profSlot >= 0 && profSlot < 2) ? m_slotMatMaskRtv[profSlot] : nullptr;
-	m_repMatMaskColor = (profSlot >= 0 && profSlot < 2) ? m_slotColorTex[profSlot]   : nullptr;
-	if (m_msaaActive && m_slotMsaaMatMaskRtv[m_execSlot]) {
-		const float zeroMask[4] = { 0.5f, 0.5f, 0.5f, 0.0f };
-		ctx->ClearRenderTargetView(m_slotMsaaMatMaskRtv[m_execSlot], zeroMask);
-	} else if (m_repMatMaskRtv) {
-		const float zeroMask[4] = { 0.5f, 0.5f, 0.5f, 0.0f };
-		ctx->ClearRenderTargetView(m_repMatMaskRtv, zeroMask);
+	m_repMatMaskRtv   = (m_execSlot >= 0 && m_execSlot < 2 && !m_sawSnapshot) ? m_slotMatMaskRtv[m_execSlot] : nullptr;
+	m_repMatMaskColor = (m_execSlot >= 0 && m_execSlot < 2 && !m_sawSnapshot) ? m_slotColorTex[m_execSlot]   : nullptr;
+	if (!isContinuation) {
+		if (m_msaaActive && m_slotMsaaMatMaskRtv[m_execSlot]) {
+			const float zeroMask[4] = { 0.5f, 0.5f, 0.5f, 0.0f };
+			ctx->ClearRenderTargetView(m_slotMsaaMatMaskRtv[m_execSlot], zeroMask);
+		} else if (m_repMatMaskRtv) {
+			const float zeroMask[4] = { 0.5f, 0.5f, 0.5f, 0.0f };
+			ctx->ClearRenderTargetView(m_repMatMaskRtv, zeroMask);
+		}
 	}
 
 	const bool prof = (profSlot >= 0 && ProfIsActive());
@@ -4629,6 +4654,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				if (rhwChanged) {
 					m_dirtyRast = true;
 					m_dirtyFfpPs = true;
+					m_dirtySamplers = 0xFFFFu;
 				}
 			}
 			break;

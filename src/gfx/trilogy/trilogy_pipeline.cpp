@@ -167,6 +167,7 @@ struct alignas(16) TrilogyWorldCBData {
 	float featureFlags2[4];
 	float ssrFlags[4];
 	float mInvViewProj[16];
+	float mViewProj[16];
 	float mCsmVP[3][16];
 	float lightPosRad[16][4];
 	float lightDirType[16][4];
@@ -180,6 +181,7 @@ struct alignas(16) TrilogySsrCBData {
 	float camPosW[4];
 	float skyReflCol[4];
 	float ssrParams[4];
+	float projInfo[4]; // projA, projB, nearZ, farZ
 	float mViewProj[16];
 	float mInvViewProj[16];
 	float mReproj[16];
@@ -194,6 +196,7 @@ struct alignas(16) TrilogyPostCBData {
 	float acesParams[4];
 	float gradeParams[4];
 	float whiteBal[4];
+	float projInfo[4]; // projA, projB, nearZ, farZ
 	float mReproj[16];
 };
 
@@ -340,6 +343,8 @@ void TrilogyPipeline::ReleaseTargets()
 	}
 	m_w = m_h = m_halfW = m_halfH = 0;
 	m_hasPrevVP = false;
+	m_ssrWasEnabled = false;
+	m_taaWasEnabled = false;
 }
 
 void TrilogyPipeline::Shutdown()
@@ -492,12 +497,22 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		}
 	}
 
-	// Determine Sun vs Moon direction & color
-	const bool isNight = (cam.clockHours < 5.3f || cam.clockHours >= 20.6f) || (cam.sunDir[2] < 0.02f);
+	// Smooth twilight / night blend (ZERO hard sunset snap, ZERO stars during bright orange sunset!)
+	auto smoothstepF = [](float e0, float e1, float x) -> float {
+		float t = ClampF((x - e0) / (e1 - e0), 0.0f, 1.0f);
+		return t * t * (3.0f - 2.0f * t);
+	};
+	float nightClock = (cam.clockHours < 12.0f)
+	                 ? (1.0f - smoothstepF(4.4f, 5.9f, cam.clockHours))
+	                 : smoothstepF(20.2f, 21.6f, cam.clockHours);
+	const bool isNight = (cam.clockHours < 4.9f || cam.clockHours >= 21.0f);
 	float sunDir[3] = { cam.sunDir[0], cam.sunDir[1], cam.sunDir[2] };
 	if (isNight) {
 		// Trilogy Moon light direction (elevated soft night directional light)
 		sunDir[0] = -0.35f; sunDir[1] = 0.55f; sunDir[2] = 0.76f;
+	} else if (sunDir[2] < 0.16f) {
+		// Match RenderCsmShadowMaps elevation clamp (0.16) so world bias & CSM direction agree 100%!
+		sunDir[2] = 0.16f;
 	}
 	float sLen = sqrtf(sunDir[0]*sunDir[0] + sunDir[1]*sunDir[1] + sunDir[2]*sunDir[2]);
 	if (sLen > 1e-4f) { sunDir[0] /= sLen; sunDir[1] /= sLen; sunDir[2] /= sLen; }
@@ -509,7 +524,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	if (fLen > 1e-4f) { camFwd[0] /= fLen; camFwd[1] /= fLen; camFwd[2] /= fLen; }
 	else { camFwd[0] = 0.0f; camFwd[1] = 1.0f; camFwd[2] = 0.0f; }
 
-	// Project sun direction onto screen UV for Light Shafts & Contact Shadows
+	// Project sun direction onto screen UV for Light Shafts
 	float sunScreenU = 0.5f, sunScreenV = 0.5f, sunVis = 0.0f;
 	float sunDotFwd = sunDir[0]*camFwd[0] + sunDir[1]*camFwd[1] + sunDir[2]*camFwd[2];
 	if (cam.hasViewProj && sunDotFwd > 0.05f) {
@@ -526,13 +541,15 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 
 	// Sanitize skyLower & fogColor:
 	// 1) At dusk/night when PAK curve encodes 0, fall back smoothly to fogColor / skyUpper
-	// 2) Correct UE4 BP_SkySphere cyan-green curve bias (e.g. SunnyLA skyLower=(0.068, 1.0, 1.0))
-	//    into true physical Rayleigh Los Angeles azure -> warm sunlit pale-blue horizon!
+	// 2) Correct UE4 BP_SkySphere green/cyan curve anomalies (e.g. ExtraSunnyLA 6-10h where G=1.0 > B=0.33,
+	//    and SunnyLA skyLower=(0.068, 1.0, 1.0)) into authentic Rayleigh California azure!
 	auto sanitizeSkyColor = [](float c[3], float maxPeak) {
-		if (c[1] > c[2] * 0.80f && c[0] < c[1] * 0.45f) {
-			const float blue = c[2];
-			c[1] = LerpF(c[1], blue * 0.78f, 0.68f);
-			c[0] = (c[0] > blue * 0.42f) ? c[0] : LerpF(c[0], blue * 0.44f, 0.72f);
+		if (c[1] > c[2] * 0.85f && c[0] < c[1] * 0.50f) {
+			const float lum = c[1] * 0.65f + c[2] * 0.35f;
+			const float blue = (c[2] > lum * 0.92f) ? c[2] : LerpF(c[2], lum * 0.95f, 0.80f);
+			c[2] = blue;
+			c[1] = LerpF(c[1], blue * 0.72f, 0.85f);
+			c[0] = (c[0] > blue * 0.38f) ? c[0] : LerpF(c[0], blue * 0.38f, 0.78f);
 		}
 		float mx = (c[0] > c[1]) ? (c[0] > c[2] ? c[0] : c[2]) : (c[1] > c[2] ? c[1] : c[2]);
 		if (mx > maxPeak && mx > 1e-4f) {
@@ -553,25 +570,35 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 			skyLow[2] = skyUp[2] * 0.8f + 0.032f;
 		}
 	}
-	sanitizeSkyColor(skyUp,   0.52f);
-	sanitizeSkyColor(skyLow,  0.62f);
-	sanitizeSkyColor(fogCol,  0.52f);
-	sanitizeSkyColor(skyRefl, 0.45f);
-	// Ensure Sun/Moon color has sensible floor
+	sanitizeSkyColor(skyUp,   0.58f);
+	sanitizeSkyColor(skyLow,  0.68f);
+	sanitizeSkyColor(fogCol,  0.54f);
+	sanitizeSkyColor(skyRefl, 0.48f);
+	// Smoothly crossfade Sun -> Moon color during twilight (zero abrupt pop!)
 	float sunC[3] = { env.sunColor[0], env.sunColor[1], env.sunColor[2] };
-	if (isNight) {
-		sunC[0] = 0.42f; sunC[1] = 0.52f; sunC[2] = 0.72f;
-	} else if (sunC[0] + sunC[1] + sunC[2] < 0.15f) {
+	if (sunC[0] + sunC[1] + sunC[2] < 0.15f) {
 		sunC[0] = 1.0f; sunC[1] = 0.88f; sunC[2] = 0.72f;
 	}
+	sunC[0] = LerpF(sunC[0], 0.42f, nightClock);
+	sunC[1] = LerpF(sunC[1], 0.52f, nightClock);
+	sunC[2] = LerpF(sunC[2], 0.72f, nightClock);
 
-	// Physical fog parameters derived from Trilogy BP_ExteriorHeightFog + weather
-	const bool isFoggyWeather = (cam.oldWeather == 9 || cam.newWeather == 9 || cam.oldWeather == 8 || cam.newWeather == 8 ||
-	                             cam.oldWeather == 16 || cam.newWeather == 16 || cam.oldWeather == 19 || cam.newWeather == 19);
-	const bool isSandstorm    = (cam.oldWeather == 19 || cam.newWeather == 19);
-	float fogDens  = isFoggyWeather ? 0.0048f : (0.0020f + cam.rain * 0.0030f);
-	float fogStart = isFoggyWeather ? 24.0f   : LerpF(42.0f, 26.0f, ClampF(cam.rain, 0.0f, 1.0f));
-	float fogMaxOp = isFoggyWeather ? 0.65f   : (0.42f + cam.rain * 0.22f);
+	// Smoothly weather-interpolated fog & sandstorm parameters (zero pop on weather change!)
+	auto isFogId = [](int wid) -> float {
+		return (wid == 9 || wid == 8 || wid == 16 || wid == 19) ? 1.0f : 0.0f;
+	};
+	const float wT = ClampF(cam.weatherInterp, 0.0f, 1.0f);
+	const float foggyBlend = LerpF(isFogId(cam.oldWeather), isFogId(cam.newWeather), wT);
+	const float sandBlend  = LerpF(cam.oldWeather == 19 ? 1.0f : 0.0f, cam.newWeather == 19 ? 1.0f : 0.0f, wT);
+	const float rainC      = ClampF(cam.rain, 0.0f, 1.0f);
+	float fogDens  = LerpF(0.0018f + rainC * 0.0028f, 0.0046f, foggyBlend);
+	float fogStart = LerpF(LerpF(44.0f, 26.0f, rainC), 24.0f, foggyBlend);
+	float fogMaxOp = LerpF(0.40f + rainC * 0.22f, 0.64f, foggyBlend);
+
+	// Stars strictly gated by dark night sky (never leak onto bright orange sunset!)
+	const float skyUpLuma = skyUp[0] * 0.2126f + skyUp[1] * 0.7152f + skyUp[2] * 0.0722f;
+	const float darkSkyMask = 1.0f - smoothstepF(0.04f, 0.14f, skyUpLuma);
+	const float starsAmt = smoothstepF(0.45f, 0.90f, nightClock) * darkSkyMask * ClampF(env.extras[3] * 0.75f + 0.25f, 0.0f, 1.0f);
 
 	// ---- Pass 2: Unified Trilogy World Lighting, Shadows, Sky, Fog, Water, Wet/Ripples & Materials ----
 	TrilogyWorldCBData wcb = {};
@@ -610,11 +637,11 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	wcb.skyUpper[0]      = skyUp[0];
 	wcb.skyUpper[1]      = skyUp[1];
 	wcb.skyUpper[2]      = skyUp[2];
-	wcb.skyUpper[3]      = isNight ? ClampF(env.extras[3] * 0.55f, 0.35f, 1.0f) : 0.0f;
+	wcb.skyUpper[3]      = starsAmt;
 	wcb.skyLower[0]      = skyLow[0];
 	wcb.skyLower[1]      = skyLow[1];
 	wcb.skyLower[2]      = skyLow[2];
-	wcb.skyLower[3]      = isNight ? ClampF(env.extras[1], 0.0f, 1.2f) : 0.0f;
+	wcb.skyLower[3]      = nightClock * ClampF(env.extras[1], 0.0f, 1.2f);
 	wcb.skylightCol[0]   = env.skylight[0];
 	wcb.skylightCol[1]   = env.skylight[1];
 	wcb.skylightCol[2]   = env.skylight[2];
@@ -626,7 +653,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	wcb.uplightCol[0]    = env.uplight[0];
 	wcb.uplightCol[1]    = env.uplight[1];
 	wcb.uplightCol[2]    = env.uplight[2];
-	wcb.uplightCol[3]    = ClampF(env.extras[2] + (isFoggyWeather ? 0.35f : 0.0f), 0.0f, 1.0f);
+	wcb.uplightCol[3]    = ClampF(env.extras[2] + foggyBlend * 0.35f, 0.0f, 1.0f);
 	wcb.fogColor[0]      = fogCol[0] > 0.01f ? fogCol[0] : skyLow[0];
 	wcb.fogColor[1]      = fogCol[1] > 0.01f ? fogCol[1] : skyLow[1];
 	wcb.fogColor[2]      = fogCol[2] > 0.01f ? fogCol[2] : skyLow[2];
@@ -635,18 +662,21 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	wcb.fogParams[1]     = 0.55f;
 	wcb.fogParams[2]     = fogStart;
 	wcb.fogParams[3]     = fogMaxOp;
-	wcb.cloudUpper[0]    = isNight ? (env.cloudUpper[0] > 0.02f ? env.cloudUpper[0] : 0.09f) : LerpF(0.82f, env.cloudUpper[0] * 1.4f, 0.35f);
-	wcb.cloudUpper[1]    = isNight ? (env.cloudUpper[1] > 0.02f ? env.cloudUpper[1] : 0.11f) : LerpF(0.80f, env.cloudUpper[1] * 1.4f, 0.35f);
-	wcb.cloudUpper[2]    = isNight ? (env.cloudUpper[2] > 0.02f ? env.cloudUpper[2] : 0.15f) : LerpF(0.76f, env.cloudUpper[2] * 1.4f, 0.35f);
-	wcb.cloudUpper[3]    = ClampF(0.42f + cam.rain * 0.42f, 0.28f, 0.88f);
-	wcb.cloudLower[0]    = isNight ? 0.035f : LerpF(0.28f, env.cloudLower[0] * 1.5f, 0.35f);
-	wcb.cloudLower[1]    = isNight ? 0.042f : LerpF(0.30f, env.cloudLower[1] * 1.5f, 0.35f);
-	wcb.cloudLower[2]    = isNight ? 0.058f : LerpF(0.36f, env.cloudLower[2] * 1.5f, 0.35f);
+	const float dayCloudUp[3]  = { LerpF(0.84f, env.cloudUpper[0] * 1.35f, 0.35f), LerpF(0.82f, env.cloudUpper[1] * 1.35f, 0.35f), LerpF(0.78f, env.cloudUpper[2] * 1.35f, 0.35f) };
+	const float nightCloudUp[3] = { env.cloudUpper[0] > 0.02f ? env.cloudUpper[0] : 0.09f, env.cloudUpper[1] > 0.02f ? env.cloudUpper[1] : 0.11f, env.cloudUpper[2] > 0.02f ? env.cloudUpper[2] : 0.15f };
+	wcb.cloudUpper[0]    = LerpF(dayCloudUp[0], nightCloudUp[0], nightClock);
+	wcb.cloudUpper[1]    = LerpF(dayCloudUp[1], nightCloudUp[1], nightClock);
+	wcb.cloudUpper[2]    = LerpF(dayCloudUp[2], nightCloudUp[2], nightClock);
+	const float curveCloud = ClampF(env.cloudParams[0] * 0.45f + env.cloudParams[1] * 0.35f, 0.0f, 0.90f);
+	wcb.cloudUpper[3]    = ClampF((curveCloud > 0.05f ? curveCloud : 0.32f) + rainC * 0.45f, 0.18f, 0.92f);
+	wcb.cloudLower[0]    = LerpF(LerpF(0.28f, env.cloudLower[0] * 1.45f, 0.35f), 0.035f, nightClock);
+	wcb.cloudLower[1]    = LerpF(LerpF(0.30f, env.cloudLower[1] * 1.45f, 0.35f), 0.042f, nightClock);
+	wcb.cloudLower[2]    = LerpF(LerpF(0.36f, env.cloudLower[2] * 1.45f, 0.35f), 0.058f, nightClock);
 	wcb.cloudLower[3]    = g_cfg.skyClouds ? 1.0f : 0.0f;
-	wcb.weatherParams[0] = ClampF(cam.rain, 0.0f, 1.0f);
+	wcb.weatherParams[0] = rainC;
 	wcb.weatherParams[1] = ClampF(cam.wetRoads, 0.0f, 1.0f);
-	wcb.weatherParams[2] = ClampF(cam.heatHaze, 0.0f, 1.0f);
-	wcb.weatherParams[3] = isSandstorm ? 0.85f : 0.0f;
+	wcb.weatherParams[2] = 0.0f;
+	wcb.weatherParams[3] = sandBlend * 0.85f;
 	wcb.waterParams[0]   = cam.waterLevel;
 	wcb.waterParams[1]   = g_cfg.waterEnabled ? 1.0f : 0.0f;
 	wcb.waterParams[2]   = g_cfg.wetRoads ? 1.0f : 0.0f;
@@ -677,9 +707,13 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	wcb.ssrFlags[2]      = (float)cam.oldWeather;
 	wcb.ssrFlags[3]      = cam.clockHours;
 	memcpy(wcb.mInvViewProj, invCurVP, 64);
+	memcpy(wcb.mViewProj,    cam.viewProj, 64);
 	for (int c = 0; c < 3; ++c) memcpy(wcb.mCsmVP[c], execRes.csmLightVP[c], 64);
 	int nLights = (cam.numLights > FrameCameraParams::kMaxLights) ? FrameCameraParams::kMaxLights : cam.numLights;
 	wcb.lightMeta[0] = (float)nLights;
+	wcb.lightMeta[1] = g_cfg.aoPower;
+	wcb.lightMeta[2] = (g_cfg.taaQuality > 0) ? 1.0f : 0.0f;
+	wcb.lightMeta[3] = nightClock;
 	for (int i = 0; i < nLights; ++i) {
 		const auto &L = cam.lights[i];
 		wcb.lightPosRad[i][0]  = L.pos[0];   wcb.lightPosRad[i][1]  = L.pos[1];   wcb.lightPosRad[i][2]  = L.pos[2];   wcb.lightPosRad[i][3]  = L.radius;
@@ -727,7 +761,10 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	ID3D11ShaderResourceView *curHdrSrv = m_hdrSrv[1];
 
 	// ---- Pass 3: Half-Res Temporal SSR (only when ssr=1 and not in AO debug) ----
-	if (g_cfg.ssrEnabled && !g_cfg.aoDebug && hasInvVP) {
+	const bool runSsr = g_cfg.ssrEnabled && !g_cfg.aoDebug && hasInvVP;
+	const bool canSsrReproj = canReproj && m_ssrWasEnabled;
+	m_ssrWasEnabled = runSsr;
+	if (runSsr) {
 		TrilogySsrCBData scb = {};
 		scb.fullSizeInv[0] = (float)w;       scb.fullSizeInv[1] = (float)h;
 		scb.fullSizeInv[2] = 1.0f / (float)w; scb.fullSizeInv[3] = 1.0f / (float)h;
@@ -736,9 +773,14 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		scb.camPosW[0]     = cam.camPos[0]; scb.camPosW[1] = cam.camPos[1]; scb.camPosW[2] = cam.camPos[2]; scb.camPosW[3] = cam.farZ;
 		scb.skyReflCol[0]  = wcb.skyReflCol[0]; scb.skyReflCol[1] = wcb.skyReflCol[1]; scb.skyReflCol[2] = wcb.skyReflCol[2];
 		scb.skyReflCol[3]  = (float)(m_frameIdx & 255u);
-		scb.ssrParams[0]   = canReproj ? 1.0f : 0.0f;
+		scb.ssrParams[0]   = canSsrReproj ? 1.0f : 0.0f;
 		scb.ssrParams[1]   = cam.inInterior ? 1.0f : 0.0f;
 		scb.ssrParams[2]   = cam.inInterior ? 0.58f : 0.85f;
+		scb.ssrParams[3]   = cam.timeSec;
+		scb.projInfo[0]    = cam.projA;
+		scb.projInfo[1]    = cam.projB;
+		scb.projInfo[2]    = cam.nearZ;
+		scb.projInfo[3]    = cam.farZ;
 		memcpy(scb.mViewProj,    cam.viewProj, 64);
 		memcpy(scb.mInvViewProj, invCurVP,     64);
 		memcpy(scb.mReproj,      reprojMat,    64);
@@ -781,45 +823,52 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		curHdrSrv = m_hdrSrv[0];
 	}
 
-	// ---- Pass 4: UE4 TAA (Linear HDR, Trilogy: Samples=4, Weight=0.065) ----
-	// Build PostCB shared across TAA, 5-Mip Bloom & ACES Tonemapper
+	// ---- Pass 4: UE4 TAA (Linear HDR, optional — default is 4x MSAA + A2C + 16x AF) ----
+	const bool runTaa = (g_cfg.taaQuality > 0 && !g_cfg.aoDebug);
+	const bool canTaaReproj = canReproj && m_taaWasEnabled;
+	m_taaWasEnabled = runTaa;
+	const bool runBloom = (g_cfg.bloomIntensity > 0.005f && !g_cfg.aoDebug);
+
 	TrilogyPostCBData pcb = {};
 	pcb.sizeInv[0]      = (float)w;       pcb.sizeInv[1]      = (float)h;
 	pcb.sizeInv[2]      = 1.0f / (float)w; pcb.sizeInv[3]     = 1.0f / (float)h;
 	pcb.jitterParams[0] = execRes.jitterActive ? execRes.jitterX : 0.0f;
 	pcb.jitterParams[1] = execRes.jitterActive ? execRes.jitterY : 0.0f;
-	pcb.jitterParams[2] = canReproj ? 1.0f : 0.0f;
-	pcb.jitterParams[3] = (g_cfg.taaQuality > 0) ? 1.0f : 0.0f;
-	pcb.taaParams[0]    = 0.065f; // exact Trilogy r.TemporalAACurrentFrameWeight
+	pcb.jitterParams[2] = canTaaReproj ? 1.0f : 0.0f;
+	pcb.jitterParams[3] = runTaa ? 1.0f : 0.0f;
+	pcb.taaParams[0]    = 0.14f;
 	pcb.taaParams[1]    = g_cfg.taaSharpen;
 	pcb.taaParams[2]    = (float)(m_frameIdx & 255u);
 	pcb.taaParams[3]    = cam.farZ;
-	// Soft-knee Bloom threshold: slightly tighter in daytime, richer glow at night (matches PostSettings)
+	// Soft-knee Bloom threshold: consistent runBloom guard prevents white-wash on low bloom values
 	const float nightBloomMod = ClampF(postS[0] * 0.28f, 0.70f, 1.35f);
-	pcb.bloomParams[0]  = isNight ? 0.85f : 1.05f;
+	pcb.bloomParams[0]  = LerpF(1.05f, 0.85f, nightClock);
 	pcb.bloomParams[1]  = 0.45f;
-	pcb.bloomParams[2]  = g_cfg.bloomIntensity * nightBloomMod;
+	pcb.bloomParams[2]  = runBloom ? (g_cfg.bloomIntensity * nightBloomMod) : 0.0f;
 	pcb.bloomParams[3]  = 0.75f;
-	// Exact Trilogy ACES Filmic curve (BP_ExteriorPostProcess)
-	pcb.acesParams[0]   = 0.85f;  // FilmSlope
-	pcb.acesParams[1]   = 0.58f;  // FilmToe
-	pcb.acesParams[2]   = 0.35f;  // FilmShoulder
-	pcb.acesParams[3]   = 0.002f; // FilmBlackClip
-	// Predictable fixed exposure (zero auto-exposure pumping/blowout!)
-	const float baseExp = cam.inInterior ? 0.94f : (isNight ? 1.08f : 1.04f);
+	pcb.acesParams[0]   = 0.85f;
+	pcb.acesParams[1]   = 0.58f;
+	pcb.acesParams[2]   = 0.35f;
+	pcb.acesParams[3]   = 0.002f;
+	// Calibrated fixed exposure & neutral contrast/sat for true Stephen Hill ACES RRT+ODT (zero dark crush / neon!)
+	const float baseExp = cam.inInterior ? 0.96f : LerpF(1.02f, 1.06f, nightClock);
 	pcb.gradeParams[0]  = g_cfg.exposure * baseExp;
-	pcb.gradeParams[1]  = g_cfg.saturation * ClampF(postS[1] * 0.98f, 0.96f, 1.14f);
-	pcb.gradeParams[2]  = isNight ? 1.10f : 1.06f; // crisp UE4 filmic contrast (rich shadows & sunlight!)
+	pcb.gradeParams[1]  = g_cfg.saturation * ClampF(postS[1] * 0.94f, 0.94f, 1.06f);
+	pcb.gradeParams[2]  = LerpF(1.02f, 1.05f, nightClock);
 	pcb.gradeParams[3]  = g_cfg.tonemapEnabled ? 1.0f : 0.0f;
-	// Trilogy 6250K warm-neutral white balance (subtle cinematic warmth)
-	pcb.whiteBal[0]     = 1.018f;
+	// Trilogy 6250K warm-neutral white balance
+	pcb.whiteBal[0]     = 1.016f;
 	pcb.whiteBal[1]     = 1.000f;
-	pcb.whiteBal[2]     = 0.978f;
+	pcb.whiteBal[2]     = 0.980f;
 	pcb.whiteBal[3]     = g_cfg.aoDebug ? 1.0f : 0.0f;
+	pcb.projInfo[0]     = cam.projA;
+	pcb.projInfo[1]     = cam.projB;
+	pcb.projInfo[2]     = cam.nearZ;
+	pcb.projInfo[3]     = cam.farZ;
 	memcpy(pcb.mReproj, reprojMat, 64);
 
 	ID3D11ShaderResourceView *postSrcSrv = curHdrSrv;
-	if (g_cfg.taaQuality > 0 && !g_cfg.aoDebug) {
+	if (runTaa) {
 		const int prevTaa = m_taaIdx;
 		const int curTaa  = m_taaIdx ^ 1;
 		WriteCB(ctx, m_cbPost, pcb);
@@ -837,7 +886,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 
 	// ---- Pass 5: 5-Mip UE4 Gaussian HDR Bloom ----
 	ID3D11ShaderResourceView *bloomFinalSrv = m_whiteSrv;
-	if (g_cfg.bloomIntensity > 0.005f && !g_cfg.aoDebug) {
+	if (runBloom) {
 		ctx->CSSetConstantBuffers(0, 1, &m_cbPost);
 		// Mip 0 prefilter from full-res HDR
 		pcb.mipSizeInv[0] = (float)m_bloomW[0]; pcb.mipSizeInv[1] = (float)m_bloomH[0];
@@ -903,6 +952,9 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	// Cleanly unbind all resources so D3D11Executor resumes 2D HUD/chat/nametags with 0 hazards!
 	ctx->PSSetShaderResources(0, 2, nullSrvs);
 	ctx->OMSetRenderTargets(1, nullRtvs, nullptr);
+
+	// Commit previous-frame linear depth AFTER GTAO, SSR, and TAA have all finished reading PrevDepthSrv()!
+	m_ao.CommitPrevDepth(ctx, cam);
 
 	// Save camera state for next frame's temporal reprojection
 	if (cam.hasViewProj) {

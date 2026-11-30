@@ -400,6 +400,7 @@ struct CsmCameraInput {
 	bool  planarEnabled  = false;
 	bool  hasViewProj    = false;
 	bool  inInterior     = false;
+	bool  frontEnd       = false; // true on ESC pause/main menu (skip MSAA/16xAF/CSM!)
 	bool  isMoonLight    = false; // true at night (2 cascades up to 85m, ShadowAmount=0.50)
 	int   quality        = 0;     // 0=off, 1=1024, 2=2048
 	int   jitterPhases   = 0;     // 0=off, 4=Trilogy 4-phase Halton(2,3) subpixel jitter (3D-only)
@@ -837,6 +838,8 @@ private:
 	UINT                      m_slotMsaaW             = 0;
 	UINT                      m_slotMsaaH             = 0;
 	int                       m_execSlot              = -1;
+	int                       m_midFrameActiveSlot    = -1;
+	bool                      m_execFrontEnd          = false;
 	bool                      m_msaaActive            = false;
 	bool                      m_repResolvedMsaa       = false;
 	bool                      m_repEverUsedMsaa       = false;

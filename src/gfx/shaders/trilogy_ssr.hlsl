@@ -7,7 +7,8 @@ cbuffer TrilogySsrCB : register(b0) {
 	float4 halfSizeInv;  // hw, hh, 1/hw, 1/hh
 	float4 camPosW;      // xyz = camPos, w = farZ
 	float4 skyReflCol;   // rgb = SkyReflectionColor, w = frameIdx
-	float4 ssrParams;    // x = hasPrevVP, y = inInterior, z = maxRoughness, w = 0
+	float4 ssrParams;    // x = hasPrevVP, y = inInterior, z = maxRoughness, w = timeSec
+	float4 projInfo;     // projA, projB, nearZ, farZ
 	row_major float4x4 mViewProj;
 	row_major float4x4 mInvViewProj;
 	row_major float4x4 mReproj; // invCurVP * prevVP
@@ -30,6 +31,13 @@ float IGN(float2 p)
 	return frac(52.9829189f * frac(dot(p, float2(0.06711056f, 0.00583715f))));
 }
 
+float LinearizeHwDepth(float hwDepth)
+{
+	if (hwDepth >= 0.99995f) return projInfo.w;
+	float denom = max(projInfo.x - hwDepth, 1e-6f);
+	return clamp(-projInfo.y / denom, projInfo.z, projInfo.w);
+}
+
 float3 ReconstructWorldPos(float2 uv, float hwDepth)
 {
 	float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
@@ -37,7 +45,32 @@ float3 ReconstructWorldPos(float2 uv, float hwDepth)
 	return wp.xyz / max(abs(wp.w), 1e-6f);
 }
 
-// Pass 1: Half-res screen-space raymarch with binary refinement
+float3 ReconstructNormalFromDepthUv(float2 uv, float3 posW)
+{
+	float2 dxUv = float2(fullSizeInv.z, 0.0f);
+	float2 dyUv = float2(0.0f, fullSizeInv.w);
+	float dC = g_linDepth.SampleLevel(g_smpPoint, uv, 0);
+	float dL = g_linDepth.SampleLevel(g_smpPoint, saturate(uv - dxUv), 0);
+	float dR = g_linDepth.SampleLevel(g_smpPoint, saturate(uv + dxUv), 0);
+	float dU = g_linDepth.SampleLevel(g_smpPoint, saturate(uv - dyUv), 0);
+	float dD = g_linDepth.SampleLevel(g_smpPoint, saturate(uv + dyUv), 0);
+
+	float3 posL = ReconstructWorldPos(saturate(uv - dxUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv - dxUv), 0));
+	float3 posR = ReconstructWorldPos(saturate(uv + dxUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv + dxUv), 0));
+	float3 posU = ReconstructWorldPos(saturate(uv - dyUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv - dyUv), 0));
+	float3 posD = ReconstructWorldPos(saturate(uv + dyUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv + dyUv), 0));
+
+	float3 dX = (abs(dR - dC) < abs(dC - dL)) ? (posR - posW) : (posW - posL);
+	float3 dY = (abs(dD - dC) < abs(dC - dU)) ? (posD - posW) : (posW - posU);
+	float3 n = cross(dY, dX);
+	float nl = dot(n, n);
+	if (nl < 1e-10f) return float3(0.0f, 0.0f, 1.0f);
+	n *= rsqrt(nl);
+	if (dot(n, camPosW.xyz - posW) < 0.0f) n = -n;
+	return n;
+}
+
+// Pass 1: Half-res screen-space raymarch with exact 2D screen clipping & premultiplied alpha output
 [numthreads(8, 8, 1)]
 void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 {
@@ -63,15 +96,17 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 	float3 posW = ReconstructWorldPos(uv, hwD);
 	float4 matEnc = g_matMask.SampleLevel(g_smpPoint, uv, 0);
 	float3 encN = matEnc.rgb * 2.0f - 1.0f;
-	float3 N = (dot(encN, encN) > 0.15f) ? normalize(encN) : float3(0.0f, 0.0f, 1.0f);
+	float3 geomN = ReconstructNormalFromDepthUv(uv, posW);
+	float3 N = (dot(encN, encN) > 0.15f) ? normalize(encN) : geomN;
 	float3 V = normalize(camPosW.xyz - posW);
+	if (dot(N, V) < -0.25f) N = geomN;
 	float3 R = reflect(-V, N);
 	if (dot(R, N) < 0.02f) {
 		g_outSsr[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
 		return;
 	}
 
-	// Project start & end of reflection ray into screen UV + linear depth
+	// Project start & end of reflection ray into screen UV + clip-space W
 	float rayDist = clamp(viewZ * 1.4f, 16.0f, 85.0f);
 	float3 startW = posW + N * 0.06f;
 	float3 endW   = startW + R * rayDist;
@@ -79,14 +114,27 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 	float4 clip0 = mul(float4(startW, 1.0f), mViewProj);
 	float4 clip1 = mul(float4(endW,   1.0f), mViewProj);
 	if (clip1.w <= 0.1f) {
-		// Clip ray to near plane behind camera
 		float tClip = (clip0.w - 0.15f) / max(clip0.w - clip1.w, 1e-4f);
 		clip1 = lerp(clip0, clip1, saturate(tClip));
 	}
 	float2 uv0 = float2(clip0.x / clip0.w * 0.5f + 0.5f, 0.5f - clip0.y / clip0.w * 0.5f);
 	float2 uv1 = float2(clip1.x / clip1.w * 0.5f + 0.5f, 0.5f - clip1.y / clip1.w * 0.5f);
-	float  z0  = clip0.w;
-	float  z1  = clip1.w;
+	float  invW0 = 1.0f / max(clip0.w, 0.1f);
+	float  invW1 = 1.0f / max(clip1.w, 0.1f);
+
+	// Clip 2D screen-space segment (uv0 -> uv1) to [0.004, 0.996]^2 so ALL 20 steps stay on screen!
+	float2 deltaUv = uv1 - uv0;
+	float tMaxScreen = 1.0f;
+	if (deltaUv.x >  1e-5f) tMaxScreen = min(tMaxScreen, (0.996f - uv0.x) / deltaUv.x);
+	if (deltaUv.x < -1e-5f) tMaxScreen = min(tMaxScreen, (0.004f - uv0.x) / deltaUv.x);
+	if (deltaUv.y >  1e-5f) tMaxScreen = min(tMaxScreen, (0.996f - uv0.y) / deltaUv.y);
+	if (deltaUv.y < -1e-5f) tMaxScreen = min(tMaxScreen, (0.004f - uv0.y) / deltaUv.y);
+	if (tMaxScreen <= 0.01f) {
+		g_outSsr[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+		return;
+	}
+	uv1   = uv0 + deltaUv * tMaxScreen;
+	invW1 = lerp(invW0, invW1, tMaxScreen);
 
 	float jitter = IGN(float2(dtid.xy) + float2(13.1f, 29.7f) * frac(skyReflCol.w * 0.11f));
 	static const int kSteps = 20;
@@ -97,13 +145,11 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 	[loop]
 	for (int i = 1; i <= kSteps; ++i) {
 		float t = ((float)i - 0.5f + (jitter - 0.5f) * 0.7f) / (float)kSteps;
-		// Perspective-correct interpolation along ray
-		float invW = lerp(1.0f / max(z0, 0.1f), 1.0f / max(z1, 0.1f), t);
+		float invW = lerp(invW0, invW1, t);
 		float curZ = 1.0f / max(invW, 1e-5f);
 		float2 suv = lerp(uv0, uv1, t);
-		if (any(suv < 0.004f) || any(suv > 0.996f)) break;
 
-		float sceneZ = g_linDepth.SampleLevel(g_smpPoint, suv, 1); // mip 1 = half-res pyramid!
+		float sceneZ = g_linDepth.SampleLevel(g_smpPoint, suv, 1);
 		float dz = curZ - sceneZ;
 		float thick = clamp(0.45f + curZ * 0.035f, 0.45f, 5.5f);
 		if (dz > 0.05f && dz < thick && sceneZ < camPosW.w * 0.95f) {
@@ -119,32 +165,42 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 		return;
 	}
 
-	// 3-iteration binary search refinement for crisp reflections
-	float lo = prevT, hi = hitT;
+	// 3-iteration binary search refinement with thickness & sky re-validation!
+	float lo = max(prevT, 0.01f), hi = hitT;
 	[unroll]
 	for (int b = 0; b < 3; ++b) {
 		float mid = 0.5f * (lo + hi);
-		float invW = lerp(1.0f / max(z0, 0.1f), 1.0f / max(z1, 0.1f), mid);
+		float invW = lerp(invW0, invW1, mid);
 		float curZ = 1.0f / max(invW, 1e-5f);
 		float2 suv = lerp(uv0, uv1, mid);
 		float sceneZ = g_linDepth.SampleLevel(g_smpPoint, suv, 0);
-		if (curZ > sceneZ + 0.04f) hi = mid;
+		float dz = curZ - sceneZ;
+		float thick = clamp(0.45f + curZ * 0.035f, 0.45f, 5.5f);
+		if (dz > 0.04f && dz < thick && sceneZ < camPosW.w * 0.95f) hi = mid;
 		else lo = mid;
 	}
 
 	float2 hitUv = lerp(uv0, uv1, hi);
+	float  finalZ = 1.0f / max(lerp(invW0, invW1, hi), 1e-5f);
+	float  finalSceneZ = g_linDepth.SampleLevel(g_smpPoint, hitUv, 0);
+	float  finalThick = clamp(0.55f + finalZ * 0.04f, 0.55f, 6.0f);
+	if (finalSceneZ >= camPosW.w * 0.95f || (finalZ - finalSceneZ) > finalThick) {
+		g_outSsr[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+		return;
+	}
+
 	float3 reflCol = g_tex0.SampleLevel(g_smpLinear, hitUv, 0).rgb;
 
-	// Smooth screen-edge fade (ZERO harsh black screen-border cutoffs!)
+	// Smooth screen-edge fade + premultiplied alpha output (ZERO dark edge fringes on filter/blend!)
 	float2 edgeD = min(hitUv, 1.0f - hitUv);
 	float edgeFade = smoothstep(0.01f, 0.14f, min(edgeD.x, edgeD.y));
 	float rayFade = 1.0f - smoothstep(0.75f, 1.0f, hi);
 	float conf = saturate(edgeFade * rayFade);
 
-	g_outSsr[dtid.xy] = float4(reflCol, conf);
+	g_outSsr[dtid.xy] = float4(reflCol * conf, conf);
 }
 
-// Pass 2: Temporal SSR Stabilization
+// Pass 2: Temporal SSR Stabilization (accurate reprojected depth disocclusion + premultiplied alpha!)
 [numthreads(8, 8, 1)]
 void cs_ssr_temporal(uint3 dtid : SV_DispatchThreadID)
 {
@@ -170,15 +226,15 @@ void cs_ssr_temporal(uint3 dtid : SV_DispatchThreadID)
 		return;
 	}
 
-	float curZ  = g_linDepth.SampleLevel(g_smpPoint, uv, 0);
+	// Compare prevDepth against REPROJECTED previous-frame expected depth (accurate when driving fast!)
+	float prevExpectedZ = LinearizeHwDepth(prevClip.z / prevClip.w);
 	float prevZ = g_prevDepth.SampleLevel(g_smpPoint, prevUv, 0);
-	if (abs(curZ - prevZ) > max(curZ * 0.08f, 0.35f)) {
+	if (abs(prevExpectedZ - prevZ) > max(prevExpectedZ * 0.06f, 0.30f)) {
 		g_outSsr[dtid.xy] = cur;
 		return;
 	}
 
 	float4 hist = g_tex1.SampleLevel(g_smpLinear, prevUv, 0);
-	// 3x3 neighborhood clamp on current SSR to kill ghosting
 	float4 nMin = cur, nMax = cur;
 	int2 maxP = int2(hw - 1, hh - 1);
 	[unroll]
@@ -191,10 +247,10 @@ void cs_ssr_temporal(uint3 dtid : SV_DispatchThreadID)
 		}
 	}
 	hist = clamp(hist, nMin, nMax);
-	g_outSsr[dtid.xy] = lerp(hist, cur, 0.18f);
+	g_outSsr[dtid.xy] = lerp(hist, cur, 0.28f);
 }
 
-// Pass 3: Composite Temporal SSR cleanly into Full-Res HDR buffer (in-place R/W via SRV->UAV)
+// Pass 3: Un-premultiply Temporal SSR cleanly + SkyReflectionColor fallback (ZERO dark halos/trails!)
 [numthreads(8, 8, 1)]
 void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 {
@@ -207,8 +263,13 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 	float mask = hdr.a;
 	if (mask > 0.02f) {
 		float4 ssr = g_tex1.SampleLevel(g_smpLinear, uv, 0);
-		float blend = saturate(mask * ssr.a * 0.78f);
-		hdr.rgb = lerp(hdr.rgb, ssr.rgb, blend);
+		float conf = saturate(ssr.a);
+		// Un-premultiply hit radiance so hit/miss transitions NEVER bleed toward black!
+		float3 hitCol = (conf > 0.005f) ? (ssr.rgb / conf) : skyReflCol.rgb;
+		float3 envCol = (ssrParams.y < 0.5f) ? skyReflCol.rgb : (hdr.rgb * 0.6f);
+		float3 finalRefl = lerp(envCol, hitCol, conf);
+		float blend = saturate(mask * lerp(0.18f, 0.78f, conf));
+		hdr.rgb = lerp(hdr.rgb, finalRefl, blend);
 	}
 	g_outSsr[dtid.xy] = float4(hdr.rgb, 1.0f);
 }

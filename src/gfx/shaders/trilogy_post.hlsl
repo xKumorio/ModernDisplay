@@ -12,6 +12,7 @@ cbuffer TrilogyPostCB : register(b0) {
 	float4 acesParams;     // x = slope (0.85), y = toe (0.58), z = shoulder (0.35), w = blackClip (0.002)
 	float4 gradeParams;    // x = exposure, y = saturation, z = contrast, w = tonemapEnabled
 	float4 whiteBal;       // rgb = 6250K linear multiplier, w = aoDebugBypass
+	float4 projInfo;       // projA, projB, nearZ, farZ
 	row_major float4x4 mReproj; // invCurVP * prevVP
 };
 
@@ -78,8 +79,15 @@ float3 SampleCatmullRom(Texture2D<float4> tex, float2 uv, float2 texSize, float2
 	return max(res / max(wSum, 1e-5f), 0.0f);
 }
 
+float LinearizeHwDepth(float hwDepth)
+{
+	if (hwDepth >= 0.99995f) return projInfo.w;
+	float denom = max(projInfo.x - hwDepth, 1e-6f);
+	return clamp(-projInfo.y / denom, projInfo.z, projInfo.w);
+}
+
 // ============================================================================
-// Pass 1: UE4 Temporal Anti-Aliasing (Trilogy: Samples=4, Weight=0.065)
+// Pass 1: UE4 Temporal Anti-Aliasing (optional; default is 4x MSAA + A2C + 16x AF)
 // ============================================================================
 [numthreads(8, 8, 1)]
 void cs_taa(uint3 dtid : SV_DispatchThreadID)
@@ -125,31 +133,33 @@ void cs_taa(uint3 dtid : SV_DispatchThreadID)
 	float3 boxMin = m1 - sigma * 1.15f;
 	float3 boxMax = m1 + sigma * 1.15f;
 
-	// Reproject using closest foreground depth
+	// Reproject using closest foreground depth's VELOCITY applied to current pixel uv (ZERO static silhouette smear!)
 	float2 bestUv = (float2(bestP) + 0.5f) * sizeInv.zw;
 	float2 ndc = float2(bestUv.x * 2.0f - 1.0f, 1.0f - bestUv.y * 2.0f);
 	float4 prevClip = mul(float4(ndc, bestHwD, 1.0f), mReproj);
-	float2 prevUv = float2(prevClip.x / prevClip.w * 0.5f + 0.5f, 0.5f - prevClip.y / prevClip.w * 0.5f);
+	float2 prevBestUv = float2(prevClip.x / prevClip.w * 0.5f + 0.5f, 0.5f - prevClip.y / prevClip.w * 0.5f);
+	float2 velocity = prevBestUv - bestUv;
+	float2 histUv = uv + velocity;
 
-	if (prevClip.w <= 0.0f || any(prevUv < 0.002f) || any(prevUv > 0.998f)) {
+	if (prevClip.w <= 0.0f || any(histUv < 0.002f) || any(histUv > 0.998f)) {
 		g_outTex[pix] = float4(curRaw, 1.0f);
 		return;
 	}
 
-	float3 histRaw = SampleCatmullRom(g_histTex, prevUv, sizeInv.xy, sizeInv.zw);
+	float3 histRaw = SampleCatmullRom(g_histTex, histUv, sizeInv.xy, sizeInv.zw);
 	float3 histYcc = RgbToYCoCg(ToneCompress(histRaw));
 	float3 curYcc  = RgbToYCoCg(ToneCompress(curRaw));
 
 	// Clip history toward neighborhood mean in YCoCg space
 	float3 histClamped = clamp(histYcc, boxMin, boxMax);
 
-	// Adaptive blend weight: Trilogy base CurrentFrameWeight = 0.065, lifts gently on fast motion / disocclusion
-	float2 velPx = (prevUv - bestUv) * sizeInv.xy;
+	// Adaptive blend weight with exact reprojected depth disocclusion (works while driving fast!)
+	float2 velPx = velocity * sizeInv.xy;
 	float speed = length(velPx);
-	float curZ  = g_linDepth.Load(int3(bestP, 0));
-	float prevZ = g_prevDepth.SampleLevel(g_smpPoint, prevUv, 0);
+	float prevExpectedZ = LinearizeHwDepth(prevClip.z / prevClip.w);
+	float prevZ = g_prevDepth.SampleLevel(g_smpPoint, prevBestUv, 0);
 	bool  isSky = (bestHwD >= 0.99985f);
-	float zDiff = isSky ? 0.0f : saturate(abs(curZ - prevZ) / max(curZ * 0.10f, 0.45f));
+	float zDiff = isSky ? 0.0f : saturate(abs(prevExpectedZ - prevZ) / max(prevExpectedZ * 0.08f, 0.35f));
 
 	float baseW = clamp(taaParams.x, 0.14f, 0.35f);
 	float alpha = saturate(baseW + saturate(speed * 0.09f) * 0.65f + zDiff * 0.65f);
@@ -257,43 +267,29 @@ void cs_bloom_up(uint3 dtid : SV_DispatchThreadID)
 }
 
 // ============================================================================
-// Pass 3: Analytical UE4 ACES Filmic Tonemapper + Color Grading + Sharpen + Dither
+// Pass 3: Calibrated ACES Filmic RRT+ODT Tonemapper (Stephen Hill fit) + RCAS + Dither
 // ============================================================================
-// Exact Unreal Engine 4 ACES Filmic curve (FilmSlope=0.85, FilmToe=0.58, FilmShoulder=0.35, BlackClip=0.002)
+// Exact sRGB -> AP1 RRT+ODT ACES Filmic fit: true white asymptote 1.0, accurate 0.18 mid-grey,
+// clean shadow toe (ZERO 56% dark crush!) & authentic highlight desaturation (ZERO neon grass/yellow!).
 float3 EvalUe4Aces(float3 x)
 {
-	// sRGB -> ACES AP1 approximation matrix (UE4 FilmToneMap)
-	static const float3x3 sRGB_2_AP1 = float3x3(
-		0.613097f, 0.339523f, 0.047379f,
-		0.070194f, 0.916354f, 0.013452f,
-		0.020616f, 0.109570f, 0.869815f
+	static const float3x3 ACESInputMat = float3x3(
+		0.59719f, 0.35458f, 0.04823f,
+		0.07600f, 0.90834f, 0.01566f,
+		0.02840f, 0.13383f, 0.83777f
 	);
-	static const float3x3 AP1_2_sRGB = float3x3(
-		 1.705051f, -0.621792f, -0.083259f,
-		-0.130256f,  1.140805f, -0.010548f,
-		-0.024003f, -0.128969f,  1.152972f
+	static const float3x3 ACESOutputMat = float3x3(
+		 1.60475f, -0.53108f, -0.07367f,
+		-0.10208f,  1.10813f, -0.00605f,
+		-0.00327f, -0.07276f,  1.07602f
 	);
 
-	float3 ap1 = max(mul(sRGB_2_AP1, x), 0.0f);
-
-	// Analytical UE4 S-curve parameterized by Slope, Toe, Shoulder, BlackClip
-	float slope     = acesParams.x; // 0.85
-	float toe       = acesParams.y; // 0.58
-	float shoulder  = acesParams.z; // 0.35
-	float blackClip = acesParams.w; // 0.002
-
-	// Pre-scale so mid-grey 0.18 maps faithfully to 0.18 (zero brightness blow-out!)
-	float3 v = max(ap1 - blackClip, 0.0f);
-	float a = 2.51f * slope;
-	float b = 0.03f * toe;
-	float c = 2.43f * (0.72f + 0.80f * shoulder);
-	float d = 0.59f * (0.65f + 0.60f * toe);
-	float e = 0.14f;
-	float3 mapped = saturate((v * (a * v + b)) / (v * (c * v + d) + e));
-
-	// Gentle desaturation in very high HDR highlights (authentic film highlight roll-off)
-	float3 outRgb = mul(AP1_2_sRGB, mapped);
-	return saturate(outRgb);
+	// 1.20 pre-exposure matches sRGB 0.18 mid-grey cleanly through the RRT+ODT curve
+	float3 v = mul(ACESInputMat, max(x, 0.0f) * 1.20f);
+	float3 a = v * (v + 0.0245786f) - 0.000090537f;
+	float3 b = v * (0.983729f * v + 0.4329510f) + 0.238081f;
+	float3 mapped = a / max(b, 1e-5f);
+	return saturate(mul(ACESOutputMat, mapped));
 }
 
 struct FullscreenIn {
@@ -312,7 +308,7 @@ float4 ps_tonemap(FullscreenIn inp) : SV_TARGET0
 		return float4(saturate(hdr), 1.0f);
 	}
 
-	// Subtle contrast-adaptive RCAS crispness sharpen (active with 4x MSAA & TAA — razor-sharp textures, 0 ringing!)
+	// Strict AMD-style bounded RCAS sharpen (clamped strictly inside [mn, mx] -> ZERO edge ringing halos!)
 	float sharpen = taaParams.y;
 	if (sharpen > 0.005f) {
 		float2 d = sizeInv.zw;
@@ -325,12 +321,12 @@ float4 ps_tonemap(FullscreenIn inp) : SV_TARGET0
 		float3 blur = (cN + cS + cW + cE) * 0.25f;
 		float3 diff = hdr - blur;
 		float  maxDiff = max(mx.r - mn.r, max(mx.g - mn.g, mx.b - mn.b));
-		float  edgeLimit = saturate(1.0f - maxDiff * 0.75f);
-		hdr = clamp(hdr + diff * (sharpen * 0.70f * edgeLimit), mn * 0.90f, mx * 1.10f);
+		float  edgeLimit = saturate(1.0f - maxDiff * 0.85f);
+		hdr = clamp(hdr + diff * (sharpen * 0.55f * edgeLimit), mn, mx);
 	}
 
-	// Add 5-mip Gaussian HDR Bloom (only bright HDR peaks!)
-	if (bloomParams.z > 0.001f) {
+	// Add 5-mip Gaussian HDR Bloom (threshold matches C++ runBloom > 0.005f!)
+	if (bloomParams.z > 0.005f) {
 		float3 bloom = g_histTex.SampleLevel(g_smpLinear, uv, 0).rgb;
 		hdr += bloom * (bloomParams.z * 0.14f);
 	}

@@ -93,8 +93,13 @@ void ConfigPollHotReload()
 	}
 	if (fad.ftLastWriteTime.dwLowDateTime != g_lastIniWriteTime.dwLowDateTime ||
 	    fad.ftLastWriteTime.dwHighDateTime != g_lastIniWriteTime.dwHighDateTime) {
-		g_lastIniWriteTime = fad.ftLastWriteTime;
-		ConfigLoad();
+		// Only advance timestamp once file is actually readable (editors briefly hold sharing locks on save)
+		FILE *probe = nullptr;
+		if (fopen_s(&probe, path, "r") == 0 && probe) {
+			fclose(probe);
+			g_lastIniWriteTime = fad.ftLastWriteTime;
+			ConfigLoad();
+		}
 	}
 }
 
@@ -449,6 +454,9 @@ void ConfigLoad()
 
 	FILE *f = nullptr;
 	if (fopen_s(&f, path, "r") != 0 || !f) {
+		// Never clobber an existing INI if it's transiently locked by another process/editor
+		if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)
+			return;
 		Log("Config: creating default '%s'", path);
 		ConfigSave();
 		ConfigNotifyChanged();

@@ -30,13 +30,14 @@ cbuffer TrilogyWorldCB : register(b0) {
 	float4 featureFlags2;    // x = carPbr, y = dynLightsScale, z = foliageSss, w = weatherFx
 	float4 ssrFlags;         // x = ssrEnabled, y = maxRoughness, z = weatherId, w = clockHours
 	row_major float4x4 mInvViewProj;
+	row_major float4x4 mViewProj;
 	row_major float4x4 mCsmVP0;
 	row_major float4x4 mCsmVP1;
 	row_major float4x4 mCsmVP2;
 	float4 lightPosRad[16];
 	float4 lightDirType[16];
 	float4 lightColInt[16];
-	float4 lightMeta;
+	float4 lightMeta;        // x = numLights, y = aoPower, z = taaEnabled, w = nightBlend
 };
 
 Texture2D<float4>       g_colorTex   : register(t0);
@@ -127,11 +128,17 @@ float3 ReconstructNormalFromDepth(int2 pix, float3 posW)
 	return n;
 }
 
-// Procedural Screen-Space PBR Detail Normal derived from the game's own texture luminance gradient.
-// Depth-gated so object silhouettes never create false bumps; adds crisp micro-relief to asphalt, brick, stone & wood!
+float LinearizeHwDepth(float hwDepth)
+{
+	if (hwDepth >= 0.99995f) return depthTime.y;
+	float denom = max(projInfo.z - hwDepth, 1e-6f);
+	return clamp(-projInfo.w / denom, depthTime.x, depthTime.y);
+}
+
+// Procedural Screen-Space PBR Detail Normal derived from linear luminance gradient (orthogonalized to baseN).
 float3 ApplyDetailBump(int2 pix, float3 baseN, float3 posW, float viewZ, float strength)
 {
-	if (viewZ > 26.0f || strength <= 0.001f) return baseN;
+	if (viewZ > 24.0f || strength <= 0.001f) return baseN;
 	int2 maxP = int2(sizeInv.xy) - 1;
 	int2 pL = clamp(pix + int2(-1, 0), 0, maxP);
 	int2 pR = clamp(pix + int2( 1, 0), 0, maxP);
@@ -144,26 +151,28 @@ float3 ApplyDetailBump(int2 pix, float3 baseN, float3 posW, float viewZ, float s
 	float wY = (abs(g_linDepth.Load(int3(pD, 0)) - dC) < zThr && abs(g_linDepth.Load(int3(pU, 0)) - dC) < zThr) ? 1.0f : 0.0f;
 	if (wX + wY < 0.5f) return baseN;
 
-	float lL = Luma(g_colorTex.Load(int3(pL, 0)).rgb);
-	float lR = Luma(g_colorTex.Load(int3(pR, 0)).rgb);
-	float lU = Luma(g_colorTex.Load(int3(pU, 0)).rgb);
-	float lD = Luma(g_colorTex.Load(int3(pD, 0)).rgb);
+	float lL = Luma(SrgbToLinear(g_colorTex.Load(int3(pL, 0)).rgb));
+	float lR = Luma(SrgbToLinear(g_colorTex.Load(int3(pR, 0)).rgb));
+	float lU = Luma(SrgbToLinear(g_colorTex.Load(int3(pU, 0)).rgb));
+	float lD = Luma(SrgbToLinear(g_colorTex.Load(int3(pD, 0)).rgb));
 
-	float gx = clamp((lR - lL) * wX, -0.16f, 0.16f);
-	float gy = clamp((lD - lU) * wY, -0.16f, 0.16f);
+	float gx = clamp((lR - lL) * wX, -0.14f, 0.14f);
+	float gy = clamp((lD - lU) * wY, -0.14f, 0.14f);
 
-	// Construct tangent basis aligned with screen-space world derivatives
+	// Tangent basis orthogonalized against baseN
 	float3 posR = ReconstructWorldPos((float2(pR) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR, 0)));
 	float3 posD = ReconstructWorldPos((float2(pD) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD, 0)));
 	float3 tX = posR - posW;
+	tX -= baseN * dot(tX, baseN);
 	float3 tY = posD - posW;
+	tY -= baseN * dot(tY, baseN);
 	float lx = dot(tX, tX);
 	float ly = dot(tY, tY);
 	if (lx < 1e-8f || ly < 1e-8f) return baseN;
 	tX *= rsqrt(lx);
 	tY *= rsqrt(ly);
 
-	float distFade = 1.0f - smoothstep(6.0f, 24.0f, viewZ);
+	float distFade = 1.0f - smoothstep(5.0f, 22.0f, viewZ);
 	float3 bumped = baseN - (tX * gx + tY * gy) * (strength * distFade);
 	return normalize(bumped);
 }
@@ -191,28 +200,40 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 
 	[branch]
 	if (shadowParams.x > 0.5f && ndotl > 0.02f && viewZ < maxDist) {
-		float ign = IGN(pix + float2(depthTime.w * 7.3f, depthTime.w * 11.1f));
+		// Static IGN when TAA=0 eliminates frame-to-frame shadow edge crawl!
+		float anim = (lightMeta.z > 0.5f) ? depthTime.w : 0.0f;
+		float ign = IGN(pix + float2(anim * 7.3f, anim * 11.1f));
 		float rotAng = ign * (2.0f * PI);
 		int c = 0;
-		if (numCasc >= 3 && viewZ > lerp(csmSplitDist.y * 0.88f, csmSplitDist.y, ign)) c = 2;
-		else if (numCasc >= 2 && viewZ > lerp(csmSplitDist.x * 0.88f, csmSplitDist.x, ign)) c = 1;
+		if (numCasc >= 3 && viewZ > lerp(csmSplitDist.y * 0.90f, csmSplitDist.y, ign)) c = 2;
+		else if (numCasc >= 2 && viewZ > lerp(csmSplitDist.x * 0.90f, csmSplitDist.x, ign)) c = 1;
 
 		float texelW = (c == 0) ? csmWorldTexel.x : ((c == 1) ? csmWorldTexel.y : csmWorldTexel.z);
-		float slopeBias = (1.0f - saturate(ndotl)) * 1.8f + 0.85f;
-		float3 biasedP = posW + normW * (texelW * slopeBias) + sunDirW.xyz * (texelW * 0.45f);
+		float slopeBias = (1.0f - saturate(ndotl)) * 1.15f + 0.45f;
+		float3 biasedP = posW + normW * (texelW * slopeBias) + sunDirW.xyz * (texelW * 0.25f);
 		float4 lp = (c == 0) ? mul(float4(biasedP, 1.0f), mCsmVP0)
 		          : ((c == 1) ? mul(float4(biasedP, 1.0f), mCsmVP1)
 		                      : mul(float4(biasedP, 1.0f), mCsmVP2));
 		float2 uv = float2(lp.x * 0.5f + 0.5f, 0.5f - lp.y * 0.5f);
 		float z = lp.z;
 
+		// Screen-edge cascade fallback: if cascade c falls outside shadow map, promote cleanly to c + 1!
+		if ((uv.x < 0.008f || uv.x > 0.992f || uv.y < 0.008f || uv.y > 0.992f) && (c + 1 < numCasc)) {
+			c = c + 1;
+			texelW = (c == 1) ? csmWorldTexel.y : csmWorldTexel.z;
+			biasedP = posW + normW * (texelW * slopeBias) + sunDirW.xyz * (texelW * 0.25f);
+			lp = (c == 1) ? mul(float4(biasedP, 1.0f), mCsmVP1) : mul(float4(biasedP, 1.0f), mCsmVP2);
+			uv = float2(lp.x * 0.5f + 0.5f, 0.5f - lp.y * 0.5f);
+			z = lp.z;
+		}
+
 		[branch]
 		if (uv.x >= 0.005f && uv.x <= 0.995f && uv.y >= 0.005f && uv.y <= 0.995f && z > 0.0f && z < 1.0f) {
 			float s, cs;
 			sincos(rotAng, s, cs);
-			float radiusPx = (c == 0) ? 2.1f : ((c == 1) ? 1.8f : 1.4f);
+			float radiusPx = (c == 0) ? 1.9f : ((c == 1) ? 1.6f : 1.3f);
 			float stepUv = radiusPx * shadowParams.z;
-			float cmpZ = z - (c == 0 ? 0.00025f : (c == 1 ? 0.00045f : 0.00075f));
+			float cmpZ = z - (c == 0 ? 0.00010f : (c == 1 ? 0.00018f : 0.00028f));
 
 			float sum = 0.0f;
 			[unroll]
@@ -230,43 +251,45 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 	return result;
 }
 
-float EvalContactShadow(float2 uv, float viewZ, float3 lightDirW, float2 pix)
+// Exact 3D world-space projected Contact Shadows (works at ALL camera headings, even sun behind camera!)
+float EvalContactShadow(float3 posW, float viewZ, float3 lightDirW, float2 pix)
 {
 	float result = 1.0f;
 	[branch]
-	if (shadowParams.w > 0.5f && viewZ <= 36.0f && viewZ >= 0.8f && sunPosScreen.z > 0.5f) {
-		float2 screenDir = sunPosScreen.xy - uv;
-		float dirLen = length(screenDir);
-		if (dirLen > 1e-4f) {
-			screenDir /= dirLen;
-			float jitter = IGN(pix + float2(19.0f, 37.0f) * frac(depthTime.w * 0.13f));
-			float rayLen = lerp(0.42f, 0.75f, saturate(viewZ / 35.0f));
-			float maxScreenPx = clamp(22.0f / max(viewZ * 0.25f, 1.0f), 4.0f, 16.0f);
-			float2 stepUv = screenDir * (maxScreenPx * sizeInv.zw / 6.0f);
-			float stepZ = -dot(lightDirW, camFwdW.xyz) * (rayLen / 6.0f);
-			float thickness = clamp(0.14f + viewZ * 0.008f, 0.14f, 0.45f);
+	if (shadowParams.w > 0.5f && viewZ <= 34.0f && viewZ >= 0.8f) {
+		float anim = (lightMeta.z > 0.5f) ? frac(depthTime.w * 0.13f) : 0.0f;
+		float jitter = IGN(pix + float2(19.0f, 37.0f) * anim);
+		float rayLen = lerp(0.38f, 0.72f, saturate(viewZ / 34.0f));
+		float thickness = clamp(0.12f + viewZ * 0.007f, 0.12f, 0.42f);
 
-			float occ = 0.0f;
-			[loop]
-			for (int i = 1; i <= 6; ++i) {
-				float t = ((float)i - 0.5f + (jitter - 0.5f) * 0.5f);
-				float2 suv = uv + stepUv * t;
+		float occ = 0.0f;
+		[loop]
+		for (int i = 1; i <= 6; ++i) {
+			float fracT = ((float)i - 0.5f + (jitter - 0.5f) * 0.45f) / 6.0f;
+			float3 sampleW = posW + lightDirW * (rayLen * fracT);
+			float4 clipP = mul(float4(sampleW, 1.0f), mViewProj);
+			if (clipP.w > 0.05f) {
+				float2 suv = float2((clipP.x / clipP.w) * 0.5f + 0.5f, 0.5f - (clipP.y / clipP.w) * 0.5f);
 				if (all(suv >= 0.002f) && all(suv <= 0.998f)) {
-					float sampleZ = g_linDepth.SampleLevel(g_smpPoint, suv, 0);
-					float dz = (viewZ - stepZ * t) - sampleZ;
-					if (dz > 0.04f && dz < thickness)
+					float rayZ = LinearizeHwDepth(clipP.z / clipP.w);
+					float sceneZ = g_linDepth.SampleLevel(g_smpPoint, suv, 0);
+					float dz = rayZ - sceneZ;
+					if (dz > 0.035f && dz < thickness)
 						occ = max(occ, 1.0f - (float)i / 7.5f);
 				}
 			}
-			result = 1.0f - occ * 0.52f * (1.0f - smoothstep(22.0f, 36.0f, viewZ));
 		}
+		result = 1.0f - occ * 0.48f * (1.0f - smoothstep(20.0f, 34.0f, viewZ));
 	}
 	return result;
 }
 
 float EvalGgxSpec(float3 N, float3 V, float3 L, float rough)
 {
-	float3 H = normalize(V + L);
+	float3 hVec = V + L;
+	float hLen2 = dot(hVec, hVec);
+	if (hLen2 < 1e-8f) return 0.0f;
+	float3 H = hVec * rsqrt(hLen2);
 	float ndoth = saturate(dot(N, H));
 	float ndotl = saturate(dot(N, L));
 	float ndotv = max(dot(N, V), 0.001f);
@@ -285,7 +308,7 @@ float3 EvalTrilogySky(float3 viewDir, float3 origSkyLin)
 	float elev = saturate(viewDir.z);
 	// Rich UE4 Trilogy sky gradient: deep California zenith fading into luminous atmospheric horizon
 	float3 gradSky = lerp(skyUpper.rgb, skyLower.rgb, pow(1.0f - elev, 2.35f));
-	float3 sky = lerp(origSkyLin, gradSky, (skyReflCol.w > 0.5f) ? 0.84f : 0.55f);
+	float3 sky = lerp(origSkyLin, gradSky, (skyReflCol.w > 0.5f) ? 0.95f : 0.55f);
 
 	// Night city horizon glow (Trilogy CityGlowAmount)
 	float cityGlow = skyLower.w * skylightCol.w;
@@ -365,33 +388,24 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	int2 pix = int2(dtid.xy);
 	float2 uv = (float2(pix) + 0.5f) * sizeInv.zw;
 
-	float2 sampleUv = uv;
-	float underW = camFwdW.w;
-	if (underW > 0.01f && waterParams.y > 0.5f) {
-		float2 warp = float2(sin(uv.y * 18.0f + depthTime.z * 3.1f), cos(uv.x * 14.0f + depthTime.z * 2.6f)) * (0.0045f * underW);
-		sampleUv = clamp(uv + warp, sizeInv.zw, 1.0f - sizeInv.zw);
-	}
-
-	float3 rawSrgb = g_colorTex.SampleLevel(g_smpLinear, sampleUv, 0).rgb;
-	if (underW > 0.01f && waterParams.y > 0.5f) {
-		float ca = 0.0022f * underW;
-		rawSrgb.r = g_colorTex.SampleLevel(g_smpLinear, clamp(sampleUv + float2(ca, 0.0f), 0.0f, 1.0f), 0).r;
-		rawSrgb.b = g_colorTex.SampleLevel(g_smpLinear, clamp(sampleUv - float2(ca, 0.0f), 0.0f, 1.0f), 0).b;
-	}
+	// Load exact pixel color aligned with depth/AO/matMask (no underwater UV-desync halos!)
+	float3 rawSrgb = g_colorTex.Load(int3(pix, 0)).rgb;
 	float3 colorLin = SrgbToLinear(rawSrgb);
 
 	float hwDepth = g_hwDepth.Load(int3(pix, 0));
 	float viewZ   = g_linDepth.Load(int3(pix, 0));
 	bool  isSky   = (hwDepth >= 0.99985f) || (viewZ >= depthTime.y * 0.96f);
 
-	// AO Debug visualization bypass
+	// AO Debug visualization bypass (reflects live ao_power & ao_strength!)
 	if (featureFlags.z > 0.5f && featureFlags.x > 0.5f) {
-		float aoD = isSky ? 1.0f : g_aoTex.Load(int3(pix, 0));
+		float aoRaw = isSky ? 1.0f : g_aoTex.Load(int3(pix, 0));
+		float aoD = saturate(1.0f - (1.0f - pow(saturate(aoRaw), max(lightMeta.y, 0.1f))) * featureFlags.w);
 		g_outHdr[pix] = float4(aoD, aoD, aoD, 0.0f);
 		return;
 	}
 
-	float3 posW = ReconstructWorldPos(uv, isSky ? 0.9999f : hwDepth);
+	// Use mid-depth 0.5 for sky ray direction (maximal FP32 precision!)
+	float3 posW = ReconstructWorldPos(uv, isSky ? 0.5f : hwDepth);
 	float3 camToP = posW - camPosW.xyz;
 	float  distW  = length(camToP);
 	float3 rayDir = camToP / max(distW, 1e-4f);
@@ -413,96 +427,104 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	if (dot(N, V) < -0.25f) N = geomN;
 
 	float ndotlGeom = dot(N, sunDirW.xyz);
-	// Subtle procedural PBR Detail Normal for close-up roads/stone/wood (zero distant brick hatching!)
-	float bumpAmt = lerp(0.32f, 0.48f, saturate(N.z));
+	// Subtle procedural PBR Detail Normal for close-up roads/stone/wood (never on water!)
+	float bumpAmt = lerp(0.26f, 0.42f, saturate(N.z));
 	float3 Npbr = (matTag == 0u) ? ApplyDetailBump(pix, N, posW, viewZ, bumpAmt) : N;
 	float ndotl = saturate(dot(Npbr, sunDirW.xyz));
 	float ndotv = saturate(dot(Npbr, V));
 	float origLuma = Luma(colorLin);
-	float emissiveProtect = smoothstep(0.72f, 0.96f, max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b)));
+	float emissiveProtect = smoothstep(0.84f, 0.98f, max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b)));
 
-	// 1) 3-Cascade UE4 CSM Shadows + Screen-Space Contact Shadows
+	// 1) 3-Cascade UE4 CSM Shadows + Exact 3D-Projected Contact Shadows
 	float csmVis = 1.0f;
 	[branch]
-	if (camPosW.w < 0.5f && shadowParams.x > 0.5f) {
+	if (camPosW.w < 0.5f && shadowParams.x > 0.5f && matTag != 3u) {
 		csmVis = EvalCsmShadow(posW, N, viewZ, max(ndotlGeom, 0.05f), float2(pix));
-		if (shadowParams.w > 0.5f && matTag != 2u && matTag != 3u) {
-			csmVis = min(csmVis, EvalContactShadow(uv, viewZ, sunDirW.xyz, float2(pix)));
+		if (shadowParams.w > 0.5f && matTag != 2u) {
+			csmVis = min(csmVis, EvalContactShadow(posW, viewZ, sunDirW.xyz, float2(pix)));
 		}
 	}
 
 	float3 lit = colorLin;
 
-	// 2) Trilogy UE4 GTAO Multi-Bounce (branchless)
-	float aoVal = (featureFlags.x > 0.5f && matTag != 3u) ? g_aoTex.Load(int3(pix, 0)) : 1.0f;
+	// 2) Trilogy UE4 GTAO Multi-Bounce (honors live INI ao_power & ao_strength!)
+	float aoRaw = (featureFlags.x > 0.5f && matTag != 3u) ? g_aoTex.Load(int3(pix, 0)) : 1.0f;
+	float aoVal = (featureFlags.x > 0.5f && matTag != 3u)
+		? saturate(1.0f - (1.0f - pow(saturate(aoRaw), max(lightMeta.y, 0.1f))) * featureFlags.w)
+		: 1.0f;
 	float aoFinal = lerp(aoVal, 1.0f, emissiveProtect * 0.72f);
 	float3 aoMul = (featureFlags.y > 0.5f) ? GtaoMultiBounce(aoFinal, saturate(colorLin)) : float3(aoFinal, aoFinal, aoFinal);
 	lit *= aoMul;
 
-	// 3) True UE4 Directional Sunlight vs Deep Soft Skylight Shadows (Trilogy Classic Lighting Relight!)
+	// 3) True UE4 Directional Sunlight vs Clean Cool Skylight Shadows (balanced — zero asphalt black-crush!)
 	float rainDamp = 1.0f - saturate(weatherParams.x * 0.85f);
 	float shEnable = (shadowParams.x > 0.5f && camPosW.w < 0.5f && matTag != 3u) ? 1.0f : 0.0f;
-	float shAmt = shadowParams.y * (sunDirW.w > 0.5f ? 0.50f : 1.0f) * shEnable * rainDamp;
-	// Cast shadows cleanly across horizontal ground & sun-facing architecture (even at low sunset angle!)
-	float shadowMask = (1.0f - csmVis) * smoothstep(-0.08f, 0.08f, ndotlGeom) * (1.0f - emissiveProtect * 0.88f);
-	// Authentic cool UE4 Skylight shadow fill — deep, rich contrast while keeping shadowed asphalt crisp!
-	float3 shFill = lerp(float3(0.35f, 0.40f, 0.50f), saturate(skylightCol.rgb * 0.72f + float3(0.20f, 0.23f, 0.29f)), 0.52f);
-	lit = lerp(lit, lit * shFill, shadowMask * shAmt * 0.88f);
+	float shAmt = shadowParams.y * lerp(1.0f, 0.50f, lightMeta.w) * shEnable * rainDamp;
+	float shadowMask = (1.0f - csmVis) * smoothstep(-0.08f, 0.08f, ndotlGeom) * (1.0f - emissiveProtect * 0.85f);
+	float3 shFill = lerp(float3(0.42f, 0.46f, 0.55f), saturate(skylightCol.rgb * 0.72f + float3(0.24f, 0.27f, 0.34f)), 0.50f);
+	lit = lerp(lit, lit * shFill, shadowMask * shAmt * 0.78f);
 
 	// 4) Classic Lighting Direct Sun Warmth, World PBR Micro-Specular, Ground Bounce & SkyLight Hemisphere
 	float atm = (camPosW.w < 0.5f && matTag != 3u) ? skylightCol.w : 0.0f;
-	float sunDirect = ndotl * csmVis * rainDamp * (sunDirW.w < 0.5f ? 0.52f : 0.14f);
-	// Highlight headroom guard: lifts midtones & sunlit brick/asphalt richly while keeping white shirts/clouds unclipped
+	float sunDirect = ndotl * csmVis * rainDamp * lerp(0.46f, 0.14f, lightMeta.w);
 	float highlightGuard = 1.0f - smoothstep(0.45f, 0.92f, origLuma) * 0.55f;
 	lit += lit * sunColor.rgb * (sunDirect * atm * highlightGuard * (1.0f - emissiveProtect * 0.75f));
 
-	// World PBR micro-specular glint on sun-lit asphalt, concrete, stone tiles & roofs (kills flat 2004 plastic look!)
-	if (matTag == 0u && camPosW.w < 0.5f && sunDirW.w < 0.5f && atm > 0.05f) {
-		float surfRough = lerp(0.52f, 0.76f, saturate(origLuma * 1.4f));
-		float worldSpec = EvalGgxSpec(Npbr, V, sunDirW.xyz, surfRough) * csmVis * rainDamp;
-		float fresWorld = 0.03f + 0.16f * pow(1.0f - ndotv, 4.0f);
-		lit += sunColor.rgb * min(worldSpec * (0.26f + fresWorld * 1.1f), 0.85f) * atm * (1.0f - emissiveProtect);
-		// Subtle sky-facing cool sheen on horizontal pavements & rooftops
-		lit += skyReflCol.rgb * (fresWorld * saturate(Npbr.z) * 0.14f * aoFinal * atm);
+	// World PBR micro-specular glint on sun-lit asphalt, concrete, stone tiles & roofs
+	if (matTag == 0u && camPosW.w < 0.5f && lightMeta.w < 0.75f && atm > 0.05f) {
+		float dayF = 1.0f - smoothstep(0.35f, 0.75f, lightMeta.w);
+		float surfRough = lerp(0.54f, 0.78f, saturate(origLuma * 1.4f));
+		float worldSpec = EvalGgxSpec(Npbr, V, sunDirW.xyz, surfRough) * csmVis * rainDamp * dayF;
+		float fresWorld = 0.025f + 0.14f * pow(1.0f - ndotv, 4.0f);
+		lit += sunColor.rgb * min(worldSpec * (0.22f + fresWorld * 0.95f), 0.75f) * atm * (1.0f - emissiveProtect);
+		lit += skyReflCol.rgb * (fresWorld * saturate(Npbr.z) * 0.12f * aoFinal * atm);
 	}
 
 	// Universal Ground Bounce (Trilogy GlobalParams) & SkyLight Hemisphere
 	float upFactor = saturate(-Npbr.z * 0.65f + 0.35f) * (1.0f - saturate(Npbr.z * 0.8f));
-	float3 groundBounce = float3(0.035f, 0.0317f, 0.028f) * 2.2f + uplightCol.rgb * 0.10f;
+	float3 groundBounce = float3(0.035f, 0.0317f, 0.028f) * 2.0f + uplightCol.rgb * 0.09f;
 	lit += colorLin * groundBounce * (upFactor * atm);
 	float3 hemiTint = lerp(float3(0.125f, 0.1187f, 0.10f), skylightCol.rgb, saturate(Npbr.z * 0.5f + 0.5f));
-	lit += colorLin * hemiTint * (0.085f * atm * aoFinal * (1.0f - emissiveProtect));
+	lit += colorLin * hemiTint * (0.075f * atm * aoFinal * (1.0f - emissiveProtect));
 
 	// 5-7) Material-specific PBR: Vehicle ClearCoat / Ped Skin SSS / Foliage Backlit Transmission
 	[branch]
 	if (matTag == 1u) {
 		if (featureFlags2.x > 0.5f) {
-			// Gate out dark matte rubber tires (low luma + non-upward normal) so wheels NEVER get glowing Fresnel rims!
-			float glossMask = saturate(smoothstep(0.020f, 0.085f, origLuma) * 0.82f + smoothstep(0.42f, 0.80f, N.z) * 0.85f);
+			// Preserves glossy black/dark-blue car paint while keeping dark vertical rubber tires matte!
+			float glossMask = saturate(smoothstep(0.006f, 0.035f, origLuma) * 0.85f + smoothstep(0.32f, 0.72f, N.z) * 0.90f);
 			float fresCoat = (0.04f + 0.24f * pow(1.0f - ndotv, 4.5f)) * glossMask;
 			float3 reflDir = reflect(-V, N);
 			float3 skyEnv = lerp(lerp(skyLower.rgb, skyUpper.rgb, saturate(reflDir.z * 1.4f + 0.1f)), skyReflCol.rgb, 0.45f);
-			// Subtle reflection desaturation (authentic automotive lacquer)
 			float envL = Luma(skyEnv);
-			skyEnv = lerp(float3(envL, envL, envL), skyEnv, 0.65f);
-			float carSpec = EvalGgxSpec(N, V, sunDirW.xyz, 0.20f) * csmVis * glossMask * (1.0f - saturate(weatherParams.x * 0.7f));
-			lit += skyEnv * (fresCoat * 0.65f * (camPosW.w > 0.5f ? 0.35f : 1.0f));
-			lit += sunColor.rgb * min(carSpec * (sunDirW.w < 0.5f ? 0.90f : 0.32f), 2.0f);
+			skyEnv = lerp(float3(envL, envL, envL), skyEnv, 0.62f);
+			float extScale = (camPosW.w < 0.5f) ? 1.0f : 0.22f;
+			lit += skyEnv * (fresCoat * 0.60f * extScale);
+			if (camPosW.w < 0.5f) {
+				float carSpec = EvalGgxSpec(N, V, sunDirW.xyz, 0.20f) * csmVis * glossMask * rainDamp;
+				lit += sunColor.rgb * min(carSpec * lerp(0.88f, 0.30f, lightMeta.w), 1.85f);
+			}
 		}
 	} else if (matTag == 2u) {
-		if (featureFlags2.z > 0.5f) {
+		if (featureFlags2.z > 0.5f && camPosW.w < 0.5f) {
+			// Gate warm Skin SSS to skin-like warm hues (never tints shirts/jeans/weapons red!)
+			float skinMask = smoothstep(0.08f, 0.28f, rawSrgb.r - rawSrgb.b) * smoothstep(0.04f, 0.65f, origLuma);
 			float wrapNdotL = saturate((dot(N, sunDirW.xyz) + 0.35f) / 1.35f);
-			float sssBand = saturate(wrapNdotL - ndotl) * csmVis;
-			lit += colorLin * float3(0.42f, 0.16f, 0.09f) * (sssBand * 0.32f);
+			float sssBand = saturate(wrapNdotL - ndotl) * csmVis * rainDamp * skinMask;
+			lit += colorLin * float3(0.38f, 0.15f, 0.08f) * (sssBand * 0.28f * (1.0f - lightMeta.w * 0.7f));
 			float peach = pow(1.0f - ndotv, 4.2f) * (0.25f + 0.75f * wrapNdotL);
-			lit += skylightCol.rgb * colorLin * (peach * 0.18f);
+			lit += skylightCol.rgb * colorLin * (peach * 0.14f);
 		}
 	} else if (matTag == 0u) {
-		if (featureFlags2.z > 0.5f && camPosW.w < 0.5f && sunDirW.w < 0.5f) {
-			bool looksGreen = (rawSrgb.g > rawSrgb.r * 1.12f) && (rawSrgb.g > rawSrgb.b * 1.15f) && (origLuma > 0.02f) && (origLuma < 0.45f);
-			if (looksGreen) {
-				float backLit = pow(saturate(dot(-V, sunDirW.xyz)), 3.0f) * 0.75f + 0.25f * saturate(sunDirW.z);
-				lit += float3(0.245f, 0.44f, 0.155f) * sunColor.rgb * (backLit * csmVis * 0.28f);
+		if (featureFlags2.z > 0.5f && camPosW.w < 0.5f && lightMeta.w < 0.65f) {
+			float maxC = max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b));
+			float minC = min(rawSrgb.r, min(rawSrgb.g, rawSrgb.b));
+			float sat  = (maxC > 1e-4f) ? ((maxC - minC) / maxC) : 0.0f;
+			bool looksFoliage = (rawSrgb.g > rawSrgb.r * 1.15f) && (rawSrgb.g > rawSrgb.b * 1.22f) &&
+			                    (origLuma > 0.015f) && (origLuma < 0.35f) && (sat < 0.78f);
+			if (looksFoliage) {
+				float backLit = pow(saturate(dot(-V, sunDirW.xyz)), 3.0f) * 0.70f + 0.30f * saturate(sunDirW.z);
+				lit += float3(0.20f, 0.34f, 0.12f) * sunColor.rgb * (backLit * csmVis * rainDamp * 0.18f);
 			}
 		}
 	}

@@ -266,13 +266,15 @@ bool TrilogyAO::EnsureSize(UINT w, UINT h, bool halfRes)
 
 	m_w = w; m_h = h; m_aoW = aoW; m_aoH = aoH; m_halfRes = halfRes;
 	m_hasPrevVP = false;
+	m_hasPrevCamPos = false;
 	return true;
 }
 
 ID3D11ShaderResourceView *TrilogyAO::ComputeDepthAndAO(ID3D11DeviceContext *ctx,
                                                        ID3D11ShaderResourceView *depthDirectSrv,
                                                        UINT w, UINT h,
-                                                       const FrameCameraParams &cam)
+                                                       const FrameCameraParams &cam,
+                                                       bool autoCommitPrevDepth)
 {
 	if (!ctx || !m_csPrefilter || !m_csGtao || !depthDirectSrv || w < 64 || h < 64)
 		return nullptr;
@@ -335,10 +337,19 @@ ID3D11ShaderResourceView *TrilogyAO::ComputeDepthAndAO(ID3D11DeviceContext *ctx,
 
 	bool canReproj = false;
 	if (cam.hasViewProj && m_hasPrevVP) {
-		float invCurVP[16];
-		if (InvertMat4(cam.viewProj, invCurVP)) {
-			MulMat4(invCurVP, m_prevVP, cb.reprojMat);
-			canReproj = true;
+		bool teleported = false;
+		if (m_hasPrevCamPos) {
+			float dx = cam.camPos[0] - m_prevCamPos[0];
+			float dy = cam.camPos[1] - m_prevCamPos[1];
+			float dz = cam.camPos[2] - m_prevCamPos[2];
+			if (dx * dx + dy * dy + dz * dz > 36.0f) teleported = true;
+		}
+		if (!teleported) {
+			float invCurVP[16];
+			if (InvertMat4(cam.viewProj, invCurVP)) {
+				MulMat4(invCurVP, m_prevVP, cb.reprojMat);
+				canReproj = true;
+			}
 		}
 	}
 
@@ -435,16 +446,28 @@ ID3D11ShaderResourceView *TrilogyAO::ComputeDepthAndAO(ID3D11DeviceContext *ctx,
 	}
 	ctx->CSSetShader(nullptr, nullptr, 0);
 
-	// Always save linear depth mip 0 -> m_prevDepthTex so downstream temporal passes (TAA/SSR/AO) stay synchronized
+	if (autoCommitPrevDepth)
+		CommitPrevDepth(ctx, cam);
+	return finalAoSrv;
+}
+
+void TrilogyAO::CommitPrevDepth(ID3D11DeviceContext *ctx, const FrameCameraParams &cam)
+{
+	if (!ctx || !m_prevDepthTex || !m_linDepthTex) return;
+	// Save linear depth mip 0 -> m_prevDepthTex AFTER all temporal passes (GTAO / SSR / TAA) have read previous depth!
 	ctx->CopySubresourceRegion(m_prevDepthTex, 0, 0, 0, 0, m_linDepthTex, 0, nullptr);
 	if (cam.hasViewProj) {
 		memcpy(m_prevVP, cam.viewProj, sizeof(m_prevVP));
+		m_prevCamPos[0] = cam.camPos[0];
+		m_prevCamPos[1] = cam.camPos[1];
+		m_prevCamPos[2] = cam.camPos[2];
 		m_hasPrevVP = true;
+		m_hasPrevCamPos = true;
 	} else {
 		m_hasPrevVP = false;
+		m_hasPrevCamPos = false;
 	}
 	++m_frameIdx;
-	return finalAoSrv;
 }
 
 void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
@@ -456,7 +479,7 @@ void TrilogyAO::Apply(ID3D11DeviceContext *ctx,
 {
 	if (!ctx || !m_csGtao || !colorTex || !colorRtv || !depthDirectSrv || w < 64 || h < 64)
 		return;
-	ID3D11ShaderResourceView *finalAoSrv = ComputeDepthAndAO(ctx, depthDirectSrv, w, h, cam);
+	ID3D11ShaderResourceView *finalAoSrv = ComputeDepthAndAO(ctx, depthDirectSrv, w, h, cam, true);
 	if (!finalAoSrv) return;
 
 	ctx->CopyResource(m_colorCopyTex, colorTex);

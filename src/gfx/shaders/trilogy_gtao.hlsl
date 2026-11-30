@@ -171,8 +171,10 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 	const uint aoH = (uint)g_aoSizeInv.y;
 	if (tid.x >= aoW || tid.y >= aoH) return;
 
-	const float2 uv = (float2(tid.xy) + 0.5) * g_aoSizeInv.zw;
-	const int2 fullPix = clamp(int2(uv * g_sizeInv.xy), int2(0, 0), int2((int)g_sizeInv.x - 1, (int)g_sizeInv.y - 1));
+	const float2 rawUv = (float2(tid.xy) + 0.5) * g_aoSizeInv.zw;
+	const int2 fullPix = clamp(int2(rawUv * g_sizeInv.xy), int2(0, 0), int2((int)g_sizeInv.x - 1, (int)g_sizeInv.y - 1));
+	// Exact full-res texel center UV matching fullPix (eliminates 0.5px half-res misalignment!)
+	const float2 uv = (float2(fullPix) + 0.5) * g_sizeInv.zw;
 	const float viewZ = t_linDepth.Load(int3(fullPix, 0));
 
 	const float farZ      = g_depthParams.y;
@@ -256,11 +258,11 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 					float3 delta = sPos - viewPos;
 					float dist = length(delta);
 					if (dist > 1e-4) {
-						float hCos = dot(delta, viewVec) / dist - aoBias;
+						float hCos = dot(delta, viewVec) / dist - aoBias * 0.25;
 						float w = saturate((dist - falloffStart) * invFalloff);
-						// UE4 ThicknessBlend: thin foreground occluders fade out smoothly instead of stamping dark halos
-						float thickFade = saturate((dist - falloffEnd) / max(aoRadius * (0.25 + aoThickness * 1.75), 0.05));
-						float blended = lerp(hCos, lowCos1, saturate(w * (0.55 + 0.45 * aoThickness) + thickFade));
+						float thickFade = saturate((dist - falloffEnd) / max(aoRadius * (0.25 + aoThickness * 1.25), 0.05));
+						float atten = saturate(w * w * (0.75 + 0.25 * aoThickness) + thickFade);
+						float blended = lerp(hCos, lowCos1, atten);
 						maxCosPos = max(maxCosPos, blended);
 					}
 				}
@@ -274,10 +276,11 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 					float3 delta = sPos - viewPos;
 					float dist = length(delta);
 					if (dist > 1e-4) {
-						float hCos = dot(delta, viewVec) / dist - aoBias;
+						float hCos = dot(delta, viewVec) / dist - aoBias * 0.25;
 						float w = saturate((dist - falloffStart) * invFalloff);
-						float thickFade = saturate((dist - falloffEnd) / max(aoRadius * (0.25 + aoThickness * 1.75), 0.05));
-						float blended = lerp(hCos, lowCos0, saturate(w * (0.55 + 0.45 * aoThickness) + thickFade));
+						float thickFade = saturate((dist - falloffEnd) / max(aoRadius * (0.25 + aoThickness * 1.25), 0.05));
+						float atten = saturate(w * w * (0.75 + 0.25 * aoThickness) + thickFade);
+						float blended = lerp(hCos, lowCos0, atten);
 						maxCosNeg = max(maxCosNeg, blended);
 					}
 				}
@@ -398,9 +401,10 @@ void cs_temporal(uint3 tid : SV_DispatchThreadID)
 		return;
 	}
 
-	// Disocclusion test via linear depth consistency
+	// Disocclusion test via REPROJECTED previous-frame linear depth (accurate even while driving fast!)
+	float prevExpectedZ = LinearizeDepth(prevClip.z / prevClip.w);
 	float prevZ = t_prevLinDepth.SampleLevel(s_pointClamp, prevUV, 0);
-	float relDiff = abs(prevZ - curZ) / max(curZ, 0.25);
+	float relDiff = abs(prevZ - prevExpectedZ) / max(prevExpectedZ, 0.25);
 	if (relDiff > 0.04) {
 		u_tempOut[tid.xy] = curAO;
 		return;

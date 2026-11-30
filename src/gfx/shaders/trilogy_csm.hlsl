@@ -14,9 +14,13 @@ struct CsmWorldMat {
 
 StructuredBuffer<CsmWorldMat> g_csmWorlds : register(t0);
 
+// Must match FfpVsIn prefix (v0..v4) because RenderCsmShadowMaps binds FFP InputLayouts!
 struct CsmVsIn {
-	float4 pos  : POSITION0;
-	float4 tex0 : TEXCOORD0;
+	float4 pos    : POSITION0;
+	float3 normal : NORMAL0;
+	float4 color0 : COLOR0;
+	float4 color1 : COLOR1;
+	float4 tex0   : TEXCOORD0;
 };
 
 struct CsmVsOut {

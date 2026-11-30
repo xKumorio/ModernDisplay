@@ -45,6 +45,7 @@ const BYTE *const *g_modelInfoPtrs = nullptr;
 BYTE              *g_trampoline = nullptr;
 BYTE              *g_atomicTrampoline = nullptr;
 BYTE              *g_vehTrampoline = nullptr;
+BYTE              *g_waterTrampoline = nullptr;
 
 // Active main-thread per-frame culling state (touched strictly on the GTA main thread).
 const HiZPyramid *g_activePyr       = nullptr;
@@ -67,6 +68,7 @@ bool              g_hookInstalled   = false;
 bool              g_atomicHooked    = false;
 bool              g_fxHooked        = false;
 bool              g_vehHooked       = false;
+bool              g_waterHooked     = false;
 bool              g_loggedActive    = false;
 
 // Counters (main thread writes, UI/profiler reads).
@@ -106,6 +108,9 @@ FxFrustumIsCollision_t g_origFxIsCollision = nullptr;
 
 typedef void(__thiscall *VehicleRender_t)(void *veh);
 VehicleRender_t g_origVehicleRender = nullptr;
+
+typedef void(__cdecl *RenderWater_t)();
+RenderWater_t g_origRenderWater = nullptr;
 
 static bool IsGtaSaUs10()
 {
@@ -839,6 +844,14 @@ static void __fastcall hkVehicleRender(void *veh, void * /*edx*/)
 	d11::SetD11EntityMaterialTag(prevTag);
 }
 
+static void __cdecl hkRenderWater()
+{
+	const uint8_t prevTag = d11::GetD11EntityMaterialTag();
+	d11::SetD11EntityMaterialTag(3u);
+	if (g_origRenderWater) g_origRenderWater();
+	d11::SetD11EntityMaterialTag(prevTag);
+}
+
 static uint8_t ReadEntityMatTagSafe(const void *entity)
 {
 	if (!entity) return 0u;
@@ -971,8 +984,13 @@ void HiZInstallHook()
 		g_vehHooked = InstallHook5Byte(0x006D0E20, kExpectVehRender, (void *)hkVehicleRender,
 		                               reinterpret_cast<void **>(&g_origVehicleRender), &g_vehTrampoline,
 		                               "CVehicle::Render");
-		Log("HiZ: miPtrs=%p, atomicCull=%d, fxCull=%d, vehTag=%d", (const void *)g_modelInfoPtrs,
-		    g_atomicHooked ? 1 : 0, g_fxHooked ? 1 : 0, g_vehHooked ? 1 : 0);
+		// Hook CWaterLevel::RenderWater (0x6EF650: `sub esp, 5Ch; push ebx; push ebp`, 5 bytes) for pixel-exact water tagging (matTag=3)
+		static const BYTE kExpectWaterRender[5] = { 0x83, 0xEC, 0x5C, 0x53, 0x55 };
+		g_waterHooked = InstallHook5Byte(0x006EF650, kExpectWaterRender, (void *)hkRenderWater,
+		                                 reinterpret_cast<void **>(&g_origRenderWater), &g_waterTrampoline,
+		                                 "CWaterLevel::RenderWater");
+		Log("HiZ: miPtrs=%p, atomicCull=%d, fxCull=%d, vehTag=%d, waterTag=%d", (const void *)g_modelInfoPtrs,
+		    g_atomicHooked ? 1 : 0, g_fxHooked ? 1 : 0, g_vehHooked ? 1 : 0, g_waterHooked ? 1 : 0);
 	}
 }
 
