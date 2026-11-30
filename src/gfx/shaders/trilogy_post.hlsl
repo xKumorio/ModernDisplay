@@ -108,6 +108,7 @@ void cs_taa(uint3 dtid : SV_DispatchThreadID)
 	}
 
 	// Closest-depth dilation in 3x3 neighborhood (keeps moving foreground edges razor-sharp)
+	bool isEdgeAntiShimmer = (jitterParams.w > 1.5f);
 	int2 maxP = int2(w - 1, h - 1);
 	float bestHwD = 1.0f;
 	int2 bestP = pix;
@@ -129,9 +130,22 @@ void cs_taa(uint3 dtid : SV_DispatchThreadID)
 	m1 /= 9.0f;
 	m2 /= 9.0f;
 	float3 sigma = sqrt(max(m2 - m1 * m1, 0.0f));
-	// Variance clipping gamma = 1.15 (tight enough to kill ghosting on moving cars/peds, wide enough for smooth wires)
-	float3 boxMin = m1 - sigma * 1.15f;
-	float3 boxMax = m1 + sigma * 1.15f;
+	// Zero-Jitter Edge-Selective Anti-Shimmer on top of 4x MSAA:
+	// Smooth interiors & sky return curRaw untouched (0.00% static texture blur!),
+	// while high-contrast thin edges (wires, fences, distant chrome) get tight temporal stabilization!
+	bool isSky = (bestHwD >= 0.99985f);
+	float edgeAmt = 1.0f;
+	if (isEdgeAntiShimmer) {
+		if (isSky || sigma.x < 0.032f) {
+			g_outTex[pix] = float4(curRaw, 1.0f);
+			return;
+		}
+		edgeAmt = smoothstep(0.032f, 0.140f, sigma.x);
+	}
+	// Variance clipping gamma: tighter (0.88) in edge anti-shimmer mode for 0% ghosting, 1.15 in full TAA
+	float gamma = isEdgeAntiShimmer ? 0.88f : 1.15f;
+	float3 boxMin = m1 - sigma * gamma;
+	float3 boxMax = m1 + sigma * gamma;
 
 	// Reproject using closest foreground depth's VELOCITY applied to current pixel uv (ZERO static silhouette smear!)
 	float2 bestUv = (float2(bestP) + 0.5f) * sizeInv.zw;
@@ -158,12 +172,17 @@ void cs_taa(uint3 dtid : SV_DispatchThreadID)
 	float speed = length(velPx);
 	float prevExpectedZ = LinearizeHwDepth(prevClip.z / prevClip.w);
 	float prevZ = g_prevDepth.SampleLevel(g_smpPoint, prevBestUv, 0);
-	bool  isSky = (bestHwD >= 0.99985f);
 	float zDiff = isSky ? 0.0f : saturate(abs(prevExpectedZ - prevZ) / max(prevExpectedZ * 0.08f, 0.35f));
 
-	float baseW = clamp(taaParams.x, 0.14f, 0.35f);
-	float alpha = saturate(baseW + saturate(speed * 0.09f) * 0.65f + zDiff * 0.65f);
-	if (isSky) alpha = max(baseW, 0.20f);
+	float alpha;
+	if (isEdgeAntiShimmer) {
+		float edgeAlpha = saturate(0.46f + saturate(speed * 0.12f) * 0.48f + zDiff * 0.54f);
+		alpha = lerp(1.0f, edgeAlpha, edgeAmt);
+	} else {
+		float baseW = clamp(taaParams.x, 0.14f, 0.35f);
+		alpha = saturate(baseW + saturate(speed * 0.09f) * 0.65f + zDiff * 0.65f);
+		if (isSky) alpha = max(baseW, 0.20f);
+	}
 
 	float3 blendedYcc = lerp(histClamped, curYcc, alpha);
 	float3 outRgb = ToneExpand(YCoCgToRgb(blendedYcc));
@@ -310,8 +329,9 @@ void cs_tonemap(uint3 dtid : SV_DispatchThreadID)
 		return;
 	}
 
-	// Strictly gate RCAS sharpen by TAA enabled (NEVER sharpen raw MSAA edges — causes shimmer!)
-	float sharpen = (jitterParams.w > 0.5f) ? taaParams.y : 0.0f;
+	// Strictly gate RCAS sharpen by full jittered TAA (NEVER sharpen raw MSAA edges — causes shimmer!)
+	bool isFullTaa = (jitterParams.w > 0.5f && jitterParams.w < 1.5f);
+	float sharpen = isFullTaa ? taaParams.y : 0.0f;
 	if (sharpen > 0.005f) {
 		int2 maxP = int2(w - 1, h - 1);
 		float3 cN = g_srcTex.Load(int3(clamp(pix + int2( 0, -1), 0, maxP), 0)).rgb;
@@ -353,8 +373,8 @@ void cs_tonemap(uint3 dtid : SV_DispatchThreadID)
 	// Linear -> sRGB
 	float3 srgb = pow(max(col, 0.0f), 1.0f / 2.2f);
 
-	// Static dither when TAA=0 (eliminates 1-LSB temporal buzz on dark surfaces!)
-	float dFrame = (jitterParams.w > 0.5f) ? taaParams.z : 0.0f;
+	// Static dither when full jittered TAA is off (eliminates 1-LSB temporal buzz on dark surfaces!)
+	float dFrame = isFullTaa ? taaParams.z : 0.0f;
 	float r1 = frac(52.9829189f * frac(dot(float2(pix) + float2(dFrame * 5.588238f, 0.0f), float2(0.06711056f, 0.00583715f))));
 	float r2 = frac(52.9829189f * frac(dot(float2(pix) + float2(0.0f, dFrame * 3.141593f), float2(0.06711056f, 0.00583715f))));
 	float dither = (r1 + r2 - 1.0f) * (0.75f / 255.0f);
@@ -379,8 +399,9 @@ float4 ps_edge_aa(FullscreenIn inp) : SV_TARGET0
 {
 	float2 uv = inp.uv;
 	float4 rgbyM = g_srcTex.SampleLevel(g_smpLinear, uv, 0);
-	if (whiteBal.w > 0.5f || jitterParams.w > 0.5f) {
-		// Bypass during AO debug or when TAA is already active
+	bool isFullTaa = (jitterParams.w > 0.5f && jitterParams.w < 1.5f);
+	if (whiteBal.w > 0.5f || isFullTaa) {
+		// Bypass during AO debug or when full jittered TAA is active
 		return float4(rgbyM.rgb, 1.0f);
 	}
 

@@ -417,13 +417,24 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float origLuma = Luma(colorLin);
 	float emissiveProtect = smoothstep(0.84f, 0.98f, max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b)));
 
-	// 1) 3-Cascade UE4 CSM Shadows + Smooth 3D-Projected Contact Shadows
+	// 1) 3-Cascade UE4 CSM Shadows + Smooth 3D-Projected Contact Shadows + Drifting UE4 Cloud Shadows
 	float csmVis = 1.0f;
 	[branch]
 	if (camPosW.w < 0.5f && shadowParams.x > 0.5f && matTag != 3u) {
 		csmVis = EvalCsmShadow(posW, N, viewZ, max(ndotlGeom, 0.05f), float2(pix), matTag);
 		if (shadowParams.w > 0.5f && matTag != 2u) {
 			csmVis = min(csmVis, EvalContactShadow(posW, viewZ, sunDirW.xyz, float2(pix)));
+		}
+		// Subtle drifting California cumulus cloud shadows across sunny daytime roads & facades
+		if (cloudLower.w > 0.5f && lightMeta.w < 0.55f && weatherParams.x < 0.45f && sunDirW.z > 0.14f) {
+			float cloudDens = clamp(cloudUpper.w, 0.28f, 0.90f);
+			float projT = (420.0f - posW.z) / max(sunDirW.z, 0.24f);
+			float2 cUv = (posW.xy + sunDirW.xy * projT) * 0.00145f + float2(depthTime.z * 0.0042f, depthTime.z * 0.0016f);
+			float cNoise = Fbm3(cUv);
+			float cSh = smoothstep(0.56f - cloudDens * 0.16f, 0.84f - cloudDens * 0.10f, cNoise);
+			float distFade = 1.0f - smoothstep(220.0f, 520.0f, distW);
+			float dayFade = (1.0f - smoothstep(0.25f, 0.55f, lightMeta.w)) * (1.0f - saturate(weatherParams.x * 2.2f));
+			csmVis *= lerp(1.0f, 0.74f, cSh * distFade * dayFade * 0.85f);
 		}
 	}
 

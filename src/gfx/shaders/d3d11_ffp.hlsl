@@ -93,6 +93,7 @@ static const uint kStateNormNorm   = 1u << 10;
 static const uint kStateLocalView  = 1u << 11;
 static const uint kStateFogEnable  = 1u << 12;
 static const uint kStateRangeFog   = 1u << 13;
+static const uint kStateWindSway   = 1u << 14;
 
 float4 SelectMatColor(uint src, float4 matCol, float4 vDiff, float4 vSpec, uint f)
 {
@@ -152,6 +153,22 @@ VsToPs EvalFfp3d(FfpVsIn inp, row_major float4x4 worldM, row_major float4x4 wvM,
 {
 	VsToPs o;
 	float4 posLocal = float4(inp.pos.xyz, 1.0f);
+	if (flags.x & kStateWindSway) {
+		float hFactor = smoothstep(0.45f, 5.2f, posLocal.z);
+		hFactor *= hFactor;
+		float wAmp = globalAmbient.w;
+		if (hFactor > 1e-4f && wAmp > 1e-4f) {
+			float tW = camPosWorld.w;
+			float phase = worldM._41 * 0.13f + worldM._42 * 0.17f;
+			float gust = 0.72f + 0.28f * sin(tW * 0.45f + phase * 0.35f);
+			float swayX = (sin(tW * 1.45f + phase + posLocal.z * 0.28f) +
+			               0.38f * sin(tW * 3.10f + phase * 1.9f + posLocal.x * 0.55f)) * (0.11f * wAmp * gust * hFactor);
+			float swayY = (cos(tW * 1.22f + phase * 1.3f + posLocal.z * 0.24f) +
+			               0.32f * cos(tW * 2.85f + phase * 2.1f + posLocal.y * 0.55f)) * (0.085f * wAmp * gust * hFactor);
+			posLocal.x += swayX;
+			posLocal.y += swayY;
+		}
+	}
 	float4 posW4 = mul(posLocal, worldM);
 	// Transform to camera-relative view space via double-precision CPU World*View first,
 	// then project with mProj. Pre-multiplying World*(View*Proj) in float32 causes 2-6mm

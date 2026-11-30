@@ -4469,6 +4469,8 @@ PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11
 	csmIn.frontEnd      = self->m_frontEndFrame;
 	csmIn.isMoonLight   = isNight;
 	csmIn.rain          = cam.rain;
+	csmIn.wind          = cam.wind;
+	csmIn.timeSec       = cam.timeSec;
 	csmIn.fogStart      = cam.fogStart;
 	csmIn.farZ          = cam.farZ;
 	csmIn.renderW       = self->m_pp.BackBufferWidth;
@@ -4606,6 +4608,7 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 		out.weatherInterp = safeF01(*(const float *)0x00C8130C);
 		out.rain          = safeF01(*(const float *)0x00C81324);
 		out.wetRoads      = safeF01(*(const float *)0x00C81308);
+		out.wind          = safeF01(*(const float *)0x00C812F0); // CWeather::Wind
 		out.heatHaze      = 0.0f; // 0x00C81314 is int16 CWeather::WeatherRegion, not a float
 		out.underWater    = safeF01(*(const float *)0x00C8132C);
 		out.waterLevel    = 0.0f;

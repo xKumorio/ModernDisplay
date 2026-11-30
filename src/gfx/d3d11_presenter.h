@@ -46,6 +46,7 @@ struct FrameCameraParams {
 	float weatherInterp = 0.0f;
 	float rain          = 0.0f;
 	float wetRoads      = 0.0f;
+	float wind          = 0.0f;
 	float heatHaze      = 0.0f;
 	float fogStart      = 10.0f;
 	float waterLevel    = 0.0f;

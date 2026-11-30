@@ -394,6 +394,8 @@ struct CsmCameraInput {
 	float sunDirWorld[3] = {};
 	float skyBot[3]      = {};
 	float rain           = 0.0f;
+	float wind           = 0.0f;
+	float timeSec        = 0.0f;
 	float fogStart       = 10.0f;
 	float farZ           = 1000.0f;
 	float planarGroundZ  = 0.0f;

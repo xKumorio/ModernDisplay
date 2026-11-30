@@ -181,6 +181,9 @@ struct alignas(16) TrilogySsrCBData {
 	float halfSizeInv[4];
 	float camPosW[4];
 	float skyReflCol[4];
+	float skyUpper[4];
+	float skyLower[4];
+	float sunDirRain[4];
 	float ssrParams[4];
 	float projInfo[4]; // projA, projB, nearZ, farZ
 	float mViewProj[16];
@@ -820,6 +823,9 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		scb.skyReflCol[0]  = wcb.skyReflCol[0]; scb.skyReflCol[1] = wcb.skyReflCol[1]; scb.skyReflCol[2] = wcb.skyReflCol[2];
 		// Freeze SSR IGN jitter when TAA=0 so half-res reflections NEVER boil!
 		scb.skyReflCol[3]  = (g_cfg.taaQuality > 0) ? (float)(m_frameIdx & 255u) : 0.0f;
+		scb.skyUpper[0]    = wcb.skyUpper[0]; scb.skyUpper[1] = wcb.skyUpper[1]; scb.skyUpper[2] = wcb.skyUpper[2]; scb.skyUpper[3] = nightClock;
+		scb.skyLower[0]    = wcb.skyLower[0]; scb.skyLower[1] = wcb.skyLower[1]; scb.skyLower[2] = wcb.skyLower[2]; scb.skyLower[3] = wcb.skyLower[3];
+		scb.sunDirRain[0]  = wcb.sunDirW[0];  scb.sunDirRain[1] = wcb.sunDirW[1]; scb.sunDirRain[2] = wcb.sunDirW[2]; scb.sunDirRain[3] = rainC;
 		scb.ssrParams[0]   = canSsrReproj ? 1.0f : 0.0f;
 		scb.ssrParams[1]   = cam.inInterior ? 1.0f : 0.0f;
 		scb.ssrParams[2]   = (g_cfg.rainRipples && !cam.sheltered && rainC > 0.04f) ? rainC : 0.0f;
@@ -859,19 +865,23 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		ctx->CSSetShaderResources(0, 6, nullSrvs);
 		m_ssrIdx = curSsr;
 
-		// 3C: Depth-aware bilateral composite of half-res SSR cleanly into m_hdrTex[0] (ping-pong!)
-		ID3D11ShaderResourceView *compSrvs[4] = { m_hdrSrv[1], m_ssrHistSrv[curSsr], nullptr, linDepthSrv };
+		// 3C: Depth-aware bilateral composite of half-res SSR + Horizon-Aware City Env Capture cleanly into m_hdrTex[0]
+		ID3D11ShaderResourceView *compSrvs[5] = {
+			m_hdrSrv[1], m_ssrHistSrv[curSsr], depthDirectSrv, linDepthSrv, matMaskSrv ? matMaskSrv : m_neutralMatSrv
+		};
 		ctx->CSSetShader(m_csSsrComposite, nullptr, 0);
-		ctx->CSSetShaderResources(0, 4, compSrvs);
+		ctx->CSSetShaderResources(0, 5, compSrvs);
 		ctx->CSSetUnorderedAccessViews(0, 1, &m_hdrUav[0], nullptr);
 		ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
 		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-		ctx->CSSetShaderResources(0, 4, nullSrvs);
+		ctx->CSSetShaderResources(0, 5, nullSrvs);
 		curHdrSrv = m_hdrSrv[0];
 	}
 
-	// ---- Pass 4: UE4 TAA (Linear HDR, optional — default is 4x MSAA + A2C + 16x AF) ----
-	const bool runTaa = (g_cfg.taaQuality > 0 && !g_cfg.aoDebug);
+	// ---- Pass 4: UE4 TAA (taaQuality > 0) OR Zero-Jitter Edge-Selective Anti-Shimmer on top of 4x MSAA ----
+	const bool runFullTaa = (g_cfg.taaQuality > 0 && !g_cfg.aoDebug);
+	const bool runEdgeAntiShimmer = (!runFullTaa && !g_cfg.aoDebug && hasInvVP);
+	const bool runTaa = (runFullTaa || runEdgeAntiShimmer);
 	const bool canTaaReproj = canReproj && m_taaWasEnabled;
 	m_taaWasEnabled = runTaa;
 	const bool runBloom = (g_cfg.bloomIntensity > 0.005f && !g_cfg.aoDebug);
@@ -882,7 +892,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	pcb.jitterParams[0] = execRes.jitterActive ? execRes.jitterX : 0.0f;
 	pcb.jitterParams[1] = execRes.jitterActive ? execRes.jitterY : 0.0f;
 	pcb.jitterParams[2] = canTaaReproj ? 1.0f : 0.0f;
-	pcb.jitterParams[3] = runTaa ? 1.0f : 0.0f;
+	pcb.jitterParams[3] = runFullTaa ? 1.0f : (runEdgeAntiShimmer ? 2.0f : 0.0f);
 	pcb.taaParams[0]    = 0.14f;
 	pcb.taaParams[1]    = g_cfg.taaSharpen;
 	pcb.taaParams[2]    = (float)(m_frameIdx & 255u);

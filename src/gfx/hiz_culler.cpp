@@ -856,9 +856,25 @@ static uint8_t ReadEntityMatTagSafe(const void *entity)
 {
 	if (!entity) return 0u;
 	__try {
-		const uint8_t etype = reinterpret_cast<const BYTE *>(entity)[0x36] & 7u;
-		if (etype == 2u) return 1u; // CVehicle
+		const BYTE *p = reinterpret_cast<const BYTE *>(entity);
+		const uint8_t etype = p[0x36] & 7u;
+		if (etype == 2u) return 1u; // CVehicle (glossy paint/chrome/glass filtered by FFP material in executor)
 		if (etype == 3u) return 2u; // CPed
+		// Exact GTA:SA CBaseModelInfo::m_flags (+0x12) special atomic sub-type bits (11..14):
+		//   1 = MI_ATOMIC_TREE, 2 = MI_ATOMIC_PALMTREE -> bit 2 (0x04) live GPU wind sway
+		//   4 = MI_ATOMIC_CODEGLASS, 5 = MI_ATOMIC_ARTISTGLASS -> tag 1 + bit 3 (0x08) glossy reflection
+		if (g_modelInfoPtrs) {
+			const uint16_t modelId = *reinterpret_cast<const uint16_t *>(p + 0x22);
+			if (modelId < 20000u) {
+				const BYTE *mi = g_modelInfoPtrs[modelId];
+				if (mi) {
+					const uint16_t miFlags = *reinterpret_cast<const uint16_t *>(mi + 0x12);
+					const uint16_t spec = (miFlags & 0x7800u) >> 11u;
+					if (spec == 1u || spec == 2u) return 4u;        // World + WindSway
+					if (spec == 4u || spec == 5u) return 1u | 8u;   // Building Glass (force glossy PBR/SSR)
+				}
+			}
+		}
 		return 0u;
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		return 0u;

@@ -259,6 +259,77 @@ float3 EvalRainMist(float distW, float rainAmt, float3 stormCol)
 	return stormCol * (depthRamp * rainAmt * dryMask * 0.14f);
 }
 
+float EvalLightContactShadow(float3 posW, float3 N, float3 L, float lightDist, float viewZ, float2 pix)
+{
+	if (viewZ > 36.0f || lightDist < 1.2f) return 1.0f;
+	float anim = (lightMeta.z > 0.5f) ? frac(depthTime.w * 0.6180339f) : 0.0f;
+	float jitter = IGN(pix + float2(11.3f, 27.7f) * anim);
+	float maxLen = min(lightDist * 0.55f, 1.45f);
+	float stepLen = maxLen * 0.25f;
+	float thickness = clamp(0.14f + viewZ * 0.014f, 0.14f, 0.52f);
+	float occ = 0.0f;
+	[unroll]
+	for (int s = 1; s <= 4; ++s) {
+		float t = ((float)s - 0.5f + (jitter - 0.5f) * 0.40f) * stepLen;
+		float3 spW = posW + N * 0.045f + L * t;
+		float4 clipP = mul(float4(spW, 1.0f), mViewProj);
+		if (clipP.w > 0.05f) {
+			float2 suv = float2(clipP.x / clipP.w * 0.5f + 0.5f, 0.5f - clipP.y / clipP.w * 0.5f);
+			if (all(suv >= 0.002f) && all(suv <= 0.998f)) {
+				float sampleZ = g_linDepth.SampleLevel(g_smpPoint, suv, 0);
+				float dz = clipP.w - sampleZ;
+				if (dz > 0.045f && dz < thickness) {
+					float hitW = smoothstep(0.045f, 0.11f, dz) * (1.0f - smoothstep(thickness * 0.65f, thickness, dz));
+					occ = max(occ, hitW * (1.0f - (float)s / 5.2f));
+				}
+			}
+		}
+	}
+	return 1.0f - occ * 0.66f * (1.0f - smoothstep(22.0f, 36.0f, viewZ));
+}
+
+float EvalLightVolumetric(float3 camP, float3 rayDir, float maxDist, float3 lPos, float lRad, float3 lDir, float lType, float volAtm)
+{
+	if (volAtm <= 0.01f) return 0.0f;
+	if (lType > 1.5f && lDir.z < -0.5f) {
+		// Streetlamp atmospheric downward mist cone + bulb halo
+		float3 coneCenter = lPos + float3(0.0f, 0.0f, -2.2f);
+		float tRaw = dot(coneCenter - camP, rayDir);
+		if (tRaw <= 0.6f || tRaw >= min(maxDist + 3.5f, 145.0f)) return 0.0f;
+		float tC = clamp(tRaw, 0.6f, min(maxDist, 145.0f));
+		float3 v = (camP + rayDir * tC) - lPos;
+		float r = length(v);
+		float maxR = max(lRad * 0.72f, 5.5f);
+		if (r >= maxR) return 0.0f;
+		float downMask = smoothstep(-0.10f, 0.72f, -v.z / max(r, 0.25f));
+		float radial = exp(-(r * r) / max(lRad * lRad * 0.085f, 3.2f));
+		float occFade = smoothstep(-2.0f, 2.5f, maxDist - tRaw);
+		float dFade = 1.0f - smoothstep(75.0f, 140.0f, tC);
+		return radial * (0.28f + 0.72f * downMask) * occFade * dFade * volAtm * 0.135f;
+	}
+	if (lType > 0.5f && lType < 1.5f) {
+		// Vehicle directional headlight volumetric beam in mist/rain/night
+		float3 sDir = normalize(lDir + float3(0.0f, 0.0f, 1e-5f));
+		float3 beamCenter = lPos + sDir * min(lRad * 0.34f, 6.5f);
+		float tRaw = dot(beamCenter - camP, rayDir);
+		if (tRaw <= 0.5f || tRaw >= min(maxDist + 4.0f, 110.0f)) return 0.0f;
+		float tC = clamp(tRaw, 0.5f, min(maxDist, 110.0f));
+		float t0 = clamp(tC - 1.8f, 0.5f, maxDist);
+		float t1 = clamp(tC + 1.8f, 0.5f, maxDist);
+		float3 v0 = (camP + rayDir * t0) - lPos;
+		float3 v1 = (camP + rayDir * t1) - lPos;
+		float d0 = length(v0);
+		float d1 = length(v1);
+		float b0 = smoothstep(0.58f, 0.94f, dot(v0 / max(d0, 0.1f), sDir)) * exp(-d0 * 0.16f) * smoothstep(0.30f, 1.3f, d0);
+		float b1 = smoothstep(0.58f, 0.94f, dot(v1 / max(d1, 0.1f), sDir)) * exp(-d1 * 0.16f) * smoothstep(0.30f, 1.3f, d1);
+		float phase = 0.65f + 0.55f * pow(saturate(dot(-rayDir, sDir)), 3.0f);
+		float occFade = smoothstep(-2.5f, 2.5f, maxDist - tRaw);
+		float dFade = 1.0f - smoothstep(60.0f, 105.0f, tC);
+		return 0.5f * (b0 + b1) * phase * occFade * dFade * volAtm * 0.19f;
+	}
+	return 0.0f;
+}
+
 float3 EvalSunLightShafts(float2 uv, int2 pix, float underW)
 {
 	float dryMask = 1.0f - saturate(underW * 2.0f);
@@ -330,12 +401,20 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		int nLights = (int)(lightMeta.x + 0.5f);
 		if (nLights > 0 && featureFlags2.y > 0.001f) {
 			float nightBoost = lerp(0.50f, 1.05f, lightMeta.w);
+			float volAtm = saturate(weatherParams.x * 0.75f + weatherParams.y * 0.36f + lightMeta.w * 0.30f + uplightCol.w * 0.55f) *
+			               (1.0f - saturate(underW * 2.0f));
 			float3 cAcc = float3(0.0f, 0.0f, 0.0f);
 			[loop]
 			for (int i = 0; i < nLights; ++i) {
-				if (lightDirType[i].w > 1.5f) continue; // CCorona lights already have native GTA:SA coronas + HDR bloom!
 				float3 lPos = lightPosRad[i].xyz;
+				float  lRad = max(lightPosRad[i].w, 1.0f);
 				float3 lCol = SrgbToLinear(lightColInt[i].rgb) * lightColInt[i].w;
+				float  lType = lightDirType[i].w;
+				if (volAtm > 0.01f) {
+					float vAmt = EvalLightVolumetric(camPosW.xyz, rayDir, 145.0f, lPos, lRad, lightDirType[i].xyz, lType, volAtm);
+					cAcc += lCol * vAmt;
+				}
+				if (lType > 1.5f) continue; // CCorona lights already have native GTA:SA coronas + HDR bloom!
 				float3 camToL = lPos - camPosW.xyz;
 				float tProj = dot(camToL, rayDir);
 				if (tProj > 1.5f && tProj < 160.0f) {
@@ -452,12 +531,15 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		}
 	}
 
-	// 3) Live GTA:SA CPointLights + CCoronas Streetlamps/Headlights/Taillights (real PBR light pools & wet-asphalt spec!)
+	// 3) Live GTA:SA CPointLights + CCoronas Streetlamps/Headlights/Taillights
+	// (real PBR light pools, wet-asphalt spec, volumetric mist cones & soft contact shadows!)
 	int nLights = (int)(lightMeta.x + 0.5f);
 	[branch]
 	if (nLights > 0 && featureFlags2.y > 0.001f) {
 		float nightBoost = lerp(0.55f, 1.18f, lightMeta.w);
 		float coronaBoost = lerp(0.20f, 1.38f, saturate(lightMeta.w * 1.15f + weatherParams.x * 0.55f));
+		float volAtm = saturate(weatherParams.x * 0.75f + weatherParams.y * 0.36f + lightMeta.w * 0.30f + uplightCol.w * 0.55f) *
+		               (1.0f - saturate(underW * 2.0f)) * ((camPosW.w < 0.5f) ? 1.0f : 0.25f);
 		float3 lAcc = float3(0.0f, 0.0f, 0.0f);
 		[loop]
 		for (int i = 0; i < nLights; ++i) {
@@ -485,11 +567,20 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 					att *= (0.28f + 0.72f * smoothstep(0.05f, 0.65f, downDot));
 				}
 				float ndl = saturate(dot(Nshade, L));
+				if (i < 4 && shadowParams.w > 0.5f && !isWater && ndl > 0.08f && att > 0.03f && d < lRad * 0.85f) {
+					att *= EvalLightContactShadow(posW, Nshade, L, d, viewZ, float2(pix));
+				}
 				float wetSpecBoost = isWater ? 0.90f : (lerp(0.45f, 1.15f, saturate(ssrMask * 1.4f)));
 				float spc = EvalGgxSpec(Nshade, V, L, surfRough) * wetSpecBoost;
 				float scale = isCoronaLight ? coronaBoost : nightBoost;
 				float diffW = isWater ? 0.22f : (isCoronaLight ? 0.42f : 0.55f);
 				lAcc += lCol * (colorLin * ndl * diffW + min(spc, 1.4f) * (isCoronaLight ? 0.52f : 1.0f)) * (att * fgCov * scale);
+			}
+
+			// Closed-form O(1) volumetric streetlamp mist halos & car headlight cones
+			if (volAtm > 0.01f) {
+				float vAmt = EvalLightVolumetric(camPosW.xyz, rayDir, distW, lPos, lRad, lightDirType[i].xyz, lType, volAtm);
+				lAcc += lCol * (vAmt * nightBoost);
 			}
 
 			// Subtle depth-occluded analytical corona ONLY for CPointLights (CCoronas already render natively + HDR bloom!)

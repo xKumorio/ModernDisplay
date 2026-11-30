@@ -7,6 +7,9 @@ cbuffer TrilogySsrCB : register(b0) {
 	float4 halfSizeInv;  // hw, hh, 1/hw, 1/hh
 	float4 camPosW;      // xyz = camPos, w = farZ
 	float4 skyReflCol;   // rgb = SkyReflectionColor, w = frameIdx
+	float4 skyUpper;     // rgb = SkyUpperColor, w = nightBlend
+	float4 skyLower;     // rgb = SkyLowerColor, w = cityGlow
+	float4 sunDirRain;   // xyz = sunDirW, w = rain
 	float4 ssrParams;    // x = hasPrevVP, y = inInterior, z = maxRoughness, w = timeSec
 	float4 projInfo;     // projA, projB, nearZ, farZ
 	row_major float4x4 mViewProj;
@@ -261,7 +264,36 @@ void cs_ssr_temporal(uint3 dtid : SV_DispatchThreadID)
 	g_outSsr[dtid.xy] = lerp(hist, cur, 0.28f);
 }
 
-// Pass 3: Depth-Aware Bilateral Upsample + Un-premultiply Temporal SSR + SkyReflectionColor fallback
+// Analytical Horizon-Aware UE4 Sky & City Skyline Reflection Capture (replaces flat sky fallback on SSR miss!)
+float3 EvalCityEnvCapture(float3 R)
+{
+	float rz = R.z;
+	float elev = saturate(rz);
+	float3 skyDome = lerp(skyLower.rgb, skyUpper.rgb, pow(elev, 0.72f));
+	skyDome = lerp(skyDome, skyReflCol.rgb, 0.32f);
+
+	// Subtle directional sun/moon reflection glow in clear skies
+	float dryF = 1.0f - saturate(sunDirRain.w * 0.85f);
+	float sunLobe = pow(saturate(dot(R, sunDirRain.xyz)), 10.0f) * smoothstep(-0.02f, 0.14f, rz) * dryF;
+	skyDome += lerp(skyLower.rgb, float3(1.0f, 0.90f, 0.76f), 0.65f) * (sunLobe * lerp(0.32f, 0.10f, skyUpper.w));
+
+	// Urban skyline horizon band: dark building silhouettes by day, warm sodium/neon city bounce by night!
+	float az = atan2(R.y, R.x);
+	float bldgHeight = 0.045f + 0.055f * saturate(0.5f + 0.5f * sin(az * 7.0f + 0.8f) * cos(az * 13.0f - 0.4f));
+	float skylineMask = smoothstep(-0.03f, 0.015f, rz) * (1.0f - smoothstep(bldgHeight * 0.55f, bldgHeight + 0.04f, rz));
+	float nightCity = saturate(skyUpper.w * 0.75f + skyLower.w * 0.65f);
+	float3 daySilhouette = lerp(skyLower.rgb * 0.34f, float3(0.08f, 0.09f, 0.11f), 0.55f);
+	float winSparkle = 0.55f + 0.45f * sin(az * 37.0f) * sin(az * 19.0f + 1.7f);
+	float3 nightCityCol = float3(0.52f, 0.33f, 0.18f) * (0.45f + 0.55f * winSparkle) * (0.45f + 0.55f * nightCity);
+	float3 horizonCol = lerp(daySilhouette, nightCityCol, nightCity);
+	skyDome = lerp(skyDome, horizonCol, skylineMask * 0.68f);
+
+	// Lower hemisphere urban ground bounce (prevents bright sky leaking underneath chrome fenders & overhangs!)
+	float3 groundCol = lerp(skyLower.rgb * 0.22f, float3(0.028f, 0.030f, 0.036f), saturate(-rz * 2.8f));
+	return lerp(groundCol, skyDome, smoothstep(-0.08f, 0.04f, rz));
+}
+
+// Pass 3: Depth-Aware Bilateral Upsample + Un-premultiply Temporal SSR + Horizon-Aware City Env Capture
 [numthreads(8, 8, 1)]
 void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 {
@@ -299,8 +331,22 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		}
 		float4 ssr = ssrSum / max(wSum, 1e-4f);
 		float conf = saturate(ssr.a);
-		float3 hitCol = (conf > 0.005f) ? (ssr.rgb / conf) : skyReflCol.rgb;
-		float3 envCol = (ssrParams.y < 0.5f) ? skyReflCol.rgb : (hdr.rgb * 0.6f);
+		float3 envCol = hdr.rgb * 0.6f;
+		if (ssrParams.y < 0.5f) {
+			if (conf < 0.99f) {
+				float hwD = g_hwDepth.Load(int3(dtid.xy, 0));
+				float3 posW = ReconstructWorldPos(uv, hwD);
+				float4 matEnc = g_matMask.Load(int3(dtid.xy, 0));
+				float3 encN = matEnc.rgb * 2.0f - 1.0f;
+				float3 N = (dot(encN, encN) > 0.15f) ? normalize(encN) : ReconstructNormalFromDepthUv(uv, posW);
+				float3 V = normalize(camPosW.xyz - posW);
+				if (dot(N, V) < -0.25f) N = -N;
+				envCol = EvalCityEnvCapture(reflect(-V, N));
+			} else {
+				envCol = skyReflCol.rgb;
+			}
+		}
+		float3 hitCol = (conf > 0.005f) ? (ssr.rgb / conf) : envCol;
 		float3 finalRefl = lerp(envCol, hitCol, conf);
 		float blend = saturate(mask * lerp(0.32f, 0.88f, conf));
 		hdr.rgb = lerp(hdr.rgb, finalRefl, blend);

@@ -1258,7 +1258,7 @@ ID3D11BlendState *D3D11Executor::ResolveBlendState()
 	                          m_curRtTex[0] == m_slotColorTex[m_execSlot];
 	const bool additiveBlend = blendEn && (dstB == D3DBLEND_ONE);
 	const bool isRhw = (m_vdecl && m_vdecl->IsRhw());
-	const bool isWaterDraw = (m_matTag == 3u);
+	const bool isWaterDraw = ((m_matTag & 3u) == 3u);
 	// Write smooth normals + matTag for opaque/A2C Z-writing 3D draws AND all CWaterLevel::RenderWater draws.
 	// Exclude RHW 2D overlays and non-water/non-A2C alpha-blended glass/decals so they never clobber background normals!
 	const bool useA2c = ShouldUseA2c();
@@ -1709,6 +1709,14 @@ void D3D11Executor::EnsureFfpFrameCbSlice()
 	cb.viewport[2] = (m_curVp.Width  > 0.5f) ? (1.0f / m_curVp.Width)  : 1.0f;
 	cb.viewport[3] = (m_curVp.Height > 0.5f) ? (1.0f / m_curVp.Height) : 1.0f;
 	UnpackD3DColor(m_rs[D3DRS_AMBIENT], cb.globalAmbient);
+	if (m_execCsmCam && !m_execFrontEnd && g_cfg.trilogyEnabled && g_cfg.weatherFx) {
+		float w = 0.22f + m_execCsmCam->wind * 0.72f;
+		if (w < 0.22f) w = 0.22f;
+		if (w > 1.0f) w = 1.0f;
+		cb.globalAmbient[3] = w;
+	} else {
+		cb.globalAmbient[3] = 0.0f;
+	}
 
 	const float fStart = DwordToFloat(m_rs[D3DRS_FOGSTART]);
 	const float fEnd   = DwordToFloat(m_rs[D3DRS_FOGEND]);
@@ -1718,12 +1726,12 @@ void D3D11Executor::EnsureFfpFrameCbSlice()
 	cb.fogParams[2] = fDens;
 	cb.fogParams[3] = (fabsf(fEnd - fStart) > 1e-5f) ? (1.0f / (fEnd - fStart)) : 0.0f;
 
-	// Camera world pos from view matrix (-R^T * t)
+	// Camera world pos from view matrix (-R^T * t); .w carries elapsed seconds for live GPU tree wind sway
 	const float *v = m_matView;
 	cb.camPosWorld[0] = -(v[0] * v[12] + v[1] * v[13] + v[2] * v[14]);
 	cb.camPosWorld[1] = -(v[4] * v[12] + v[5] * v[13] + v[6] * v[14]);
 	cb.camPosWorld[2] = -(v[8] * v[12] + v[9] * v[13] + v[10] * v[14]);
-	cb.camPosWorld[3] = 1.0f;
+	cb.camPosWorld[3] = m_execCsmCam ? m_execCsmCam->timeSec : 0.0f;
 
 	if (m_rs[D3DRS_LIGHTING]) {
 		uint32_t outIdx = 0;
@@ -1748,6 +1756,10 @@ void D3D11Executor::BuildFfpVsDrawCB(FfpVsDrawCBData &cb, bool isRhw)
 	DWORD fogMode = m_rs[D3DRS_FOGTABLEMODE] ? m_rs[D3DRS_FOGTABLEMODE] : m_rs[D3DRS_FOGVERTEXMODE];
 	if (m_rs[D3DRS_FOGENABLE])        f0 |= (1u << 12);
 	if (m_rs[D3DRS_RANGEFOGENABLE])   f0 |= (1u << 13);
+	if (!isRhw && !m_sawSnapshot && !m_worldIsIdentity && ((m_matTag & 4u) != 0u) &&
+	    !m_execFrontEnd && g_cfg.trilogyEnabled && g_cfg.weatherFx) {
+		f0 |= (1u << 14); // kStateWindSway (MI_ATOMIC_TREE / MI_ATOMIC_PALMTREE)
+	}
 
 	if (isRhw) {
 		memset(&cb, 0, sizeof(cb));
@@ -1871,12 +1883,14 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 	uint32_t f = alphaFunc | (boundMask << 16);
 	if (!m_sawSnapshot) {
 		// In GTA:SA, custom VS + FFP PS is exclusively skinned meshes (peds/actors, even when drawn inside CVehicle::Render).
-		// Inside CVehicle::Render (m_matTag == 1), CustomCarEnvMapPipeline sets SPECULARENABLE or Stage 1 EnvMap ONLY on
+		// Inside CVehicle::Render (baseTag == 1), CustomCarEnvMapPipeline sets SPECULARENABLE or Stage 1 EnvMap ONLY on
 		// glossy body paint/chrome/glass — leaving rubber tires, wheel wells & matte grilles as tag 0 (matte)!
-		uint8_t effTag = m_matTag;
+		// Building glass (MI_ATOMIC_CODEGLASS/ARTISTGLASS) sets bit 3 (0x08) to keep tag 1 glossy reflection.
+		const uint8_t baseTag = m_matTag & 3u;
+		uint8_t effTag = baseTag;
 		if (m_vs != nullptr) {
 			effTag = 2u;
-		} else if (m_matTag == 1u) {
+		} else if (baseTag == 1u && (m_matTag & 8u) == 0u) {
 			const bool isGlossyCar = (m_rs[D3DRS_SPECULARENABLE] != 0) ||
 			                         (m_tss[1][D3DTSS_COLOROP] > D3DTOP_DISABLE) ||
 			                         (m_rs[D3DRS_LIGHTING] != 0 && m_mat.Power > 1.0f);
@@ -4554,7 +4568,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 			const bool oldGloss = (m_mat.Power > 1.0f);
 			m_mat = reinterpret_cast<const PaySetMaterial *>(body)->mat;
 			m_dirtyFfpDraw = true;
-			if (m_matTag == 1u && (m_mat.Power > 1.0f) != oldGloss) m_dirtyFfpPs = true;
+			if ((m_matTag & 3u) == 1u && (m_matTag & 8u) == 0u && (m_mat.Power > 1.0f) != oldGloss) m_dirtyFfpPs = true;
 			break;
 		}
 		case CmdOp::SetLight: {
@@ -5136,6 +5150,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 		case CmdOp::SetMaterialTag: {
 			const auto &p = *reinterpret_cast<const PaySetMaterialTag *>(body);
 			if (m_matTag != p.tag) {
+				if ((m_matTag & 4u) != (p.tag & 4u)) m_dirtyFfpDraw = true;
 				m_matTag = p.tag;
 				m_dirtyFfpPs = true;
 			}
