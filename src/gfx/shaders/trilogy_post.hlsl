@@ -91,9 +91,8 @@ void cs_taa(uint3 dtid : SV_DispatchThreadID)
 	int2 pix = int2(dtid.xy);
 	float2 uv = (float2(pix) + 0.5f) * sizeInv.zw;
 
-	// Un-jitter current sample by exact 3D Halton subpixel offset from D3D11Executor
-	float2 unjitUv = clamp(uv - jitterParams.xy * sizeInv.zw, sizeInv.zw * 0.5f, 1.0f - sizeInv.zw * 0.5f);
-	float3 curRaw = g_srcTex.SampleLevel(g_smpLinear, unjitUv, 0).rgb;
+	// Exact pixel sample (ZERO bilinear blur!) + fast motion rejection so camera pans never smear
+	float3 curRaw = g_srcTex.Load(int3(pix, 0)).rgb;
 
 	if (jitterParams.w < 0.5f || jitterParams.z < 0.5f || whiteBal.w > 0.5f) {
 		g_outTex[pix] = float4(curRaw, 1.0f);
@@ -152,10 +151,9 @@ void cs_taa(uint3 dtid : SV_DispatchThreadID)
 	bool  isSky = (bestHwD >= 0.99985f);
 	float zDiff = isSky ? 0.0f : saturate(abs(curZ - prevZ) / max(curZ * 0.10f, 0.45f));
 
-	float baseW = clamp(taaParams.x, 0.05f, 0.25f);
-	float alpha = saturate(baseW + saturate(speed * 0.015f) * 0.14f + zDiff * 0.45f);
-	// Sky stabilizes cleanly with low flicker
-	if (isSky) alpha = max(baseW, 0.10f);
+	float baseW = clamp(taaParams.x, 0.14f, 0.35f);
+	float alpha = saturate(baseW + saturate(speed * 0.09f) * 0.65f + zDiff * 0.65f);
+	if (isSky) alpha = max(baseW, 0.20f);
 
 	float3 blendedYcc = lerp(histClamped, curYcc, alpha);
 	float3 outRgb = ToneExpand(YCoCgToRgb(blendedYcc));
@@ -314,9 +312,9 @@ float4 ps_tonemap(FullscreenIn inp) : SV_TARGET0
 		return float4(saturate(hdr), 1.0f);
 	}
 
-	// Subtle contrast-adaptive post-TAA sharpen (UE4 r.Tonemapper.Sharpen — zero ringing/halos!)
+	// Subtle contrast-adaptive RCAS crispness sharpen (active with 4x MSAA & TAA — razor-sharp textures, 0 ringing!)
 	float sharpen = taaParams.y;
-	if (sharpen > 0.005f && jitterParams.w > 0.5f) {
+	if (sharpen > 0.005f) {
 		float2 d = sizeInv.zw;
 		float3 cN = g_srcTex.SampleLevel(g_smpPoint, uv + float2( 0,   -d.y), 0).rgb;
 		float3 cS = g_srcTex.SampleLevel(g_smpPoint, uv + float2( 0,    d.y), 0).rgb;
@@ -324,12 +322,11 @@ float4 ps_tonemap(FullscreenIn inp) : SV_TARGET0
 		float3 cE = g_srcTex.SampleLevel(g_smpPoint, uv + float2( d.x,  0),   0).rgb;
 		float3 mn = min(hdr, min(min(cN, cS), min(cW, cE)));
 		float3 mx = max(hdr, max(max(cN, cS), max(cW, cE)));
-		// RCAS bounded anti-ringing weight
 		float3 blur = (cN + cS + cW + cE) * 0.25f;
 		float3 diff = hdr - blur;
 		float  maxDiff = max(mx.r - mn.r, max(mx.g - mn.g, mx.b - mn.b));
-		float  edgeLimit = saturate(1.0f - maxDiff * 0.85f);
-		hdr = clamp(hdr + diff * (sharpen * 0.55f * edgeLimit), mn * 0.92f, mx * 1.08f);
+		float  edgeLimit = saturate(1.0f - maxDiff * 0.75f);
+		hdr = clamp(hdr + diff * (sharpen * 0.70f * edgeLimit), mn * 0.90f, mx * 1.10f);
 	}
 
 	// Add 5-mip Gaussian HDR Bloom (only bright HDR peaks!)

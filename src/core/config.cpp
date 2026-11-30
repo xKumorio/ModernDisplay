@@ -170,9 +170,13 @@ void ConfigSave()
 			"trilogy=%d\n"
 			"; VGD 2024 Classic Lighting (23 weathers x 24h): 0 = off, 1 = on\n"
 			"classic_lighting=%d\n"
-			"; UE4 Temporal Anti-Aliasing (3D Halton jitter, 0%% HUD blur): 0 = off, 1 = on\n"
+			"; Hardware 3D MSAA + Alpha-to-Coverage (0/1 = off, 2 = 2x, 4 = 4x; razor-sharp, 0%% blur!)\n"
+			"msaa=%d\n"
+			"; Anisotropic Filtering on 3D textures (1..16; eliminates blurry roads)\n"
+			"aniso=%d\n"
+			"; Optional UE4 TAA (0 = off [recommended with 4x MSAA], 1 = on)\n"
 			"taa=%d\n"
-			"; Subtle post-TAA sharpen (0.00..1.00)\n"
+			"; Subtle crispness sharpen (0.00..1.00)\n"
 			"taa_sharpen=%.2f\n"
 			"; Analytical UE4 ACES Filmic Tonemapper + 6250K White Balance: 0 = off, 1 = on\n"
 			"tonemap=%d\n"
@@ -240,6 +244,8 @@ void ConfigSave()
 			g_cfg.bgFpsLimit,
 			g_cfg.trilogyEnabled ? 1 : 0,
 			g_cfg.classicLighting ? 1 : 0,
+			g_cfg.msaaSamples,
+			g_cfg.anisoLevel,
 			g_cfg.taaQuality,
 			g_cfg.taaSharpen,
 			g_cfg.tonemapEnabled ? 1 : 0,
@@ -321,9 +327,13 @@ void ConfigSave()
 			"trilogy=%d\n"
 			"; VGD 2024 Classic Lighting (все 23 погоды x 24ч): 0 = выкл, 1 = вкл\n"
 			"classic_lighting=%d\n"
-			"; Сглаживание UE4 TAA (3D Halton-джиттер, 0 лесенок, 0 мыла на шрифтах): 0 = выкл, 1 = вкл\n"
+			"; Аппаратное 3D-сглаживание MSAA + A2C (0 = выкл, 2 = 2x, 4 = 4x; бритвенная чёткость, 0%% мыла!)\n"
+			"msaa=%d\n"
+			"; Анизотропная фильтрация 3D-текстур (1..16; убирает мыло на дорогах и стенах!)\n"
+			"aniso=%d\n"
+			"; Опциональный UE4 TAA (0 = выкл [рекомендуется с 4x MSAA], 1 = вкл)\n"
 			"taa=%d\n"
-			"; Лёгкая резкость после TAA (0.00..1.00)\n"
+			"; Лёгкая контрастная резкость (0.00..1.00)\n"
 			"taa_sharpen=%.2f\n"
 			"; Аналитический UE4 ACES Filmic Tonemapper + баланс белого 6250K: 0 = выкл, 1 = вкл\n"
 			"tonemap=%d\n"
@@ -391,6 +401,8 @@ void ConfigSave()
 			g_cfg.bgFpsLimit,
 			g_cfg.trilogyEnabled ? 1 : 0,
 			g_cfg.classicLighting ? 1 : 0,
+			g_cfg.msaaSamples,
+			g_cfg.anisoLevel,
 			g_cfg.taaQuality,
 			g_cfg.taaSharpen,
 			g_cfg.tonemapEnabled ? 1 : 0,
@@ -520,6 +532,14 @@ void ConfigLoad()
 			g_cfg.trilogyEnabled = parseBool(val);
 		} else if (_stricmp(key, "classic_lighting") == 0) {
 			g_cfg.classicLighting = parseBool(val);
+		} else if (_stricmp(key, "msaa") == 0) {
+			int n = atoi(val);
+			if (n >= 4) g_cfg.msaaSamples = 4;
+			else if (n >= 2) g_cfg.msaaSamples = 2;
+			else g_cfg.msaaSamples = 0;
+		} else if (_stricmp(key, "aniso") == 0) {
+			int n = atoi(val);
+			g_cfg.anisoLevel = (n <= 1) ? 1 : (n > 16 ? 16 : n);
 		} else if (_stricmp(key, "taa") == 0) {
 			g_cfg.taaQuality = parseBool(val) ? 1 : 0;
 		} else if (_stricmp(key, "taa_sharpen") == 0) {

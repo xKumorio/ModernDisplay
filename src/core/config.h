@@ -43,8 +43,10 @@ struct DisplayConfig {
 	// [Graphics] Trilogy Graphics Pipeline (3D-only, live 250ms INI hot-reload, 0% HUD impact)
 	bool          trilogyEnabled      = true;  // master toggle: 0 = pure vanilla D3D11, 1 = Trilogy ON
 	bool          classicLighting     = true;  // 1 = VGD 2024 Classic Lighting (23 weathers x 24h)
-	int           taaQuality          = 1;     // 0 = off, 1 = UE4 TAA (4-sample Halton 3D jitter)
-	float         taaSharpen          = 0.25f; // 0.0..1.0 subtle post-TAA sharpen
+	int           msaaSamples         = 4;     // 0/1 = off, 2 = 2x MSAA, 4 = 4x Hardware MSAA + A2C (razor-sharp, 0 blur!)
+	int           anisoLevel          = 16;    // 1..16x Anisotropic Filtering on 3D textures (eliminates blurry roads!)
+	int           taaQuality          = 0;     // 0 = off (use 4x MSAA for 0 blur!), 1 = optional UE4 TAA
+	float         taaSharpen          = 0.30f; // 0.0..1.0 subtle crispness sharpen
 	bool          tonemapEnabled      = true;  // UE4 ACES Filmic Tonemapper + 6250K White Balance
 	float         exposure            = 1.00f; // 0.5..1.5 predictable fixed exposure (no overexposure)
 	float         saturation          = 1.05f; // 0.5..1.5 color saturation

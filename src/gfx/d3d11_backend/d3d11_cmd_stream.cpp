@@ -19,6 +19,7 @@
 #include "util_clear_ps_bc.h"
 #include "trilogy_csm_inst_vs_bc.h"
 #include "trilogy_csm_cutout_ps_bc.h"
+#include "trilogy_msaa_resolve_ps_bc.h"
 
 #include <algorithm>
 #include <intrin.h>
@@ -607,6 +608,17 @@ bool D3D11Executor::Init(ID3D11Device *dev)
 		D3D11_DEPTH_STENCIL_DESC dsd = {};
 		dsd.DepthEnable = FALSE;
 		dev->CreateDepthStencilState(&dsd, &m_utilDsOff);
+	}
+
+	// Hardware MSAA closest-foreground Depth + MatMask/Normal resolve pipeline
+	{
+		dev->CreatePixelShader(kTrilogyMsaaResolvePS, sizeof(kTrilogyMsaaResolvePS), nullptr, &m_msaaResolvePS);
+		makeDynCB(sizeof(MsaaResolveCBData), m_msaaResolveCB);
+		D3D11_DEPTH_STENCIL_DESC rds = {};
+		rds.DepthEnable = TRUE;
+		rds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+		rds.DepthFunc = D3D11_COMPARISON_ALWAYS;
+		dev->CreateDepthStencilState(&rds, &m_msaaResolveDs);
 	}
 
 	// 3-Cascade UE4-style CSM shadow map resources (depth-only + alpha-cutout foliage + skinned peds)
@@ -1430,6 +1442,18 @@ ID3D11SamplerState *D3D11Executor::ResolveSampler(UINT s)
 	DWORD mipF = m_ss[s][D3DSAMP_MIPFILTER];
 	DWORD af   = m_ss[s][D3DSAMP_MAXANISOTROPY];
 	float lodBias = DwordToFloat(m_ss[s][D3DSAMP_MIPMAPLODBIAS]);
+
+	// Upgrade 3D world samplers to crisp 16x Anisotropic Filtering (eliminates blurry GTA:SA roads & walls!)
+	// Never touch 2D UI / SA-MP chat / fonts (after Snapshot3D or RHW draws).
+	const bool is3dWorld = !m_sawSnapshot && (!m_vdecl || !m_vdecl->IsRhw());
+	if (is3dWorld && g_cfg.trilogyEnabled && g_cfg.anisoLevel > 1 &&
+	    minF >= D3DTEXF_LINEAR && magF >= D3DTEXF_LINEAR) {
+		minF = D3DTEXF_ANISOTROPIC;
+		magF = D3DTEXF_ANISOTROPIC;
+		if (mipF == D3DTEXF_NONE) mipF = D3DTEXF_LINEAR;
+		if ((int)af < g_cfg.anisoLevel) af = (DWORD)g_cfg.anisoLevel;
+		if (lodBias > -0.20f) lodBias = -0.20f;
+	}
 
 	const bool isAniso = (minF == D3DTEXF_ANISOTROPIC || magF == D3DTEXF_ANISOTROPIC) && af > 1;
 	const UINT maxAniso = isAniso ? ((af > 16) ? 16u : (UINT)af) : 1u;

@@ -127,6 +127,47 @@ float3 ReconstructNormalFromDepth(int2 pix, float3 posW)
 	return n;
 }
 
+// Procedural Screen-Space PBR Detail Normal derived from the game's own texture luminance gradient.
+// Depth-gated so object silhouettes never create false bumps; adds crisp micro-relief to asphalt, brick, stone & wood!
+float3 ApplyDetailBump(int2 pix, float3 baseN, float3 posW, float viewZ, float strength)
+{
+	if (viewZ > 26.0f || strength <= 0.001f) return baseN;
+	int2 maxP = int2(sizeInv.xy) - 1;
+	int2 pL = clamp(pix + int2(-1, 0), 0, maxP);
+	int2 pR = clamp(pix + int2( 1, 0), 0, maxP);
+	int2 pU = clamp(pix + int2( 0,-1), 0, maxP);
+	int2 pD = clamp(pix + int2( 0, 1), 0, maxP);
+
+	float dC = g_linDepth.Load(int3(pix, 0));
+	float zThr = max(dC * 0.025f, 0.12f);
+	float wX = (abs(g_linDepth.Load(int3(pR, 0)) - dC) < zThr && abs(g_linDepth.Load(int3(pL, 0)) - dC) < zThr) ? 1.0f : 0.0f;
+	float wY = (abs(g_linDepth.Load(int3(pD, 0)) - dC) < zThr && abs(g_linDepth.Load(int3(pU, 0)) - dC) < zThr) ? 1.0f : 0.0f;
+	if (wX + wY < 0.5f) return baseN;
+
+	float lL = Luma(g_colorTex.Load(int3(pL, 0)).rgb);
+	float lR = Luma(g_colorTex.Load(int3(pR, 0)).rgb);
+	float lU = Luma(g_colorTex.Load(int3(pU, 0)).rgb);
+	float lD = Luma(g_colorTex.Load(int3(pD, 0)).rgb);
+
+	float gx = clamp((lR - lL) * wX, -0.16f, 0.16f);
+	float gy = clamp((lD - lU) * wY, -0.16f, 0.16f);
+
+	// Construct tangent basis aligned with screen-space world derivatives
+	float3 posR = ReconstructWorldPos((float2(pR) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR, 0)));
+	float3 posD = ReconstructWorldPos((float2(pD) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD, 0)));
+	float3 tX = posR - posW;
+	float3 tY = posD - posW;
+	float lx = dot(tX, tX);
+	float ly = dot(tY, tY);
+	if (lx < 1e-8f || ly < 1e-8f) return baseN;
+	tX *= rsqrt(lx);
+	tY *= rsqrt(ly);
+
+	float distFade = 1.0f - smoothstep(6.0f, 24.0f, viewZ);
+	float3 bumped = baseN - (tX * gx + tY * gy) * (strength * distFade);
+	return normalize(bumped);
+}
+
 float3 GtaoMultiBounce(float vis, float3 albedo)
 {
 	float3 a =  2.0404f * albedo - 0.3324f;
@@ -242,14 +283,15 @@ float EvalGgxSpec(float3 N, float3 V, float3 L, float rough)
 float3 EvalTrilogySky(float3 viewDir, float3 origSkyLin)
 {
 	float elev = saturate(viewDir.z);
-	float3 gradSky = lerp(skyUpper.rgb, skyLower.rgb, pow(1.0f - elev, 2.8f));
-	float3 sky = lerp(origSkyLin, gradSky, (skyReflCol.w > 0.5f) ? 0.72f : 0.45f);
+	// Rich UE4 Trilogy sky gradient: deep California zenith fading into luminous atmospheric horizon
+	float3 gradSky = lerp(skyUpper.rgb, skyLower.rgb, pow(1.0f - elev, 2.35f));
+	float3 sky = lerp(origSkyLin, gradSky, (skyReflCol.w > 0.5f) ? 0.84f : 0.55f);
 
 	// Night city horizon glow (Trilogy CityGlowAmount)
 	float cityGlow = skyLower.w * skylightCol.w;
 	if (cityGlow > 0.005f) {
-		float glowBand = pow(1.0f - elev, 5.5f) * smoothstep(-0.08f, 0.04f, viewDir.z);
-		sky += float3(1.0f, 0.62f, 0.34f) * (cityGlow * glowBand * 0.28f);
+		float glowBand = pow(1.0f - elev, 5.0f) * smoothstep(-0.08f, 0.04f, viewDir.z);
+		sky += float3(1.0f, 0.62f, 0.34f) * (cityGlow * glowBand * 0.34f);
 	}
 
 	// Stars at night
@@ -259,36 +301,42 @@ float3 EvalTrilogySky(float3 viewDir, float3 origSkyLin)
 		float2 cell = floor(starGrid);
 		float2 f = frac(starGrid) - 0.5f;
 		float rnd = Hash21(cell);
-		if (rnd > 0.986f) {
+		if (rnd > 0.985f) {
 			float twinkle = 0.65f + 0.35f * sin(depthTime.z * (2.5f + rnd * 5.0f) + rnd * 62.8f);
-			sky += float3(0.88f, 0.93f, 1.0f) * (smoothstep(0.18f, 0.01f, length(f)) * twinkle * starsVis * 1.15f);
+			sky += float3(0.88f, 0.93f, 1.0f) * (smoothstep(0.18f, 0.01f, length(f)) * twinkle * starsVis * 1.25f);
 		}
 	}
 
 	// Sun or Moon disc + Mie scattering aureole
 	float vDotS = dot(viewDir, sunDirW.xyz);
 	if (sunDirW.w < 0.5f) {
-		float sunAmt = max(sunColor.w, 0.15f) * (1.0f - saturate(weatherParams.x * 0.85f));
-		float mie = pow(saturate(vDotS), 8.0f) * 0.22f + pow(saturate(vDotS), 96.0f) * 0.65f + smoothstep(0.99935f, 0.99975f, vDotS) * 3.8f;
+		float sunAmt = max(sunColor.w, 0.20f) * (1.0f - saturate(weatherParams.x * 0.85f));
+		float mie = pow(saturate(vDotS), 6.0f) * 0.28f + pow(saturate(vDotS), 64.0f) * 0.72f + smoothstep(0.99930f, 0.99972f, vDotS) * 4.2f;
 		sky += sunColor.rgb * (mie * sunAmt * smoothstep(-0.04f, 0.08f, viewDir.z));
 	} else {
-		float moon = pow(saturate(vDotS), 28.0f) * 0.16f + smoothstep(0.99945f, 0.99978f, vDotS) * 1.85f;
+		float moon = pow(saturate(vDotS), 24.0f) * 0.20f + smoothstep(0.99945f, 0.99978f, vDotS) * 2.1f;
 		sky += sunColor.rgb * (moon * (1.0f - saturate(weatherParams.x * 0.9f)) * smoothstep(0.0f, 0.08f, viewDir.z));
 	}
 
-	// 2-Layer VGD Classic Clouds
-	if (cloudLower.w > 0.5f && viewDir.z > 0.015f) {
-		float cloudDens = clamp(cloudUpper.w, 0.08f, 0.95f);
-		float2 domeUv = viewDir.xy / (viewDir.z + 0.18f);
+	// Expressive 2-Layer VGD Volumetric-Style Clouds (sunlit warm crests + shaded cool bellies!)
+	if (cloudLower.w > 0.5f && viewDir.z > 0.012f) {
+		float cloudDens = clamp(cloudUpper.w, 0.18f, 0.95f);
+		float2 domeUv = viewDir.xy / (viewDir.z + 0.16f);
 		float t = depthTime.z * 0.0045f;
-		float n1 = Fbm3(domeUv * 1.15f + float2(t * 0.7f, t * 0.25f));
-		float n2 = Fbm3(domeUv * 2.15f - float2(t * 1.1f, -t * 0.45f) + float2(7.3f, 2.1f));
-		float cCov = saturate((lerp(n1, n2, 0.55f) - (0.62f - cloudDens * 0.42f)) * 2.8f);
-		cCov *= smoothstep(0.015f, 0.22f, viewDir.z) * saturate(cloudDens * 1.65f);
-		float hg = pow(saturate(vDotS), 5.0f) * 0.55f + 0.45f;
-		float3 cLit = lerp(cloudLower.rgb, cloudUpper.rgb * (1.15f + 0.35f * hg), saturate(n2 * 1.15f + 0.15f));
-		cLit += sunColor.rgb * (pow(saturate(vDotS), 18.0f) * 0.32f * (1.0f - cCov * 0.5f));
-		sky = lerp(sky, cLit, cCov * 0.82f);
+		float n1 = Fbm3(domeUv * 1.05f + float2(t * 0.6f, t * 0.22f));
+		float n2 = Fbm3(domeUv * 2.35f - float2(t * 1.0f, -t * 0.42f) + float2(7.3f, 2.1f));
+		float shape = n1 * 0.62f + n2 * 0.38f;
+		float cCov = smoothstep(0.56f - cloudDens * 0.26f, 0.84f - cloudDens * 0.14f, shape);
+		cCov *= smoothstep(0.012f, 0.18f, viewDir.z) * saturate(cloudDens * 1.55f);
+
+		// Directional cloud top/bottom illumination toward sun (gives genuine 3D UE4 cumulus volume!)
+		float2 sunStep = sunDirW.xy * 0.08f;
+		float nSun = Fbm3((domeUv + sunStep) * 1.05f + float2(t * 0.6f, t * 0.22f));
+		float selfLit = saturate(0.55f + (shape - nSun) * 2.4f + n2 * 0.25f);
+		float hg = pow(saturate(vDotS), 4.0f) * 0.60f + 0.40f;
+		float3 cLit = lerp(cloudLower.rgb, cloudUpper.rgb * (1.18f + 0.38f * hg), selfLit);
+		cLit += sunColor.rgb * (pow(saturate(vDotS), 14.0f) * 0.42f * (1.0f - cCov * 0.45f));
+		sky = lerp(sky, cLit, cCov * 0.88f);
 	}
 
 	// Post-rain Rainbow (Trilogy M_Rainbow)
@@ -364,16 +412,20 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float3 N = (encLen2 > 0.15f) ? (encN * rsqrt(encLen2)) : geomN;
 	if (dot(N, V) < -0.25f) N = geomN;
 
-	float ndotl = saturate(dot(N, sunDirW.xyz));
-	float ndotv = saturate(dot(N, V));
+	float ndotlGeom = dot(N, sunDirW.xyz);
+	// Subtle procedural PBR Detail Normal for close-up roads/stone/wood (zero distant brick hatching!)
+	float bumpAmt = lerp(0.32f, 0.48f, saturate(N.z));
+	float3 Npbr = (matTag == 0u) ? ApplyDetailBump(pix, N, posW, viewZ, bumpAmt) : N;
+	float ndotl = saturate(dot(Npbr, sunDirW.xyz));
+	float ndotv = saturate(dot(Npbr, V));
 	float origLuma = Luma(colorLin);
-	float emissiveProtect = smoothstep(0.68f, 0.96f, max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b)));
+	float emissiveProtect = smoothstep(0.72f, 0.96f, max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b)));
 
 	// 1) 3-Cascade UE4 CSM Shadows + Screen-Space Contact Shadows
 	float csmVis = 1.0f;
 	[branch]
 	if (camPosW.w < 0.5f && shadowParams.x > 0.5f) {
-		csmVis = EvalCsmShadow(posW, N, viewZ, ndotl, float2(pix));
+		csmVis = EvalCsmShadow(posW, N, viewZ, max(ndotlGeom, 0.05f), float2(pix));
 		if (shadowParams.w > 0.5f && matTag != 2u && matTag != 3u) {
 			csmVis = min(csmVis, EvalContactShadow(uv, viewZ, sunDirW.xyz, float2(pix)));
 		}
@@ -387,22 +439,39 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float3 aoMul = (featureFlags.y > 0.5f) ? GtaoMultiBounce(aoFinal, saturate(colorLin)) : float3(aoFinal, aoFinal, aoFinal);
 	lit *= aoMul;
 
-	// 3) Soft UE4 Shadows with Trilogy Skylight ambient fill (never crushed black!)
+	// 3) True UE4 Directional Sunlight vs Deep Soft Skylight Shadows (Trilogy Classic Lighting Relight!)
+	float rainDamp = 1.0f - saturate(weatherParams.x * 0.85f);
 	float shEnable = (shadowParams.x > 0.5f && camPosW.w < 0.5f && matTag != 3u) ? 1.0f : 0.0f;
-	float shAmt = shadowParams.y * (sunDirW.w > 0.5f ? 0.52f : 1.0f) * shEnable;
-	float shadowMask = (1.0f - csmVis) * smoothstep(0.00f, 0.16f, ndotl) * (1.0f - emissiveProtect * 0.85f);
-	float3 shFill = lerp(float3(0.42f, 0.46f, 0.54f), saturate(skylightCol.rgb * 0.75f + float3(0.24f, 0.26f, 0.30f)), 0.50f);
-	lit = lerp(lit, lit * shFill, shadowMask * shAmt * 0.76f);
+	float shAmt = shadowParams.y * (sunDirW.w > 0.5f ? 0.50f : 1.0f) * shEnable * rainDamp;
+	// Cast shadows cleanly across horizontal ground & sun-facing architecture (even at low sunset angle!)
+	float shadowMask = (1.0f - csmVis) * smoothstep(-0.08f, 0.08f, ndotlGeom) * (1.0f - emissiveProtect * 0.88f);
+	// Authentic cool UE4 Skylight shadow fill — deep, rich contrast while keeping shadowed asphalt crisp!
+	float3 shFill = lerp(float3(0.35f, 0.40f, 0.50f), saturate(skylightCol.rgb * 0.72f + float3(0.20f, 0.23f, 0.29f)), 0.52f);
+	lit = lerp(lit, lit * shFill, shadowMask * shAmt * 0.88f);
 
-	// 4) Classic Lighting Direct Harmony, Universal Ground Bounce & SkyLight Hemisphere
+	// 4) Classic Lighting Direct Sun Warmth, World PBR Micro-Specular, Ground Bounce & SkyLight Hemisphere
 	float atm = (camPosW.w < 0.5f && matTag != 3u) ? skylightCol.w : 0.0f;
-	float sunLift = ndotl * csmVis * (1.0f - saturate(weatherParams.x * 0.75f)) * (sunDirW.w < 0.5f ? 0.22f : 0.08f);
-	lit += lit * sunColor.rgb * (sunLift * atm * (1.0f - emissiveProtect * 0.6f));
-	float upFactor = saturate(-N.z * 0.65f + 0.35f) * (1.0f - saturate(N.z * 0.8f));
-	float3 groundBounce = float3(0.035f, 0.0317f, 0.028f) * 1.8f + uplightCol.rgb * 0.085f;
+	float sunDirect = ndotl * csmVis * rainDamp * (sunDirW.w < 0.5f ? 0.52f : 0.14f);
+	// Highlight headroom guard: lifts midtones & sunlit brick/asphalt richly while keeping white shirts/clouds unclipped
+	float highlightGuard = 1.0f - smoothstep(0.45f, 0.92f, origLuma) * 0.55f;
+	lit += lit * sunColor.rgb * (sunDirect * atm * highlightGuard * (1.0f - emissiveProtect * 0.75f));
+
+	// World PBR micro-specular glint on sun-lit asphalt, concrete, stone tiles & roofs (kills flat 2004 plastic look!)
+	if (matTag == 0u && camPosW.w < 0.5f && sunDirW.w < 0.5f && atm > 0.05f) {
+		float surfRough = lerp(0.52f, 0.76f, saturate(origLuma * 1.4f));
+		float worldSpec = EvalGgxSpec(Npbr, V, sunDirW.xyz, surfRough) * csmVis * rainDamp;
+		float fresWorld = 0.03f + 0.16f * pow(1.0f - ndotv, 4.0f);
+		lit += sunColor.rgb * min(worldSpec * (0.26f + fresWorld * 1.1f), 0.85f) * atm * (1.0f - emissiveProtect);
+		// Subtle sky-facing cool sheen on horizontal pavements & rooftops
+		lit += skyReflCol.rgb * (fresWorld * saturate(Npbr.z) * 0.14f * aoFinal * atm);
+	}
+
+	// Universal Ground Bounce (Trilogy GlobalParams) & SkyLight Hemisphere
+	float upFactor = saturate(-Npbr.z * 0.65f + 0.35f) * (1.0f - saturate(Npbr.z * 0.8f));
+	float3 groundBounce = float3(0.035f, 0.0317f, 0.028f) * 2.2f + uplightCol.rgb * 0.10f;
 	lit += colorLin * groundBounce * (upFactor * atm);
-	float3 hemiTint = lerp(float3(0.125f, 0.1187f, 0.10f), skylightCol.rgb, saturate(N.z * 0.5f + 0.5f));
-	lit += colorLin * hemiTint * (0.065f * atm * (1.0f - emissiveProtect));
+	float3 hemiTint = lerp(float3(0.125f, 0.1187f, 0.10f), skylightCol.rgb, saturate(Npbr.z * 0.5f + 0.5f));
+	lit += colorLin * hemiTint * (0.085f * atm * aoFinal * (1.0f - emissiveProtect));
 
 	// 5-7) Material-specific PBR: Vehicle ClearCoat / Ped Skin SSS / Foliage Backlit Transmission
 	[branch]

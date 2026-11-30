@@ -569,9 +569,9 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	const bool isFoggyWeather = (cam.oldWeather == 9 || cam.newWeather == 9 || cam.oldWeather == 8 || cam.newWeather == 8 ||
 	                             cam.oldWeather == 16 || cam.newWeather == 16 || cam.oldWeather == 19 || cam.newWeather == 19);
 	const bool isSandstorm    = (cam.oldWeather == 19 || cam.newWeather == 19);
-	float fogDens  = isFoggyWeather ? 0.0042f : (0.0014f + cam.rain * 0.0028f);
-	float fogStart = isFoggyWeather ? 28.0f   : LerpF(55.0f, 30.0f, ClampF(cam.rain, 0.0f, 1.0f));
-	float fogMaxOp = isFoggyWeather ? 0.62f   : (0.35f + cam.rain * 0.20f);
+	float fogDens  = isFoggyWeather ? 0.0048f : (0.0020f + cam.rain * 0.0030f);
+	float fogStart = isFoggyWeather ? 24.0f   : LerpF(42.0f, 26.0f, ClampF(cam.rain, 0.0f, 1.0f));
+	float fogMaxOp = isFoggyWeather ? 0.65f   : (0.42f + cam.rain * 0.22f);
 
 	// ---- Pass 2: Unified Trilogy World Lighting, Shadows, Sky, Fog, Water, Wet/Ripples & Materials ----
 	TrilogyWorldCBData wcb = {};
@@ -806,10 +806,10 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	pcb.acesParams[2]   = 0.35f;  // FilmShoulder
 	pcb.acesParams[3]   = 0.002f; // FilmBlackClip
 	// Predictable fixed exposure (zero auto-exposure pumping/blowout!)
-	const float baseExp = cam.inInterior ? 0.94f : (isNight ? 1.06f : 1.02f);
+	const float baseExp = cam.inInterior ? 0.94f : (isNight ? 1.08f : 1.04f);
 	pcb.gradeParams[0]  = g_cfg.exposure * baseExp;
-	pcb.gradeParams[1]  = g_cfg.saturation * ClampF(postS[1] * 0.95f, 0.92f, 1.10f);
-	pcb.gradeParams[2]  = isNight ? 1.06f : 1.02f; // subtle filmic contrast
+	pcb.gradeParams[1]  = g_cfg.saturation * ClampF(postS[1] * 0.98f, 0.96f, 1.14f);
+	pcb.gradeParams[2]  = isNight ? 1.10f : 1.06f; // crisp UE4 filmic contrast (rich shadows & sunlight!)
 	pcb.gradeParams[3]  = g_cfg.tonemapEnabled ? 1.0f : 0.0f;
 	// Trilogy 6250K warm-neutral white balance (subtle cinematic warmth)
 	pcb.whiteBal[0]     = 1.018f;

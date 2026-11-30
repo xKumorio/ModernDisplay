@@ -43,6 +43,7 @@ if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_apply_ao /Vn kTrilogyAoApplyPS /Fh build\obj\trilogy_ao_apply_ps_bc.h src\gfx\shaders\trilogy_gtao.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_5_0 /E vs_csm_inst /Vn kTrilogyCsmInstVS /Fh build\obj\trilogy_csm_inst_vs_bc.h src\gfx\shaders\trilogy_csm.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_csm_cutout /Vn kTrilogyCsmCutoutPS /Fh build\obj\trilogy_csm_cutout_ps_bc.h src\gfx\shaders\trilogy_csm.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_msaa_resolve /Vn kTrilogyMsaaResolvePS /Fh build\obj\trilogy_msaa_resolve_ps_bc.h src\gfx\shaders\trilogy_csm.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_trilogy_base /Vn kTrilogyWorldCS /Fh build\obj\trilogy_world_cs_bc.h src\gfx\shaders\trilogy_world.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_trilogy_fx /Vn kTrilogyFxCS /Fh build\obj\trilogy_fx_cs_bc.h src\gfx\shaders\trilogy_fx.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_ssr_trace /Vn kTrilogySsrTraceCS /Fh build\obj\trilogy_ssr_trace_cs_bc.h src\gfx\shaders\trilogy_ssr.hlsl || exit /b 1

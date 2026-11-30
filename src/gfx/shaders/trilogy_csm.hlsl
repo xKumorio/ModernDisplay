@@ -43,3 +43,41 @@ void ps_csm_cutout(CsmVsOut inp)
 	float refVal = max(asfloat(csmDrawInfo.y), 0.25f);
 	clip(a - refVal);
 }
+
+// ============================================================================
+// Closest-Foreground-Sample Hardware MSAA Depth + MatMask/Normal Resolve
+// ============================================================================
+cbuffer MsaaResolveCB : register(b0) {
+	uint sampleCount;
+	uint hasMatMask;
+	uint pad0;
+	uint pad1;
+};
+
+Texture2DMS<float>  g_msaaDepth   : register(t0);
+Texture2DMS<float4> g_msaaMatMask : register(t1);
+
+struct MsaaResOut {
+	float4 matMask : SV_TARGET0;
+	float  depth   : SV_DEPTH;
+};
+
+MsaaResOut ps_msaa_resolve(float4 pos : SV_POSITION)
+{
+	int2 pix = int2(pos.xy);
+	float minD = 1.0f;
+	uint  bestS = 0u;
+	uint  cnt = max(sampleCount, 1u);
+	[loop]
+	for (uint s = 0u; s < cnt; ++s) {
+		float d = g_msaaDepth.Load(pix, (int)s);
+		if (d < minD) {
+			minD = d;
+			bestS = s;
+		}
+	}
+	MsaaResOut o;
+	o.depth   = minD;
+	o.matMask = (hasMatMask != 0u) ? g_msaaMatMask.Load(pix, (int)bestS) : float4(0.5f, 0.5f, 0.5f, 0.0f);
+	return o;
+}

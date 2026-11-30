@@ -909,12 +909,67 @@ bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 	}
 
 	m_activeMsaaSamples = 1u;
-	m_appliedMsaaCfg = 0;
+	m_appliedMsaaCfg = g_cfg.trilogyEnabled ? g_cfg.msaaSamples : 0;
+
+	// Create 3D Hardware MSAA targets (2x / 4x + Alpha-to-Coverage, resolved cleanly at Snapshot3D before 2D HUD!)
+	UINT reqMsaa = (g_cfg.trilogyEnabled && g_cfg.msaaSamples >= 2) ? (UINT)g_cfg.msaaSamples : 1u;
+	if (reqMsaa > 1u) {
+		UINT qCol = 0, qDep = 0, qMat = 0;
+		if (SUCCEEDED(dev->CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, reqMsaa, &qCol)) && qCol > 0 &&
+		    SUCCEEDED(dev->CheckMultisampleQualityLevels(DXGI_FORMAT_R24G8_TYPELESS, reqMsaa, &qDep)) && qDep > 0 &&
+		    SUCCEEDED(dev->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, reqMsaa, &qMat)) && qMat > 0) {
+			D3D11_TEXTURE2D_DESC mc = cDesc; mc.SampleDesc.Count = reqMsaa; mc.BindFlags = D3D11_BIND_RENDER_TARGET;
+			D3D11_TEXTURE2D_DESC md = dDesc; md.SampleDesc.Count = reqMsaa;
+			D3D11_TEXTURE2D_DESC mm = mmDesc; mm.SampleDesc.Count = reqMsaa;
+
+			D3D11_DEPTH_STENCIL_VIEW_DESC mdsv = {};
+			mdsv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+			mdsv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+
+			D3D11_SHADER_RESOURCE_VIEW_DESC mdsrv = {};
+			mdsrv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+			mdsrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+
+			D3D11_SHADER_RESOURCE_VIEW_DESC mmsrv = {};
+			mmsrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			mmsrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+
+			bool msaaOk = true;
+			for (int i = 0; i < 2; ++i) {
+				if (FAILED(dev->CreateTexture2D(&mc, nullptr, &m_msaaColorTex[i])) ||
+				    FAILED(dev->CreateRenderTargetView(m_msaaColorTex[i], nullptr, &m_msaaColorRtv[i])) ||
+				    FAILED(dev->CreateTexture2D(&md, nullptr, &m_msaaDepthTex[i])) ||
+				    FAILED(dev->CreateDepthStencilView(m_msaaDepthTex[i], &mdsv, &m_msaaDepthDsv[i])) ||
+				    FAILED(dev->CreateShaderResourceView(m_msaaDepthTex[i], &mdsrv, &m_msaaDepthSrv[i])) ||
+				    FAILED(dev->CreateTexture2D(&mm, nullptr, &m_msaaMatMaskTex[i])) ||
+				    FAILED(dev->CreateRenderTargetView(m_msaaMatMaskTex[i], nullptr, &m_msaaMatMaskRtv[i])) ||
+				    FAILED(dev->CreateShaderResourceView(m_msaaMatMaskTex[i], &mmsrv, &m_msaaMatMaskSrv[i]))) {
+					msaaOk = false;
+					break;
+				}
+			}
+			if (msaaOk) {
+				m_activeMsaaSamples = reqMsaa;
+				Log("D3D11Backend: Hardware %ux MSAA + Alpha-to-Coverage active (%ux%u, 3D-only, 0%% HUD blur)", reqMsaa, w, h);
+			} else {
+				for (int i = 0; i < 2; ++i) {
+					SafeRel(m_msaaColorRtv[i]); SafeRel(m_msaaColorTex[i]);
+					SafeRel(m_msaaDepthSrv[i]); SafeRel(m_msaaDepthDsv[i]); SafeRel(m_msaaDepthTex[i]);
+					SafeRel(m_msaaMatMaskSrv[i]); SafeRel(m_msaaMatMaskRtv[i]); SafeRel(m_msaaMatMaskTex[i]);
+				}
+			}
+		}
+	}
 
 	const bool directDepthOk = (m_depthDirectSrv[0] != nullptr && m_depthDirectSrv[1] != nullptr);
 	m_executor.BindSlotTargets(m_colorTex, nullptr, m_depthTex, m_depthSnapTex, nullptr, nullptr, directDepthOk, m_matMaskRtv);
-	m_executor.BindMsaaSlotTargets(nullptr, nullptr, nullptr, nullptr,
-	                               nullptr, nullptr, m_depthDsv, 1u, w, h);
+	m_executor.BindMsaaSlotTargets(m_activeMsaaSamples > 1u ? m_msaaColorTex : nullptr,
+	                               m_activeMsaaSamples > 1u ? m_msaaColorRtv : nullptr,
+	                               m_activeMsaaSamples > 1u ? m_msaaDepthDsv : nullptr,
+	                               m_activeMsaaSamples > 1u ? m_msaaDepthSrv : nullptr,
+	                               m_activeMsaaSamples > 1u ? m_msaaMatMaskRtv : nullptr,
+	                               m_activeMsaaSamples > 1u ? m_msaaMatMaskSrv : nullptr,
+	                               m_depthDsv, m_activeMsaaSamples, w, h);
 	m_presenter.BindNativeTextures(m_colorTex, m_colorSrv, m_depthSnapTex, m_depthSnapSrv, w, h, m_depthDirectSrv);
 
 	m_writeSlot = 0;
@@ -4704,12 +4759,13 @@ HRESULT D3D11Device9::FinishPresent()
 	bool pendingScaleResize = false;
 	UINT pendingScaleW = m_pp.BackBufferWidth, pendingScaleH = m_pp.BackBufferHeight;
 	LONG cfgSeq = InterlockedCompareExchange(&g_cfgSeq, 0, 0);
-	if (cfgSeq != m_cfgSeq || (outputSizeChanged && m_borderless && g_cfg.nativeResolution)) {
+	const int wantMsaaCfg = g_cfg.trilogyEnabled ? g_cfg.msaaSamples : 0;
+	if (cfgSeq != m_cfgSeq || wantMsaaCfg != m_appliedMsaaCfg || (outputSizeChanged && m_borderless && g_cfg.nativeResolution)) {
 		m_cfgSeq = cfgSeq;
 		UINT wantW = m_logicalBaseW ? m_logicalBaseW : m_pp.BackBufferWidth;
 		UINT wantH = m_logicalBaseH ? m_logicalBaseH : m_pp.BackBufferHeight;
 		UseNativeOutputSize(m_borderless, m_presenter.SwapWidth(), m_presenter.SwapHeight(), wantW, wantH);
-		if ((wantW != m_pp.BackBufferWidth || wantH != m_pp.BackBufferHeight) &&
+		if (((wantW != m_pp.BackBufferWidth || wantH != m_pp.BackBufferHeight) || wantMsaaCfg != m_appliedMsaaCfg) &&
 		    wantW >= 320 && wantH >= 240) {
 			pendingScaleResize = true;
 			pendingScaleW = wantW;
