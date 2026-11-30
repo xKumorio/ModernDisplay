@@ -70,10 +70,11 @@ float4 ps_envcube_sky(SkyVsOut inp) : SV_TARGET0
 // Pass B: World Geometry Replay into Active Cubemap Face (instanced via g_csmWorlds)
 // ----------------------------------------------------------------------------
 struct EnvVsIn {
-	float4 pos     : POSITION0;
-	float3 normal  : NORMAL0;
-	float4 diffuse : COLOR0;
-	float4 tex0    : TEXCOORD0;
+	float4 pos      : POSITION0;
+	float3 normal   : NORMAL0;
+	float4 diffuse  : COLOR0;
+	float4 specular : COLOR1;
+	float4 tex0     : TEXCOORD0;
 };
 
 struct EnvPsIn {

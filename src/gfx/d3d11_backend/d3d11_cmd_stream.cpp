@@ -2192,7 +2192,10 @@ void D3D11Executor::CaptureDrawState(DrawStatePacket &pkt, bool isUpDraw)
 		ResolveSrvHazard(s, pkt.srv[s], pkt.srvTex[s]);
 	}
 	if (m_ps == nullptr && m_curFfpPsHasAutoNorm && m_texObj[0] && m_texObj[0]->NormRoughSrv()) {
-		pkt.srv[8] = m_texObj[0]->NormRoughSrv();
+		ID3D11ShaderResourceView *nrSrv = m_texObj[0]->NormRoughSrv();
+		nrSrv->AddRef();
+		m_deferredComRel.push_back(nrSrv);
+		pkt.srv[8] = nrSrv;
 		pkt.srvTex[8] = nullptr;
 		pkt.srvMask |= (1u << 8);
 	}
@@ -2279,6 +2282,10 @@ bool D3D11Executor::TryAppendOpaque3D(const PayDrawIndexed &p, ID3D11DeviceConte
 		ResolveSrvHazard(s, item.srv[s], item.srvTex[s]);
 	}
 	item.normRoughSrv = (m_curFfpPsHasAutoNorm && m_texObj[0]) ? m_texObj[0]->NormRoughSrv() : nullptr;
+	if (item.normRoughSrv) {
+		item.normRoughSrv->AddRef();
+		m_deferredComRel.push_back(item.normRoughSrv);
+	}
 
 	item.vb0 = m_streams[0].vb;
 	item.vbStride = m_streams[0].stride;
@@ -3031,6 +3038,12 @@ void D3D11Executor::ApplyDrawStatePacket(ID3D11DeviceContext *ctx, ID3D11DeviceC
 			m_boundSrvTex[s] = pkt.srvTex[s];
 		}
 	}
+	if ((pkt.srvMask & (1u << 8)) == 0u && m_boundSrv[8] != nullptr) {
+		ID3D11ShaderResourceView *nullSrv = nullptr;
+		ctx->PSSetShaderResources(8, 1, &nullSrv);
+		m_boundSrv[8] = nullptr;
+		m_boundSrvTex[8] = nullptr;
+	}
 
 	// Vertex Buffers (strictly cached!)
 	if (pkt.streamCount == 1) {
@@ -3615,7 +3628,21 @@ void D3D11Executor::FlushChunk(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *c
 				ctx->UpdateSubresource(p.tex, p.subres, &box, arena + p.arenaOff, p.rowPitch, 0);
 			}
 			if (p.genMips && p.srv) ctx->GenerateMips(p.srv);
-			if (p.ownerTex && p.subres == 0u) p.ownerTex->InvalidateNormRough();
+			if (p.ownerTex && p.subres == 0u) {
+				ID3D11Texture2D *oldNrTex = nullptr;
+				ID3D11ShaderResourceView *oldNrSrv = nullptr;
+				p.ownerTex->DetachNormRough(oldNrTex, oldNrSrv);
+				if (oldNrSrv) {
+					if (m_boundSrv[8] == oldNrSrv) {
+						ID3D11ShaderResourceView *nullSrv = nullptr;
+						ctx->PSSetShaderResources(8, 1, &nullSrv);
+						m_boundSrv[8] = nullptr;
+						m_boundSrvTex[8] = nullptr;
+					}
+					m_deferredComRel.push_back(oldNrSrv);
+				}
+				if (oldNrTex) m_deferredComRel.push_back(oldNrTex);
+			}
 			break;
 		}
 		case ReplayKind::GenerateMips:
@@ -4539,6 +4566,10 @@ void D3D11Executor::RenderEnvCubemapFace(ID3D11DeviceContext *ctx, ID3D11DeviceC
 	ctx->RSSetState(m_envCubeRast);
 	ctx->OMSetBlendState(m_utilBlendAll, nullptr, 0xFFFFFFFFu);
 
+	// CRITICAL: bind m_dummyVB to slot 15 for FFP InputLayouts whose meshes omit NORMAL0 / COLOR0 / TEXCOORD0!
+	UINT dummyStride = 16, dummyOff = 0;
+	ctx->IASetVertexBuffers(15, 1, &m_dummyVB, &dummyStride, &dummyOff);
+
 	const float zn = 0.6f, zf = 240.0f;
 	const float pA = zf / (zf - zn);
 	const float pB = (-zn * zf) / (zf - zn);
@@ -4675,6 +4706,7 @@ void D3D11Executor::RenderEnvCubemapFace(ID3D11DeviceContext *ctx, ID3D11DeviceC
 
 	// Build hardware 8-mip prefiltered pyramid (mip 0..1 sharp ClearCoat/glass, mip 4..5 Metallic Basecoat IBL!)
 	ctx->GenerateMips(m_envCubeSrv);
+	ResetContextCache();
 	m_envCubeFace = (m_envCubeFace + 1u) % 6u;
 	m_envCubeWarmed = true;
 
@@ -4770,6 +4802,7 @@ void D3D11Executor::GeneratePendingAutoNormals(ID3D11DeviceContext *ctx)
 	}
 
 	ctx->CSSetShader(nullptr, nullptr, 0);
+	ResetContextCache();
 	m_pendingNormGen.clear();
 }
 

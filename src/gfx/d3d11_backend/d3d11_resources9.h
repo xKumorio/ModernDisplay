@@ -234,9 +234,8 @@ public:
 	bool                      IsTexClassified() const { return m_texMatClass != 0xFFu; }
 	bool                      AllowAutoNormal() const { return m_allowAutoNormal; }
 	void                      SetTexClassification(uint8_t matClass, bool allowAutoNormal) {
-		m_texMatClass = matClass;
 		m_allowAutoNormal = allowAutoNormal;
-		if (!allowAutoNormal && m_normGenState == 0u) m_normGenState = 2u;
+		m_texMatClass = matClass;
 	}
 
 	// Render-thread-owned GPU auto-generated tangent-space normal + roughness + cavity map
@@ -253,6 +252,11 @@ public:
 	void                      InvalidateNormRough() {
 		if (m_normRoughSrv) { m_normRoughSrv->Release(); m_normRoughSrv = nullptr; }
 		if (m_normRoughTex) { m_normRoughTex->Release(); m_normRoughTex = nullptr; }
+		m_normGenState = m_allowAutoNormal ? 0u : 2u;
+	}
+	void                      DetachNormRough(ID3D11Texture2D *&outTex, ID3D11ShaderResourceView *&outSrv) {
+		outTex = m_normRoughTex; m_normRoughTex = nullptr;
+		outSrv = m_normRoughSrv; m_normRoughSrv = nullptr;
 		m_normGenState = m_allowAutoNormal ? 0u : 2u;
 	}
 
