@@ -519,11 +519,11 @@ FfpPixelOutput MakeFfpOutput(float4 cur, float3 smoothN)
 	FfpPixelOutput o;
 	o.color = cur;
 	if (psFlags.x & (1u << 23u)) {
-		uint matTag = (psFlags.x >> 24u) & 0x3u;
+		uint matTag = (psFlags.x >> 24u) & 0x7u;
 		float nl2 = dot(smoothN, smoothN);
 		float3 encN = (nl2 > 0.01f) ? (smoothN * rsqrt(nl2) * 0.5f + 0.5f) : float3(0.5f, 0.5f, 0.5f);
-		// Top 2 bits = matTag (0..3), bottom 6 bits = tagCov (63 = 1.0 full coverage for non-MSAA & solid MSAA)
-		o.coverage = float4(encN, (float)(matTag * 64u + 63u) / 255.0f);
+		// Top 3 bits = matTag (0=world, 1=car_paint, 2=ped, 3=water, 4=car_glass), bottom 5 bits = tagCov (31 = 1.0)
+		o.coverage = float4(encN, (float)((matTag << 5u) | 31u) / 255.0f);
 	} else {
 		o.coverage = cur;
 	}

@@ -112,7 +112,7 @@ MsaaResOut ps_msaa_resolve(float4 pos : SV_POSITION)
 
 	if (hasMatMask != 0u && fgCount > 0u) {
 		float4 bestM = g_msaaMatMask.Load(pix, (int)bestS);
-		uint bestTag = ((uint)(bestM.a * 255.0f + 0.5f)) >> 6u;
+		uint bestTag = ((uint)(bestM.a * 255.0f + 0.5f)) >> 5u;
 		uint sameTag = 0u;
 		float3 nSum = float3(0.0f, 0.0f, 0.0f);
 		uint   nCnt = 0u;
@@ -121,7 +121,7 @@ MsaaResOut ps_msaa_resolve(float4 pos : SV_POSITION)
 			float d2 = g_msaaDepth.Load(pix, (int)s2);
 			if (d2 < 0.99985f) {
 				float4 m2 = g_msaaMatMask.Load(pix, (int)s2);
-				uint t2 = ((uint)(m2.a * 255.0f + 0.5f)) >> 6u;
+				uint t2 = ((uint)(m2.a * 255.0f + 0.5f)) >> 5u;
 				if (t2 == bestTag) {
 					sameTag++;
 					float3 n2 = m2.rgb * 2.0f - 1.0f;
@@ -138,10 +138,10 @@ MsaaResOut ps_msaa_resolve(float4 pos : SV_POSITION)
 			float nl2 = dot(nSum, nSum);
 			if (nl2 > 0.05f) outN = (nSum * rsqrt(nl2)) * 0.5f + 0.5f;
 		}
-		uint cov6 = (uint)(saturate((float)sameTag / (float)fgCount) * 63.0f + 0.5f);
-		o.matMask = float4(outN, (float)((bestTag << 6u) | cov6) / 255.0f);
+		uint cov5 = (uint)(saturate((float)sameTag / (float)fgCount) * 31.0f + 0.5f);
+		o.matMask = float4(outN, (float)((bestTag << 5u) | cov5) / 255.0f);
 	} else {
-		o.matMask = float4(0.5f, 0.5f, 0.5f, 63.0f / 255.0f);
+		o.matMask = float4(0.5f, 0.5f, 0.5f, 31.0f / 255.0f);
 	}
 	return o;
 }

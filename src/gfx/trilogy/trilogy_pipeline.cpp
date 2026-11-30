@@ -612,11 +612,11 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 			skyLow[2] = skyUp[2] * 0.8f + 0.032f;
 		}
 	}
-	sanitizeSkyColor(skyUp,    0.58f);
-	sanitizeSkyColor(skyLow,   0.68f);
-	sanitizeSkyColor(fogCol,   0.54f);
-	sanitizeSkyColor(skyRefl,  0.48f);
-	sanitizeSkyColor(skylight, 0.45f);
+	sanitizeSkyColor(skyUp,    0.80f);
+	sanitizeSkyColor(skyLow,   0.92f);
+	sanitizeSkyColor(fogCol,   0.58f);
+	sanitizeSkyColor(skyRefl,  0.72f);
+	sanitizeSkyColor(skylight, 0.52f);
 
 	// SA-MP custom weathers (>= 23, e.g. /sw 30, /sw 33, /sw 45): respect live CTimeCycle sky/fog colors
 	// instead of forcing bright daytime blue ExtraSunnyLA reflections onto dark/orange/foggy custom weathers!
@@ -1150,10 +1150,11 @@ static void BuildTrilogyTimeCycleTables(TimeCycleBackup &tc)
 			if (isRain && !isNight) baseAmb = 50.0f;
 			else if (isFog && !isNight) baseAmb = 56.0f;
 
-			// Clean, bright vehicle/ped/object ambient (immune to dark PvP modloader timecyc!)
-			float baseObj = isNight ? 92.0f : (isDusk ? 156.0f : 196.0f);
-			if (isRain && !isNight) baseObj = 164.0f;
-			else if (isFog && !isNight) baseObj = 176.0f;
+			// Calibrated vehicle/ped/object ambient (~0.40 midday -> preserves rich 3:1 3D curvature shading on cars
+			// without clipping curved hoods/doors to flat 1.0 cardboard, while overriding dark PvP modloader timecyc!)
+			float baseObj = isNight ? 52.0f : (isDusk ? 84.0f : 104.0f);
+			if (isRain && !isNight) baseObj = 94.0f;
+			else if (isFog && !isNight) baseObj = 98.0f;
 
 			tc.trilAmbR[idx]  = ClampU8(baseAmb * sr);
 			tc.trilAmbG[idx]  = ClampU8(baseAmb * sg);

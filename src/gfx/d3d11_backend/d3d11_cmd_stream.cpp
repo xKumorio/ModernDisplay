@@ -948,15 +948,19 @@ bool D3D11Executor::ShouldUseA2c() const
 	if (m_rs[D3DRS_ALPHATESTENABLE] == 0) return false;
 	if (m_rs[D3DRS_ZWRITEENABLE] == 0) return false;
 	if (m_vdecl && m_vdecl->IsRhw()) return false;
-	// Exclude additive glows/flares & coplanar depth-biased wall decals; INCLUDE GTA:SA cutout trees,
-	// palms, bushes, fences & railings (which GTA:SA renders with ALPHABLENDENABLE=1 + ALPHATESTENABLE=1!)
+	// Exclude additive glows/flares, coplanar depth-biased wall decals, translucent material-alpha glass
+	// (GTA:SA car windshields/windows set ALPHABLEND=1 + ALPHATEST=1 + aRef=100 + Material.Diffuse.a=0.50!),
+	// vehicles/building glass, and envmap/specular draws; INCLUDE GTA:SA cutout trees, palms, bushes & fences!
 	const bool blendEn = (m_rs[D3DRS_ALPHABLENDENABLE] != 0);
 	if (blendEn && m_rs[D3DRS_DESTBLEND] == D3DBLEND_ONE) return false;
+	if (blendEn && m_mat.Diffuse.a < 0.99f) return false;
+	if ((m_matTag & 3u) == 1u) return false;
+	if (m_rs[D3DRS_SPECULARENABLE] != 0 || m_tss[1][D3DTSS_COLOROP] > D3DTOP_DISABLE) return false;
 	if (m_rs[D3DRS_DEPTHBIAS] != 0 || m_rs[D3DRS_SLOPESCALEDEPTHBIAS] != 0) return false;
 	const DWORD af = m_rs[D3DRS_ALPHAFUNC];
 	const DWORD aRef = m_rs[D3DRS_ALPHAREF] & 0xFFu;
-	// Soft glass/windows/particles typically use aRef <= 4; foliage/fences use aRef >= 8 (commonly 16..128)
-	return (af == D3DCMP_GREATER || af == D3DCMP_GREATEREQUAL) && aRef >= 8u;
+	// Cutout foliage/fences use aRef >= 16 (commonly 32..128); never hijack low-aRef translucent decals/glass
+	return (af == D3DCMP_GREATER || af == D3DCMP_GREATEREQUAL) && aRef >= 16u;
 }
 
 bool D3D11Executor::ShouldApplyJitter() const
@@ -1259,10 +1263,10 @@ ID3D11BlendState *D3D11Executor::ResolveBlendState()
 	const bool additiveBlend = blendEn && (dstB == D3DBLEND_ONE);
 	const bool isRhw = (m_vdecl && m_vdecl->IsRhw());
 	const bool isWaterDraw = ((m_matTag & 3u) == 3u);
-	// Write smooth normals + matTag for opaque/A2C Z-writing 3D draws, vehicle glossy windshields/windows, and water!
+	// Write smooth normals + matTag for opaque/A2C Z-writing 3D draws, vehicle translucent glass (tag 4), and water!
 	const bool isVehicleGlass = ((m_matTag & 3u) == 1u) && ((m_matTag & 8u) == 0u) && blendEn && !additiveBlend &&
 	                            (m_rs[D3DRS_ZWRITEENABLE] != 0) &&
-	                            ((m_rs[D3DRS_SPECULARENABLE] != 0) || (m_tss[1][D3DTSS_COLOROP] > D3DTOP_DISABLE));
+	                            ((m_mat.Diffuse.a < 0.99f) || (m_rs[D3DRS_SPECULARENABLE] != 0) || (m_tss[1][D3DTSS_COLOROP] > D3DTOP_DISABLE));
 	const bool useA2c = ShouldUseA2c();
 	const bool matMaskWrite = trackMatMask && !isRhw && !additiveBlend && m_ps == nullptr && (m0 & 7u) != 0 &&
 	                          (((!blendEn || useA2c) && m_rs[D3DRS_ZWRITEENABLE] != 0) || isVehicleGlass || isWaterDraw);
@@ -1897,18 +1901,26 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 			const DWORD tf = m_rs[D3DRS_TEXTUREFACTOR];
 			const uint32_t tfMax = (std::max)({ (tf >> 16) & 0xFFu, (tf >> 8) & 0xFFu, tf & 0xFFu });
 			const float specMax = (std::max)({ m_mat.Specular.r, m_mat.Specular.g, m_mat.Specular.b });
-			// Strict glossy vehicle classification:
-			// - Real glossy car paint/chrome/glass uses Stage 1 EnvMap (D3DTOP_MULTIPLYADD, tfMax >= 24) or dual-tex chrome
-			// - Or true high-power metallic/chrome specular (Power >= 24, Specular >= 0.35)
-			// Keeps rubber tires (including custom wheel mods with low-power specular), seats & wheel wells matte (tag 0)!
-			const bool hasSpec = (m_rs[D3DRS_SPECULARENABLE] != 0) && (m_mat.Power >= 24.0f) && (specMax >= 0.35f);
+			const bool blendEn = (m_rs[D3DRS_ALPHABLENDENABLE] != 0);
+			const bool additiveBlend = blendEn && (m_rs[D3DRS_DESTBLEND] == D3DBLEND_ONE);
+			const bool zWrite = (m_rs[D3DRS_ZWRITEENABLE] != 0);
+			// Exact GTA:SA CCustomCarEnvMapPipeline::CustomPipeRenderCB classification:
+			// - Rubber tires, seats & wheel wells have passMask==0 -> Stage1 DISABLE & SPECULARENABLE==FALSE!
+			// - Stock car paint (e.g. jester.dff refl=0.08, spec=0.30) has Stage1 MULTIPLYADD (tfMax>=8)
+			//   or BLENDFACTORALPHA (EnvMap2) or SPECULARENABLE with Power>=10 & Specular>=0.12.
+			// - Translucent vehicle windshields/windows (blendEn && Diffuse.a < 0.99 && zWrite) get tag 4 (car_glass)!
+			const bool hasSpec = (m_rs[D3DRS_SPECULARENABLE] != 0) && (m_mat.Power >= 10.0f) && (specMax >= 0.12f);
 			const DWORD stg1Op = m_tss[1][D3DTSS_COLOROP];
-			const bool hasEnv1 = (stg1Op == D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u) && (tfMax >= 24u);
+			const bool hasEnv1 = (stg1Op == D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u) && (tfMax >= 8u);
 			const bool hasEnv2 = (stg1Op > D3DTOP_DISABLE) && (stg1Op != D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u);
 			const bool isGlossyCar = hasEnv1 || hasEnv2 || hasSpec;
-			if (!isGlossyCar) {
+			const bool isCarGlass = blendEn && !additiveBlend && zWrite && (m_mat.Diffuse.a < 0.99f);
+			if (isCarGlass) {
+				effTag = 4u;
+				if (g_cfg.trilogyEnabled && g_cfg.carPbr) cleanCarFfp = true;
+			} else if (!isGlossyCar) {
 				effTag = 0u;
-			} else if (g_cfg.trilogyEnabled && g_cfg.carPbr) {
+			} else if (g_cfg.trilogyEnabled && g_cfg.carPbr && (!blendEn || zWrite)) {
 				cleanCarFfp = true;
 			}
 		}
@@ -4541,6 +4553,9 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 					if (m_msaaActive) m_dirtyFfpPs = true;
 					break;
 				case D3DRS_SRCBLEND: case D3DRS_DESTBLEND:
+					m_dirtyBlend = true;
+					if (m_msaaActive || (m_matTag & 3u) == 1u) m_dirtyFfpPs = true;
+					break;
 				case D3DRS_BLENDOP: case D3DRS_SEPARATEALPHABLENDENABLE:
 				case D3DRS_SRCBLENDALPHA: case D3DRS_DESTBLENDALPHA: case D3DRS_BLENDOPALPHA:
 				case D3DRS_BLENDFACTOR: case D3DRS_COLORWRITEENABLE:
@@ -4566,8 +4581,11 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 					if (m_msaaActive) { m_dirtyBlend = true; m_dirtyFfpPs = true; }
 					break;
 				case D3DRS_FILLMODE: case D3DRS_SCISSORTESTENABLE:
-				case D3DRS_DEPTHBIAS: case D3DRS_SLOPESCALEDEPTHBIAS:
 					m_dirtyRast = true; break;
+				case D3DRS_DEPTHBIAS: case D3DRS_SLOPESCALEDEPTHBIAS:
+					m_dirtyRast = true;
+					if (m_msaaActive) { m_dirtyBlend = true; m_dirtyFfpPs = true; }
+					break;
 				case D3DRS_ALPHATESTENABLE: case D3DRS_ALPHAFUNC: case D3DRS_ALPHAREF:
 					m_dirtyFfpPs = true; m_dirtyPsMeta = true;
 					if (m_msaaActive) m_dirtyBlend = true;
@@ -4597,7 +4615,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				m_tss[p.stage][p.type] = p.val;
 				if (p.type == D3DTSS_TEXCOORDINDEX || p.type == D3DTSS_TEXTURETRANSFORMFLAGS)
 					m_dirtyFfpDraw = true;
-				if (p.stage == 0 || (p.stage == 1 && (m_matTag & 3u) == 1u)) m_dirtyBlend = true;
+				if (p.stage == 0 || p.stage == 1) m_dirtyBlend = true;
 				m_dirtyFfpPs = true;
 			}
 			break;
@@ -4646,13 +4664,20 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 			break;
 		}
 		case CmdOp::SetMaterial: {
-			const bool oldGloss = (m_mat.Power > 1.0f) &&
-			                      (m_mat.Specular.r > 0.02f || m_mat.Specular.g > 0.02f || m_mat.Specular.b > 0.02f);
+			const float oldSpecMax = (std::max)({ m_mat.Specular.r, m_mat.Specular.g, m_mat.Specular.b });
+			const bool oldGloss = (m_mat.Power >= 10.0f) && (oldSpecMax >= 0.12f);
+			const bool oldTrans = (m_mat.Diffuse.a < 0.99f);
 			m_mat = reinterpret_cast<const PaySetMaterial *>(body)->mat;
 			m_dirtyFfpDraw = true;
-			const bool newGloss = (m_mat.Power > 1.0f) &&
-			                      (m_mat.Specular.r > 0.02f || m_mat.Specular.g > 0.02f || m_mat.Specular.b > 0.02f);
-			if ((m_matTag & 3u) == 1u && (m_matTag & 8u) == 0u && newGloss != oldGloss) m_dirtyFfpPs = true;
+			const float newSpecMax = (std::max)({ m_mat.Specular.r, m_mat.Specular.g, m_mat.Specular.b });
+			const bool newGloss = (m_mat.Power >= 10.0f) && (newSpecMax >= 0.12f);
+			const bool newTrans = (m_mat.Diffuse.a < 0.99f);
+			if (newTrans != oldTrans) {
+				m_dirtyBlend = true;
+				m_dirtyFfpPs = true;
+			} else if ((m_matTag & 3u) == 1u && (m_matTag & 8u) == 0u && newGloss != oldGloss) {
+				m_dirtyFfpPs = true;
+			}
 			break;
 		}
 		case CmdOp::SetLight: {
@@ -4961,7 +4986,9 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				const bool isCutoutFoliage = (m_rs[D3DRS_ALPHABLENDENABLE] != 0 &&
 				                              m_rs[D3DRS_ALPHATESTENABLE] != 0 &&
 				                              m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS &&
-				                              m_rs[D3DRS_DESTBLEND] != D3DBLEND_ONE);
+				                              m_rs[D3DRS_DESTBLEND] != D3DBLEND_ONE &&
+				                              m_mat.Diffuse.a >= 0.99f &&
+				                              (m_matTag & 3u) != 1u);
 				if (m_worldRecActive && !m_sawSnapshot && m_csmSlot >= 0 && m_csmSlot < 2 &&
 				    m_curRtTex[0] == m_slotColorTex[m_csmSlot] && m_curDsv && iCnt > 0 &&
 				    m_rs[D3DRS_ZENABLE] != D3DZB_FALSE && m_rs[D3DRS_ZWRITEENABLE] != 0 &&
@@ -5235,7 +5262,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 			const auto &p = *reinterpret_cast<const PaySetMaterialTag *>(body);
 			if (m_matTag != p.tag) {
 				if ((m_matTag & 4u) != (p.tag & 4u)) m_dirtyFfpDraw = true;
-				if ((m_matTag & 3u) != (p.tag & 3u)) m_dirtyBlend = true;
+				if ((m_matTag & 0xBu) != (p.tag & 0xBu)) m_dirtyBlend = true;
 				m_matTag = p.tag;
 				m_dirtyFfpPs = true;
 			}

@@ -500,8 +500,8 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	float3 colorLin = SrgbToLinear(rawSrgb);
 	float4 matEnc = g_matMask.Load(int3(pix, 0));
 	uint packedMat = (uint)(matEnc.a * 255.0f + 0.5f);
-	uint matTag = packedMat >> 6u;
-	float tagCov = (weatherParams.z > 0.5f) ? saturate((float)(packedMat & 63u) / 63.0f) : 1.0f;
+	uint matTag = packedMat >> 5u;
+	float tagCov = (weatherParams.z > 0.5f) ? saturate((float)(packedMat & 31u) / 31.0f) : 1.0f;
 	float3 encN   = matEnc.rgb * 2.0f - 1.0f;
 	float  eLen2  = dot(encN, encN);
 	float3 geomN  = ReconstructNormalFromDepth(pix, relPosW);
@@ -512,7 +512,7 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	float3 Nshade = Nrelief;
 
 	float ssrMask = 0.0f;
-	float surfRough = (matTag == 1u) ? 0.24f : clamp(0.72f + microRoughDelta, 0.45f, 0.92f);
+	float surfRough = (matTag == 1u) ? 0.18f : ((matTag == 4u) ? 0.10f : clamp(0.72f + microRoughDelta, 0.45f, 0.92f));
 	float rainDamp  = 1.0f - saturate(weatherParams.x * 0.90f);
 	bool  sheltered = (ssrFlags.z > 0.5f);
 
@@ -533,11 +533,13 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		lit = lerp(lit, waterCol, wBlend);
 		ssrMask = wSsr * wBlend;
 	} else {
-		// Vehicle ClearCoat & Glass SSR mask: true dielectric Schlick Fresnel (F0=0.045 head-on -> rich paint, sleek gloss at grazing!)
-		if (featureFlags2.x > 0.5f && matTag == 1u) {
+		// Vehicle Paint (tag 1: UE4 MSM_ClearCoat) & Vehicle Glass (tag 4: MI_Vehicle_Glass_SA_VGD) SSR masks
+		if (featureFlags2.x > 0.5f && (matTag == 1u || matTag == 4u)) {
 			float ndvCar = saturate(dot(N, V));
-			float underGuard = smoothstep(-0.55f, -0.10f, N.z);
-			float fresCoat = 0.045f + 0.46f * pow(1.0f - ndvCar, 4.5f);
+			float underGuard = (matTag == 4u) ? smoothstep(-0.35f, 0.05f, N.z) : smoothstep(-0.55f, -0.10f, N.z);
+			float fresCoat = (matTag == 4u)
+				? (0.045f + 0.55f * pow(1.0f - ndvCar, 4.5f))
+				: (0.055f + 0.68f * pow(1.0f - ndvCar, 4.2f));
 			ssrMask = saturate(fresCoat * underGuard) * tagCov * fgCov;
 		}
 
