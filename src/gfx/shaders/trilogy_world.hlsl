@@ -34,9 +34,9 @@ cbuffer TrilogyWorldCB : register(b0) {
 	row_major float4x4 mCsmVP0;
 	row_major float4x4 mCsmVP1;
 	row_major float4x4 mCsmVP2;
-	float4 lightPosRad[16];
-	float4 lightDirType[16];
-	float4 lightColInt[16];
+	float4 lightPosRad[32];
+	float4 lightDirType[32];
+	float4 lightColInt[32];
 	float4 lightMeta;        // x = numLights, y = aoPower, z = taaEnabled, w = nightBlend
 };
 
@@ -280,8 +280,11 @@ float3 EvalTrilogySky(float3 viewDir, float3 origSkyLin)
 {
 	float elev = saturate(viewDir.z);
 	// Rich UE4 Trilogy sky gradient: deep California zenith fading into luminous atmospheric horizon
-	float3 gradSky = lerp(skyUpper.rgb, skyLower.rgb, pow(1.0f - elev, 2.35f));
-	float3 sky = lerp(origSkyLin, gradSky, (skyReflCol.w > 0.5f) ? 0.95f : 0.55f);
+	float3 gradSky = lerp(skyUpper.rgb, skyLower.rgb, pow(1.0f - elev, 2.25f));
+	// Soft luminous California horizon scatter band (adds real aerial perspective depth!)
+	float horizGlow = pow(1.0f - elev, 5.2f) * (1.0f - lightMeta.w * 0.72f) * (1.0f - saturate(weatherParams.x * 0.85f));
+	gradSky += lerp(skyLower.rgb, sunColor.rgb, 0.28f) * (horizGlow * 0.22f);
+	float3 sky = lerp(origSkyLin, gradSky, (skyReflCol.w > 0.5f) ? 0.96f : 0.55f);
 
 	// Night city horizon glow (Trilogy CityGlowAmount)
 	float cityGlow = skyLower.w * skylightCol.w;
@@ -316,22 +319,22 @@ float3 EvalTrilogySky(float3 viewDir, float3 origSkyLin)
 
 	// Expressive 2-Layer VGD Volumetric-Style Clouds (sunlit warm crests + shaded cool bellies!)
 	if (cloudLower.w > 0.5f && viewDir.z > 0.012f) {
-		float cloudDens = clamp(cloudUpper.w, 0.18f, 0.95f);
+		float cloudDens = clamp(cloudUpper.w, 0.28f, 0.96f);
 		float2 domeUv = viewDir.xy / (viewDir.z + 0.16f);
 		float t = depthTime.z * 0.0045f;
 		float n1 = Fbm3(domeUv * 1.05f + float2(t * 0.6f, t * 0.22f));
-		float n2 = Fbm3(domeUv * 2.35f - float2(t * 1.0f, -t * 0.42f) + float2(7.3f, 2.1f));
-		float shape = n1 * 0.62f + n2 * 0.38f;
-		float cCov = smoothstep(0.56f - cloudDens * 0.26f, 0.84f - cloudDens * 0.14f, shape);
-		cCov *= smoothstep(0.012f, 0.18f, viewDir.z) * saturate(cloudDens * 1.55f);
+		float n2 = Fbm3(domeUv * 2.45f - float2(t * 1.0f, -t * 0.42f) + float2(7.3f, 2.1f));
+		float shape = n1 * 0.60f + n2 * 0.40f;
+		float cCov = smoothstep(0.51f - cloudDens * 0.26f, 0.81f - cloudDens * 0.14f, shape);
+		cCov *= smoothstep(0.012f, 0.17f, viewDir.z) * saturate(cloudDens * 1.65f);
 
 		// Directional cloud top/bottom illumination toward sun (gives genuine 3D UE4 cumulus volume!)
-		float2 sunStep = sunDirW.xy * 0.08f;
+		float2 sunStep = sunDirW.xy * 0.085f;
 		float nSun = Fbm3((domeUv + sunStep) * 1.05f + float2(t * 0.6f, t * 0.22f));
-		float selfLit = saturate(0.55f + (shape - nSun) * 2.4f + n2 * 0.25f);
-		float hg = pow(saturate(vDotS), 4.0f) * 0.60f + 0.40f;
-		float3 cLit = lerp(cloudLower.rgb, cloudUpper.rgb * (1.18f + 0.38f * hg), selfLit);
-		cLit += sunColor.rgb * (pow(saturate(vDotS), 14.0f) * 0.42f * (1.0f - cCov * 0.45f));
+		float selfLit = saturate(0.56f + (shape - nSun) * 2.6f + n2 * 0.25f);
+		float hg = pow(saturate(vDotS), 4.0f) * 0.62f + 0.38f;
+		float3 cLit = lerp(cloudLower.rgb, cloudUpper.rgb * (1.22f + 0.42f * hg), selfLit);
+		cLit += sunColor.rgb * (pow(saturate(vDotS), 14.0f) * 0.46f * (1.0f - cCov * 0.42f));
 		sky = lerp(sky, cLit, cCov * 0.88f);
 	}
 
@@ -444,20 +447,21 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float3 shFill = lerp(float3(0.42f, 0.46f, 0.55f), saturate(skylightCol.rgb * 0.72f + float3(0.24f, 0.27f, 0.34f)), 0.50f);
 	lit = lerp(lit, lit * shFill, shadowMask * shAmt * 0.78f);
 
-	// 4) Classic Lighting Direct Sun Warmth, Tokuyoshi Specular-AA World Sheen, Ground Bounce & SkyLight Hemisphere
+	// 4) Classic Lighting Direct Sun Warmth, Golden-Hour Glow, Tokuyoshi Specular-AA World Sheen & SkyLight Hemisphere
 	float atm = (camPosW.w < 0.5f && matTag != 3u) ? skylightCol.w : 0.0f;
-	float sunDirect = ndotl * csmVis * rainDamp * lerp(0.44f, 0.14f, lightMeta.w);
+	float goldenHour = smoothstep(0.46f, 0.14f, sunDirW.z) * smoothstep(0.02f, 0.10f, sunDirW.z) * (1.0f - lightMeta.w) * rainDamp;
+	float sunDirect = ndotl * csmVis * rainDamp * (lerp(0.46f, 0.14f, lightMeta.w) + goldenHour * 0.22f);
 	float highlightGuard = 1.0f - smoothstep(0.45f, 0.92f, origLuma) * 0.55f;
 	lit += lit * sunColor.rgb * (sunDirect * atm * highlightGuard * (1.0f - emissiveProtect * 0.75f));
 
-	// Shimmer-free Tokuyoshi-clamped broad world sheen on sun-lit asphalt/stone/roofs
+	// Shimmer-free Tokuyoshi-clamped broad world sheen on sun-lit asphalt/stone/roofs (extra warm graze at Golden Hour!)
 	if (matTag == 0u && camPosW.w < 0.5f && lightMeta.w < 0.75f && atm > 0.05f) {
 		float dayF = 1.0f - smoothstep(0.35f, 0.75f, lightMeta.w);
-		float surfRough = clamp(lerp(0.64f, 0.82f, saturate(origLuma * 1.4f)) + saturate(viewZ * 0.004f) * 0.16f, 0.64f, 0.95f);
+		float surfRough = clamp(lerp(0.60f, 0.80f, saturate(origLuma * 1.4f)) + saturate(viewZ * 0.004f) * 0.16f, 0.60f, 0.95f);
 		float worldSpec = EvalGgxSpec(N, V, sunDirW.xyz, surfRough) * csmVis * rainDamp * dayF;
-		float fresWorld = 0.02f + 0.11f * pow(1.0f - ndotv, 4.0f);
-		lit += sunColor.rgb * min(worldSpec * (0.18f + fresWorld * 0.75f), 0.55f) * atm * (1.0f - emissiveProtect);
-		lit += skyReflCol.rgb * (fresWorld * saturate(N.z) * 0.10f * aoFinal * atm);
+		float fresWorld = 0.02f + 0.12f * pow(1.0f - ndotv, 4.0f);
+		lit += sunColor.rgb * min(worldSpec * (0.22f + goldenHour * 0.24f + fresWorld * 0.80f), 0.65f) * atm * (1.0f - emissiveProtect);
+		lit += skyReflCol.rgb * (fresWorld * saturate(N.z) * 0.11f * aoFinal * atm);
 	}
 
 	// Universal Ground Bounce (Trilogy GlobalParams) & SkyLight Lower-Hemisphere Uplighting
@@ -517,8 +521,8 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 			bool looksFoliage = (rawSrgb.g > rawSrgb.r * 1.15f) && (rawSrgb.g > rawSrgb.b * 1.22f) &&
 			                    (origLuma > 0.015f) && (origLuma < 0.35f) && (sat < 0.78f);
 			if (looksFoliage) {
-				float backLit = pow(saturate(dot(-V, sunDirW.xyz)), 3.0f) * 0.70f + 0.30f * saturate(sunDirW.z);
-				lit += float3(0.20f, 0.34f, 0.12f) * sunColor.rgb * (backLit * csmVis * rainDamp * 0.18f);
+				float backLit = pow(saturate(dot(-V, sunDirW.xyz)), 2.8f) * 0.72f + 0.28f * saturate(sunDirW.z);
+				lit += float3(0.22f, 0.36f, 0.12f) * sunColor.rgb * (backLit * csmVis * rainDamp * 0.28f);
 			}
 		}
 	}

@@ -170,9 +170,9 @@ struct alignas(16) TrilogyWorldCBData {
 	float mInvViewProj[16];
 	float mViewProj[16];
 	float mCsmVP[3][16];
-	float lightPosRad[16][4];
-	float lightDirType[16][4];
-	float lightColInt[16][4];
+	float lightPosRad[32][4];
+	float lightDirType[32][4];
+	float lightColInt[32][4];
 	float lightMeta[4];
 };
 

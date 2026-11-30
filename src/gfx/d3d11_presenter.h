@@ -20,13 +20,13 @@ struct GtaPointLight {
 	float pos[3]    = {};
 	float radius    = 0.0f;
 	float dir[3]    = {};
-	float type      = 0.0f; // 0=point, 1=spot/directional
+	float type      = 0.0f; // 0=CPointLight omni, 1=CPointLight spot, 2=CCorona streetlamp/headlight/taillight
 	float color[3]  = {};
 	float intensity = 0.0f;
 };
 
 struct FrameCameraParams {
-	static constexpr int kMaxLights = 16;
+	static constexpr int kMaxLights = 32;
 
 	float nearZ         = 0.9f;
 	float farZ          = 1000.0f;

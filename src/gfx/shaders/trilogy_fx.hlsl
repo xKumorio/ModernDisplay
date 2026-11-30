@@ -34,9 +34,9 @@ cbuffer TrilogyWorldCB : register(b0) {
 	row_major float4x4 mCsmVP0;
 	row_major float4x4 mCsmVP1;
 	row_major float4x4 mCsmVP2;
-	float4 lightPosRad[16];
-	float4 lightDirType[16];
-	float4 lightColInt[16];
+	float4 lightPosRad[32];
+	float4 lightDirType[32];
+	float4 lightColInt[32];
 	float4 lightMeta;        // x = numLights, y = aoPower, z = taaEnabled, w = nightBlend
 };
 
@@ -218,28 +218,33 @@ float3 EvalTrilogyWater(float3 posW, float3 V, float dist, float3 baseLin, float
 	}
 	float3 Nw = normalize(float3(-grad.x, -grad.y, 1.0f));
 
-	float3 waterBase = float3(0.0413f, 0.1134f, 0.1200f);
-	float3 waveCrest = float3(0.6350f, 0.9392f, 1.0000f);
+	float3 waterBase    = float3(0.038f, 0.118f, 0.132f);
+	float3 waterShallow = float3(0.085f, 0.245f, 0.255f);
+	float3 waveCrest    = float3(0.680f, 0.945f, 1.000f);
 	// Exact Trilogy Horizon Anti-Sparkle roughness ramp + Tokuyoshi anti-shimmer floor
-	float  roughness = clamp(0.22f + saturate(dist * 0.0006f) * 0.42f + (1.0f - distAtten) * 0.18f, 0.22f, 0.78f);
+	float  roughness = clamp(0.18f + saturate(dist * 0.0006f) * 0.44f + (1.0f - distAtten) * 0.18f, 0.18f, 0.78f);
 
 	float dayFactor = (sunDirW.w < 0.5f) ? saturate(sunDirW.z * 2.5f + 0.25f) : 0.18f;
-	float3 deepTint = waterBase * (0.45f + 0.85f * dayFactor) * lerp(float3(1,1,1), skylightCol.rgb * 1.4f, 0.45f);
-	float3 col = lerp(baseLin * 0.65f + deepTint * 0.55f, deepTint, 0.55f);
+	float baseL = Luma(baseLin);
+	float shallowMask = smoothstep(0.06f, 0.26f, baseL) * distAtten;
+	float3 deepTint = lerp(waterBase, waterShallow, shallowMask * 0.65f) * (0.48f + 0.88f * dayFactor) * lerp(float3(1,1,1), skylightCol.rgb * 1.45f, 0.45f);
+	float3 col = lerp(baseLin * 0.58f + deepTint * 0.58f, deepTint, 0.54f);
 
-	float crest = smoothstep(0.58f, 0.88f, h0) * distAtten * dayFactor;
-	col += waveCrest * (crest * 0.09f);
+	// Subtle sunlit wave crest + coastal white foam sparkle near shallow edges
+	float crest = smoothstep(0.56f, 0.86f, h0) * distAtten * dayFactor;
+	float foam = smoothstep(0.58f, 0.82f, Fbm3(posW.xy * 0.55f + float2(t * 0.35f, -t * 0.22f))) * shallowMask * 0.55f;
+	col += waveCrest * (crest * 0.10f + foam * 0.16f * (0.35f + 0.65f * dayFactor));
 
 	float ndotv = saturate(dot(Nw, V));
-	float fresnel = 0.025f + 0.975f * pow(1.0f - ndotv, 5.0f);
+	float fresnel = 0.03f + 0.97f * pow(1.0f - ndotv, 4.8f);
 	float3 reflDir = reflect(-V, Nw);
 	float3 skyEnv = lerp(lerp(skyLower.rgb, skyUpper.rgb, saturate(reflDir.z * 1.6f)), skyReflCol.rgb, 0.45f);
-	col = lerp(col, skyEnv, saturate(fresnel * 0.82f));
+	col = lerp(col, skyEnv, saturate(fresnel * 0.85f));
 
 	float spec = EvalGgxSpec(Nw, V, sunDirW.xyz, roughness) * csmVis * (1.0f - saturate(weatherParams.x * 0.90f));
-	col += sunColor.rgb * min(spec * (sunDirW.w < 0.5f ? 1.35f : 0.45f), 2.2f);
+	col += sunColor.rgb * min(spec * (sunDirW.w < 0.5f ? 1.55f : 0.50f), 2.5f);
 
-	outSsrMask = saturate(fresnel * 0.90f * (1.0f - roughness * 0.55f));
+	outSsrMask = saturate(fresnel * 0.92f * (1.0f - roughness * 0.52f));
 	return col;
 }
 
@@ -328,6 +333,7 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 			float3 cAcc = float3(0.0f, 0.0f, 0.0f);
 			[loop]
 			for (int i = 0; i < nLights; ++i) {
+				if (lightDirType[i].w > 1.5f) continue; // CCorona lights already have native GTA:SA coronas + HDR bloom!
 				float3 lPos = lightPosRad[i].xyz;
 				float3 lCol = SrgbToLinear(lightColInt[i].rgb) * lightColInt[i].w;
 				float3 camToL = lPos - camPosW.xyz;
@@ -446,11 +452,12 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		}
 	}
 
-	// 3) Live GTA:SA CPointLights + IES Headlights + Analytical Coronas (uses Nshade/wetRough so headlights shimmer on wet puddles!)
+	// 3) Live GTA:SA CPointLights + CCoronas Streetlamps/Headlights/Taillights (real PBR light pools & wet-asphalt spec!)
 	int nLights = (int)(lightMeta.x + 0.5f);
 	[branch]
 	if (nLights > 0 && featureFlags2.y > 0.001f) {
-		float nightBoost = lerp(0.55f, 1.15f, lightMeta.w);
+		float nightBoost = lerp(0.55f, 1.18f, lightMeta.w);
+		float coronaBoost = lerp(0.20f, 1.38f, saturate(lightMeta.w * 1.15f + weatherParams.x * 0.55f));
 		float3 lAcc = float3(0.0f, 0.0f, 0.0f);
 		[loop]
 		for (int i = 0; i < nLights; ++i) {
@@ -458,6 +465,7 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 			float  lRad = max(lightPosRad[i].w, 1.0f);
 			float3 lCol = SrgbToLinear(lightColInt[i].rgb) * lightColInt[i].w;
 			float  lType = lightDirType[i].w;
+			bool   isCoronaLight = (lType > 1.5f);
 
 			float3 toL = lPos - posW;
 			float d2 = dot(toL, toL);
@@ -465,30 +473,40 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 				float d = sqrt(max(d2, 1e-4f));
 				float3 L = toL / d;
 				float fall = saturate(1.0f - d / lRad);
-				float att = (fall * fall) / (1.0f + d2 * 0.06f);
-				if (lType > 0.5f) {
+				float att = (fall * fall) / (1.0f + d2 * (isCoronaLight ? 0.032f : 0.055f));
+				if (lType > 0.5f && lType < 1.5f) {
+					// Directional spot headlight (CPointLight type 1)
 					float3 sDir = normalize(lightDirType[i].xyz + float3(0.0f, 0.0f, 1e-5f));
 					float cone = saturate(dot(-L, sDir));
 					att *= smoothstep(0.42f, 0.88f, cone) * (0.75f + 0.25f * pow(cone, 6.0f));
+				} else if (isCoronaLight && lightDirType[i].z < -0.5f) {
+					// World streetlamp: warm downward-biased pool onto asphalt, curbs, cars & peds below!
+					float downDot = saturate(dot(-L, float3(0.0f, 0.0f, -1.0f)));
+					att *= (0.28f + 0.72f * smoothstep(0.05f, 0.65f, downDot));
 				}
 				float ndl = saturate(dot(Nshade, L));
-				float spc = EvalGgxSpec(Nshade, V, L, surfRough) * (isWater ? 0.85f : 0.45f);
-				lAcc += lCol * (colorLin * ndl * (isWater ? 0.25f : 0.55f) + spc) * att * fgCov;
+				float wetSpecBoost = isWater ? 0.90f : (lerp(0.45f, 1.15f, saturate(ssrMask * 1.4f)));
+				float spc = EvalGgxSpec(Nshade, V, L, surfRough) * wetSpecBoost;
+				float scale = isCoronaLight ? coronaBoost : nightBoost;
+				float diffW = isWater ? 0.22f : (isCoronaLight ? 0.42f : 0.55f);
+				lAcc += lCol * (colorLin * ndl * diffW + min(spc, 1.4f) * (isCoronaLight ? 0.52f : 1.0f)) * (att * fgCov * scale);
 			}
 
-			// Subtle depth-occluded analytical corona (uses Euclidean distW, never clips at screen edges!)
-			float3 camToL = lPos - camPosW.xyz;
-			float tProj = dot(camToL, rayDir);
-			if (tProj > 1.5f && tProj < min(distW + 0.35f, 160.0f)) {
-				float angDist = length(lPos - (camPosW.xyz + rayDir * tProj)) / max(tProj, 1.0f);
-				if (angDist < 0.065f) {
-					float core = exp(-angDist * angDist * 28000.0f) * 0.85f;
-					float aura = exp(-angDist * 52.0f) * 0.10f;
-					lAcc += lCol * (core + aura) * (1.0f - smoothstep(100.0f, 160.0f, tProj)) * 0.22f;
+			// Subtle depth-occluded analytical corona ONLY for CPointLights (CCoronas already render natively + HDR bloom!)
+			if (!isCoronaLight) {
+				float3 camToL = lPos - camPosW.xyz;
+				float tProj = dot(camToL, rayDir);
+				if (tProj > 1.5f && tProj < min(distW + 0.35f, 160.0f)) {
+					float angDist = length(lPos - (camPosW.xyz + rayDir * tProj)) / max(tProj, 1.0f);
+					if (angDist < 0.065f) {
+						float core = exp(-angDist * angDist * 28000.0f) * 0.85f;
+						float aura = exp(-angDist * 52.0f) * 0.10f;
+						lAcc += lCol * (core + aura) * (1.0f - smoothstep(100.0f, 160.0f, tProj)) * (0.22f * nightBoost);
+					}
 				}
 			}
 		}
-		lit += lAcc * (nightBoost * featureFlags2.y);
+		lit += lAcc * featureFlags2.y;
 	}
 
 	// 4) 2-Layer Exponential Height Fog (weighted by fgCov so MSAA sky edges stay 100% sharp!)

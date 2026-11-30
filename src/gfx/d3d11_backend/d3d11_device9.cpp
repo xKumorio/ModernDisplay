@@ -4628,8 +4628,9 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 		const float fStart = *(const float *)0x00B7C500;
 		if (fStart == fStart && fStart > 0.0f && fStart < 5000.0f) out.fogStart = fStart;
 
-		// Live CPointLights (headlights, streetlamps, fires, explosions, muzzle flashes)
-		// Exact GTA:SA 1.0 US tPointLight stride = 0x30 (48 bytes): CEntity* at +0x28, type at +0x2C!
+		// Live CPointLights (0x00C3F0E0, stride 0x30) + CCoronas::aCoronas (0x00C3E058, 64 x 0x3C)!
+		// Exact structs verified against gtasa-pc-matching (Coronas.h / PointLights.h).
+		int outCnt = 0;
 		const int totalLights = *(const int *)0x00C3F0D0;
 		if (totalLights > 0 && totalLights <= 64) {
 			struct RawPointLight {
@@ -4645,7 +4646,6 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 			};
 			static_assert(sizeof(RawPointLight) == 0x30, "GTA:SA CPointLight must be 48 bytes");
 			const auto *arr = reinterpret_cast<const RawPointLight *>(0x00C3F0E0);
-			int outCnt = 0;
 			const int lim = (totalLights < 32) ? totalLights : 32;
 			for (int i = 0; i < lim && outCnt < FrameCameraParams::kMaxLights; ++i) {
 				const RawPointLight &pl = arr[i];
@@ -4668,16 +4668,131 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 					dst.color[0] = pl.r * 1.00f;
 					dst.color[1] = pl.g * 0.976f;
 					dst.color[2] = pl.b * 0.855f;
-					dst.intensity = 1.25f;
+					dst.intensity = 1.35f;
 				} else {
 					dst.color[0] = pl.r;
 					dst.color[1] = pl.g;
 					dst.color[2] = pl.b;
-					dst.intensity = 1.0f;
+					dst.intensity = 1.05f;
 				}
 			}
-			out.numLights = outCnt;
 		}
+
+		// Harvest active CCoronas::aCoronas (streetlamps, traffic lights, car headlights/taillights, neon!)
+		// Gives authentic Trilogy PBR light pools & wet-asphalt reflections under every streetlamp & vehicle!
+		if (outCnt < FrameCameraParams::kMaxLights) {
+			struct RawCorona {
+				float    x, y, z;               // +0x00
+				uint32_t id;                    // +0x0C (0=empty, 1=sun core, 2=sun corona)
+				uint32_t pTex;                  // +0x10
+				float    size;                  // +0x14
+				float    normalAngle;           // +0x18
+				float    range;                 // +0x1C
+				float    pullTowardsCam;        // +0x20
+				float    heightAboveGround;     // +0x24
+				float    fadeSpeed;             // +0x28
+				uint8_t  r, g, b;               // +0x2C..0x2E
+				uint8_t  intensity;             // +0x2F
+				uint8_t  fadedIntensity;        // +0x30
+				uint8_t  registeredThisFrame;   // +0x31
+				uint8_t  flareType;             // +0x32 (0=none, 1=sun, 2=headlights)
+				uint8_t  reflType;              // +0x33
+				uint8_t  flags0;                // +0x34 (LOSCheck:1, OffScreen:1)
+				uint8_t  justCreated;           // +0x35
+				uint8_t  flags1;                // +0x36 (NeonFade:1, OnlyFromBelow:1, ValidHeight:1, WhiteCore:1, Attached:1)
+				uint8_t  pad37;                 // +0x37
+				uint32_t pEntityAttached;       // +0x38 (CEntity*)
+			};
+			static_assert(sizeof(RawCorona) == 0x3C, "GTA:SA CRegisteredCorona must be 60 bytes");
+
+			struct CandLight {
+				float dist2;
+				GtaPointLight light;
+			};
+			CandLight cands[64];
+			int candCnt = 0;
+
+			const auto *coronas = reinterpret_cast<const RawCorona *>(0x00C3E058);
+			for (int i = 0; i < 64; ++i) {
+				const RawCorona &co = coronas[i];
+				if (co.id <= 2u || co.flareType == 1u) continue; // skip empty slots & sun
+				const uint8_t effInt = co.fadedIntensity ? co.fadedIntensity : co.intensity;
+				if (effInt < 18u || !(co.size >= 0.08f && co.size <= 30.0f)) continue;
+				const int cSum = (int)co.r + (int)co.g + (int)co.b;
+				if (cSum < 36) continue;
+
+				float wx = co.x, wy = co.y, wz = co.z;
+				const bool attached = (co.pEntityAttached >= 0x00100000u && co.pEntityAttached < 0x7FFF0000u);
+				if (attached) {
+					const uintptr_t matPtr = *reinterpret_cast<const uintptr_t *>(co.pEntityAttached + 0x14u);
+					if (matPtr < 0x00100000u || matPtr >= 0x7FFF0000u) continue;
+					const float *m = reinterpret_cast<const float *>(matPtr);
+					// CMatrix layout: right(0..2), up(4..6), at(8..10), pos(12..14)
+					wx = m[0] * co.x + m[4] * co.y + m[8]  * co.z + m[12];
+					wy = m[1] * co.x + m[5] * co.y + m[9]  * co.z + m[13];
+					wz = m[2] * co.x + m[6] * co.y + m[10] * co.z + m[14];
+				}
+				if (!(wx == wx && wy == wy && wz == wz)) continue;
+
+				const float dx = wx - out.camPos[0];
+				const float dy = wy - out.camPos[1];
+				const float dz = wz - out.camPos[2];
+				const float d2 = dx * dx + dy * dy + dz * dz;
+				if (d2 > 115.0f * 115.0f) continue;
+
+				// Deduplicate against existing CPointLights (within 1.8m)
+				bool dup = false;
+				for (int j = 0; j < outCnt; ++j) {
+					const float ex = wx - out.lights[j].pos[0];
+					const float ey = wy - out.lights[j].pos[1];
+					const float ez = wz - out.lights[j].pos[2];
+					if (ex * ex + ey * ey + ez * ez < 3.24f) { dup = true; break; }
+				}
+				if (dup) continue;
+
+				// Deduplicate closely spaced twin coronas (e.g. dual streetlamp bulbs within 1.2m)
+				for (int j = 0; j < candCnt; ++j) {
+					const float ex = wx - cands[j].light.pos[0];
+					const float ey = wy - cands[j].light.pos[1];
+					const float ez = wz - cands[j].light.pos[2];
+					if (ex * ex + ey * ey + ez * ez < 1.44f) { dup = true; break; }
+				}
+				if (dup) continue;
+
+				CandLight &cl = cands[candCnt++];
+				cl.dist2 = d2;
+				cl.light.pos[0] = wx;
+				cl.light.pos[1] = wy;
+				cl.light.pos[2] = wz;
+				// World streetlamps cast generous ground pools (12-22m); attached vehicle lights cast tight crisp pools (7-14m)
+				float rad = attached ? (co.size * 9.5f + 6.0f) : (co.size * 11.5f + 10.0f);
+				if (rad < 6.5f) rad = 6.5f;
+				if (rad > (attached ? 14.5f : 23.0f)) rad = attached ? 14.5f : 23.0f;
+				cl.light.radius = rad;
+				cl.light.dir[0] = 0.0f;
+				cl.light.dir[1] = 0.0f;
+				cl.light.dir[2] = attached ? 0.0f : -1.0f;
+				cl.light.type   = 2.0f; // CCorona light pool (no redundant analytical orb)
+				cl.light.color[0] = (float)co.r * (1.0f / 255.0f);
+				cl.light.color[1] = (float)co.g * (1.0f / 255.0f);
+				cl.light.color[2] = (float)co.b * (1.0f / 255.0f);
+				const float normInt = (float)effInt * (1.0f / 255.0f);
+				cl.light.intensity = normInt * (attached ? 0.92f : 1.28f);
+			}
+
+			// Pick closest active coronas first (partial selection sort — max 32 slots, ~0.002 ms CPU!)
+			const int need = FrameCameraParams::kMaxLights - outCnt;
+			const int take = (candCnt < need) ? candCnt : need;
+			for (int k = 0; k < take; ++k) {
+				int best = k;
+				for (int j = k + 1; j < candCnt; ++j) {
+					if (cands[j].dist2 < cands[best].dist2) best = j;
+				}
+				if (best != k) std::swap(cands[k], cands[best]);
+				out.lights[outCnt++] = cands[k].light;
+			}
+		}
+		out.numLights = outCnt;
 	} __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
