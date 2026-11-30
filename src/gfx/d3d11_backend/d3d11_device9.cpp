@@ -4984,7 +4984,8 @@ HRESULT D3D11Device9::FinishPresent()
 		// ~BoundTexPin() calls RetainBoundTextures(m_cmdBuf[m_writeSlot]) before releasing the pin refs.
 		BoundTexPin boundPin(this);
 		// Single-device D3D11 context is strictly GPU FIFO-ordered -> needGpuSlotFence=false avoids redundant CPU GPU-wait.
-		m_presenter.SubmitFrame(slot, m_curFrameId, g_cfg.asyncPresent, m_isMinimized, m_curInputQpc,
+		m_presenter.SubmitFrame(slot, m_curFrameId, g_cfg.asyncPresent,
+		                        m_isMinimized || (m_deactivating && !m_startupBorderlessInvert), m_curInputQpc,
 		                        m_hasDepthThisFrame, &m_curCamParams, m_frontEndFrame,
 		                        ExecuteFrameCallback, this, false, m_curTargetFps, m_curTargetPresentQpc);
 		const float subMs = prof ? ProfTicksToMs(ProfQpcNow() - tSubStart) : 0.0f;
@@ -5479,9 +5480,8 @@ void D3D11Device9::RecoverTaskbarPresence(bool forceAddTab)
 		Log("Window: recovered missing taskbar state (lostVis=%d, badEx=%d, popupNoMin=%d, min=%d, fg=%d, st=0x%08lX, ex=0x%08lX)",
 		    lostVis ? 1 : 0, badEx ? 1 : 0, popupNoMin ? 1 : 0, iconic ? 1 : 0, fg ? 1 : 0,
 		    (unsigned long)st, (unsigned long)ex);
-	} else if (forceAddTab && m_hasPresented) {
-		EnsureTaskbarTab(m_gameHwnd);
 	}
+	(void)forceAddTab;
 }
 
 LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -5498,14 +5498,23 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 	if (self && hwnd == self->m_gameHwnd) {
 		if (msg == WM_CLOSE || msg == WM_DESTROY) self->m_closing = true;
 		if (msg == kMsgDeferMinimize) {
-			if (!self->m_closing && self->m_borderless && !self->m_isForeground && !IsIconic(hwnd) &&
-			    !ShouldSkipAutoMinimize(hwnd)) {
+			if (!self->m_closing && self->m_borderless && !self->m_startupBorderlessInvert &&
+			    !self->m_isForeground && !IsIconic(hwnd) && !ShouldSkipAutoMinimize(hwnd)) {
+				// Never call ShowWindow(SW_SHOWMINNOACTIVE) while RenderThread is inside IDXGISwapChain::Present():
+				// concurrent DXGI FLIP_DISCARD Present + Win32k minimize can deadlock DWM/HWND locks.
+				if (self->m_presenter.IsPresentInFlight() && wp < 40) {
+					Sleep(1);
+					PostMessageA(hwnd, kMsgDeferMinimize, wp + 1, 0);
+					return 0;
+				}
 				self->m_inOwnResize = true;
 				ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
 				self->m_inOwnResize = false;
 				self->m_isMinimized = true;
-				self->RecoverTaskbarPresence(true);
+				self->RecoverTaskbarPresence(false);
 				ClipCursor(nullptr);
+			} else {
+				self->m_deactivating = false;
 			}
 			return 0;
 		}
@@ -5697,7 +5706,8 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 					LRESULT res = callPrev(hwnd, msg, wp, lp);
 					ClipCursor(nullptr);
 					if (self->m_borderless) {
-						if (!self->m_closing) PostMessageA(hwnd, kMsgDeferMinimize, 0, 0);
+						if (!self->m_closing && !self->m_startupBorderlessInvert)
+							PostMessageA(hwnd, kMsgDeferMinimize, 0, 0);
 						POINT after = {}; RECT monRc = {}; UINT hz = 60;
 						QueryMonitorRect(hwnd, monRc, hz);
 						if (GetCursorPos(&after) && after.x <= monRc.left + 4 && after.y <= monRc.top + 4) {

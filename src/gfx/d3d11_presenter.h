@@ -89,6 +89,7 @@ public:
 	void WaitForSlot(int slot);
 	void WaitForSlotCpu(int slot);
 	void WaitSubmitIdle();
+	bool IsPresentInFlight() const { return InterlockedCompareExchange(&m_presentInFlight, 0, 0) != 0; }
 	bool CanShareRenderTargets() const;
 	void SubmitFrame(int slot, uint64_t frameId, bool async, bool isMinimized = false,
 	                 int64_t inputSampleQpc = 0, bool hasDepth = false,
@@ -138,6 +139,7 @@ private:
 	void RenderHudOverlay();
 
 	HWND                      m_hwnd = nullptr;
+	mutable volatile LONG     m_presentInFlight = 0;
 	ID3D11Device             *m_dev = nullptr;
 	ID3D11DeviceContext      *m_ctx = nullptr;
 	IDXGIFactory5            *m_factory = nullptr;

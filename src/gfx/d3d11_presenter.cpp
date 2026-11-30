@@ -1242,11 +1242,13 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	const UINT syncInterval = g_cfg.vsync ? 1u : 0u;
 	UINT flags = !syncInterval && m_tearingSupported ? DXGI_PRESENT_ALLOW_TEARING : 0u;
 	m_reflex.MarkFrame(qf.frameId, RM_PRESENT_START);
+	InterlockedExchange(&m_presentInFlight, 1);
 	HRESULT hr = m_swapChain->Present(syncInterval, flags);
 	if (hr == DXGI_ERROR_INVALID_CALL && flags != 0) {
 		flags = 0;
 		hr = m_swapChain->Present(0, 0);
 	}
+	InterlockedExchange(&m_presentInFlight, 0);
 	m_reflex.MarkFrame(qf.frameId, RM_PRESENT_END);
 	LARGE_INTEGER nowQpc = {};
 	QueryPerformanceCounter(&nowQpc);
