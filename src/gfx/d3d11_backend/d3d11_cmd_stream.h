@@ -441,8 +441,10 @@ public:
 	                     ID3D11Texture2D *const actorTex[2], ID3D11RenderTargetView *const hudRtv[2],
 	                     bool hasDirectDepth = false, ID3D11RenderTargetView *const matMaskRtv[2] = nullptr);
 	void BindMsaaSlotTargets(ID3D11Texture2D *const msaaColorTex[2], ID3D11RenderTargetView *const msaaColorRtv[2],
+	                         ID3D11ShaderResourceView *const msaaColorSrv[2],
 	                         ID3D11DepthStencilView *const msaaDepthDsv[2], ID3D11ShaderResourceView *const msaaDepthSrv[2],
 	                         ID3D11RenderTargetView *const msaaMatMaskRtv[2], ID3D11ShaderResourceView *const msaaMatMaskSrv[2],
+	                         ID3D11RenderTargetView *const colorRtv[2],
 	                         ID3D11DepthStencilView *const depthDsv[2], UINT msaaSamples, UINT msaaW, UINT msaaH);
 
 	using After3DFn = void (*)(void *user, int slot, ID3D11DeviceContext *ctx, const ExecuteResult &execRes);
@@ -829,10 +831,12 @@ private:
 	bool                    m_slotDirectDepthOk   = false;
 	ID3D11Texture2D          *m_slotMsaaColorTex[2]   = {};
 	ID3D11RenderTargetView   *m_slotMsaaColorRtv[2]   = {};
+	ID3D11ShaderResourceView *m_slotMsaaColorSrv[2]   = {};
 	ID3D11DepthStencilView   *m_slotMsaaDepthDsv[2]   = {};
 	ID3D11ShaderResourceView *m_slotMsaaDepthSrv[2]   = {};
 	ID3D11RenderTargetView   *m_slotMsaaMatMaskRtv[2] = {};
 	ID3D11ShaderResourceView *m_slotMsaaMatMaskSrv[2] = {};
+	ID3D11RenderTargetView   *m_slotColorRtv[2]       = {};
 	ID3D11DepthStencilView   *m_slotDepthDsv[2]       = {};
 	UINT                      m_slotMsaaSamples       = 1;
 	UINT                      m_slotMsaaW             = 0;

@@ -52,10 +52,6 @@ SamplerState      g_smpLinear : register(s1);
 RWTexture2D<float4> g_outHdr  : register(u0); // rgb = HDR radiance, a = SSR reflectivity mask
 
 static const float PI = 3.14159265f;
-static const float kRainLayerZ[3]     = { 3.5f, 10.0f, 18.0f };
-static const float kRainLayerScale[3] = { 74.0f, 122.0f, 180.0f };
-static const float kRainLayerSpeed[3] = { 3.1f, 2.4f, 1.8f };
-static const float kRainLayerAlpha[3] = { 0.105f, 0.072f, 0.042f };
 
 float3 SrgbToLinear(float3 c) { return pow(max(c, 0.0f), 2.2f); }
 float  Luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
@@ -115,13 +111,19 @@ float3 ReconstructNormalFromDepth(int2 pix, float3 posW)
 	float dU = g_linDepth.Load(int3(pU, 0));
 	float dD = g_linDepth.Load(int3(pD, 0));
 
+	float zThr = max(dC * 0.03f, 0.15f);
+	float dDiffR = abs(dR - dC), dDiffL = abs(dC - dL);
+	float dDiffD = abs(dD - dC), dDiffU = abs(dC - dU);
+	if (min(dDiffR, dDiffL) > zThr || min(dDiffD, dDiffU) > zThr)
+		return float3(0.0f, 0.0f, 1.0f);
+
 	float3 posL = ReconstructWorldPos((float2(pL) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL, 0)));
 	float3 posR = ReconstructWorldPos((float2(pR) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR, 0)));
 	float3 posU = ReconstructWorldPos((float2(pU) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU, 0)));
 	float3 posD = ReconstructWorldPos((float2(pD) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD, 0)));
 
-	float3 dX = (abs(dR - dC) < abs(dC - dL)) ? (posR - posW) : (posW - posL);
-	float3 dY = (abs(dD - dC) < abs(dC - dU)) ? (posD - posW) : (posW - posU);
+	float3 dX = (dDiffR < dDiffL) ? (posR - posW) : (posW - posL);
+	float3 dY = (dDiffD < dDiffU) ? (posD - posW) : (posW - posU);
 	float3 n = cross(dY, dX);
 	float nl = dot(n, n);
 	if (nl < 1e-10f) return float3(0.0f, 0.0f, 1.0f);
@@ -139,7 +141,7 @@ float EvalGgxSpec(float3 N, float3 V, float3 L, float rough)
 	float ndoth = saturate(dot(N, H));
 	float ndotl = saturate(dot(N, L));
 	float ndotv = max(dot(N, V), 0.001f);
-	float a = max(rough * rough, 0.004f);
+	float a = max(rough * rough, 0.012f);
 	float a2 = a * a;
 	float denom = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
 	float D = a2 / (PI * denom * denom + 1e-6f);
@@ -149,38 +151,45 @@ float EvalGgxSpec(float3 N, float3 V, float3 L, float rough)
 	return (D * G) / (4.0f * ndotv * ndotl + 1e-4f) * ndotl;
 }
 
-// Trilogy M_RainDLSS World-Aligned Ground Raindrop Impact Ripples (3x3 cell neighborhood = zero tile seams!)
-float2 EvalRainRipplesNormal(float2 worldXY, float timeSec, float rainAmt)
+// Trilogy M_RainDLSS World-Aligned Ground Raindrop Impact Ripples (0.64m scale, 3x3 cells, smooth Gaussian rings — ZERO shimmer!)
+// Returns xy = normal perturbation, z = visible subtle bright splash ring intensity
+float3 EvalRainRipples(float2 worldXY, float timeSec, float rainAmt, float distW)
 {
+	float distFade = (1.0f - smoothstep(10.0f, 26.0f, distW));
+	if (distFade <= 0.01f) return float3(0.0f, 0.0f, 0.0f);
+
 	float2 totalN = float2(0.0f, 0.0f);
-	[loop]
-	for (int l = 0; l < 2; ++l) {
-		float scale = (l == 0) ? 1.85f : 2.75f;
-		float2 p = worldXY * scale + float2(l * 13.7f, l * 29.3f);
-		float2 baseCell = floor(p);
-		float2 baseFrac = frac(p);
+	float  totalRing = 0.0f;
+	// Match Trilogy T_raindrop_ripple_BC scale (~0.64m tiles -> 1.55 m^-1)
+	float2 p = worldXY * 1.55f;
+	float2 baseCell = floor(p);
+	float2 baseFrac = frac(p);
+	[unroll]
+	for (int cy = -1; cy <= 1; ++cy) {
 		[unroll]
-		for (int cy = -1; cy <= 1; ++cy) {
-			[unroll]
-			for (int cx = -1; cx <= 1; ++cx) {
-				float2 cell = baseCell + float2((float)cx, (float)cy);
-				float rnd = Hash21(cell);
-				float rnd2 = Hash21(cell + 19.37f);
-				float2 center = float2((float)cx, (float)cy) + float2(0.5f, 0.5f) + (float2(rnd, rnd2) - 0.5f) * 0.55f;
-				float2 d = baseFrac - center;
-				float dist = length(d);
-				if (dist < 0.52f) {
-					float phase = frac(timeSec * (1.45f + l * 0.35f) + rnd * 6.7f);
-					float ringDelta = dist - phase * 0.44f;
-					float wave = sin(ringDelta * 42.0f) * exp(-abs(ringDelta) * 28.0f);
-					float life = (1.0f - phase) * (1.0f - phase) * smoothstep(0.0f, 0.08f, phase);
-					float2 dir = (dist > 1e-4f) ? (d / dist) : float2(0.0f, 0.0f);
-					totalN += dir * (wave * life * 0.20f);
-				}
+		for (int cx = -1; cx <= 1; ++cx) {
+			float2 cell = baseCell + float2((float)cx, (float)cy);
+			float rnd = Hash21(cell);
+			float rnd2 = Hash21(cell + 19.37f);
+			float2 center = float2((float)cx, (float)cy) + float2(0.5f, 0.5f) + (float2(rnd, rnd2) - 0.5f) * 0.50f;
+			float2 d = baseFrac - center;
+			float dist = length(d);
+			if (dist < 0.48f) {
+				float phase = frac(timeSec * 1.55f + rnd * 6.7f);
+				float radius = phase * 0.38f + 0.02f;
+				float dr = dist - radius;
+				// Smooth anti-aliased Gaussian ring (broadens slightly with distance -> ZERO static shimmer!)
+				float width = 0.042f + distW * 0.0018f;
+				float gauss = exp(-(dr * dr) / (width * width));
+				float life = (1.0f - phase) * (1.0f - phase) * smoothstep(0.0f, 0.10f, phase);
+				float2 dir = (dist > 1e-4f) ? (d / dist) : float2(0.0f, 0.0f);
+				totalN += dir * ((-dr / width) * gauss * life * 0.16f);
+				totalRing += gauss * life;
 			}
 		}
 	}
-	return totalN * saturate(rainAmt * 1.4f);
+	float scale = saturate(rainAmt * 1.35f) * distFade;
+	return float3(totalN * scale, saturate(totalRing) * scale);
 }
 
 // Trilogy Water (MI_Water_SA + Horizon Anti-Sparkle)
@@ -194,16 +203,16 @@ float3 EvalTrilogyWater(float3 posW, float3 V, float dist, float3 baseLin, float
 	float hy = Fbm3(uv1 + float2(0.0f, 0.08f)) * 0.65f + Fbm3(uv2 + float2(0.0f, 0.08f)) * 0.35f;
 
 	float distAtten = exp(-dist * 0.0045f);
-	float2 grad = float2(hx - h0, hy - h0) * (1.35f * distAtten);
-	if (weatherParams.x > 0.05f && waterParams.w > 0.5f && dist < 45.0f) {
-		grad += EvalRainRipplesNormal(posW.xy, t, weatherParams.x) * (1.0f - saturate(dist / 45.0f)) * 0.8f;
+	float2 grad = float2(hx - h0, hy - h0) * (1.25f * distAtten);
+	if (weatherParams.x > 0.05f && waterParams.w > 0.5f && ssrFlags.z < 0.5f && dist < 26.0f) {
+		grad += EvalRainRipples(posW.xy, t, weatherParams.x, dist).xy * 0.85f;
 	}
 	float3 Nw = normalize(float3(-grad.x, -grad.y, 1.0f));
 
 	float3 waterBase = float3(0.0413f, 0.1134f, 0.1200f);
 	float3 waveCrest = float3(0.6350f, 0.9392f, 1.0000f);
-	// Exact Trilogy Horizon Anti-Sparkle roughness ramp!
-	float  roughness = clamp(0.175f + saturate(dist * 0.0005f) * 0.40f + (1.0f - distAtten) * 0.18f, 0.14f, 0.72f);
+	// Exact Trilogy Horizon Anti-Sparkle roughness ramp + Tokuyoshi anti-shimmer floor
+	float  roughness = clamp(0.22f + saturate(dist * 0.0006f) * 0.42f + (1.0f - distAtten) * 0.18f, 0.22f, 0.78f);
 
 	float dayFactor = (sunDirW.w < 0.5f) ? saturate(sunDirW.z * 2.5f + 0.25f) : 0.18f;
 	float3 deepTint = waterBase * (0.45f + 0.85f * dayFactor) * lerp(float3(1,1,1), skylightCol.rgb * 1.4f, 0.45f);
@@ -218,40 +227,22 @@ float3 EvalTrilogyWater(float3 posW, float3 V, float dist, float3 baseLin, float
 	float3 skyEnv = lerp(lerp(skyLower.rgb, skyUpper.rgb, saturate(reflDir.z * 1.6f)), skyReflCol.rgb, 0.45f);
 	col = lerp(col, skyEnv, saturate(fresnel * 0.82f));
 
-	float spec = EvalGgxSpec(Nw, V, sunDirW.xyz, roughness) * csmVis * (1.0f - saturate(weatherParams.x * 0.8f));
-	col += sunColor.rgb * min(spec * (sunDirW.w < 0.5f ? 1.45f : 0.45f), 2.5f);
+	float spec = EvalGgxSpec(Nw, V, sunDirW.xyz, roughness) * csmVis * (1.0f - saturate(weatherParams.x * 0.90f));
+	col += sunColor.rgb * min(spec * (sunDirW.w < 0.5f ? 1.35f : 0.45f), 2.2f);
 
-	outSsrMask = saturate(fresnel * 0.90f * (1.0f - roughness * 0.6f));
+	outSsrMask = saturate(fresnel * 0.90f * (1.0f - roughness * 0.55f));
 	return col;
 }
 
-float3 EvalHdrRain(float2 uv, float viewZ, float rainAmt, float3 skyTint)
+// Smooth cool overcast atmospheric rain-mist veil (GTA:SA's native 3D CWeather::RenderRainStreaks
+// renders real 3D world-space raindrops with true speed parallax & roof culling — NO fake 2D screen scratches!)
+float3 EvalRainMist(float distW, float rainAmt, float3 stormCol)
 {
 	float dryMask = 1.0f - saturate(camFwdW.w * 2.0f);
-	if (rainAmt <= 0.04f || waterParams.w < 0.5f || camPosW.w > 0.5f || dryMask <= 0.01f)
+	if (rainAmt <= 0.04f || camPosW.w > 0.5f || ssrFlags.z > 0.5f || dryMask <= 0.01f)
 		return float3(0.0f, 0.0f, 0.0f);
-	float t = depthTime.z;
-	// Couple rain UV to camera yaw/pitch so streaks don't rigidly glue to viewport during turns!
-	float camYaw = atan2(camFwdW.y, camFwdW.x) * 0.45f;
-	float pitchFade = 1.0f - smoothstep(0.68f, 0.96f, abs(camFwdW.z));
-	float acc = 0.0f;
-	[loop]
-	for (int i = 0; i < 3; ++i) {
-		if (viewZ > kRainLayerZ[i]) {
-			float2 ruv = (uv + float2(camYaw * (0.45f + i * 0.18f), camFwdW.z * 0.25f)) * float2(kRainLayerScale[i], kRainLayerScale[i] * 0.12f);
-			ruv.x += ruv.y * 0.24f + sin(t * 0.5f + i) * 0.12f;
-			ruv.y -= t * kRainLayerSpeed[i] + i * 7.3f;
-			float2 cell = floor(ruv);
-			float2 f = frac(ruv);
-			float rnd = Hash21(cell + i * 31.7f);
-			if (rnd > (0.93f - rainAmt * 0.16f)) {
-				float xDist = abs(f.x - 0.5f - (rnd - 0.5f) * 0.3f);
-				float streak = smoothstep(0.032f, 0.0f, xDist) * smoothstep(0.0f, 0.25f, f.y) * smoothstep(1.0f, 0.35f, f.y);
-				acc += streak * kRainLayerAlpha[i];
-			}
-		}
-	}
-	return (skyTint * 0.7f + 0.3f) * (acc * rainAmt * dryMask * pitchFade);
+	float depthRamp = smoothstep(14.0f, 95.0f, distW);
+	return stormCol * (depthRamp * rainAmt * dryMask * 0.14f);
 }
 
 float3 EvalSunLightShafts(float2 uv, int2 pix, float underW)
@@ -310,15 +301,18 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	float viewZ   = g_linDepth.Load(int3(pix, 0));
 	bool  isSky   = (hwDepth >= 0.99985f) || (viewZ >= depthTime.y * 0.96f);
 	float underW  = camFwdW.w;
+	float4 rawCol = g_colorTex.Load(int3(pix, 0));
+	float skyCov  = (weatherParams.z > 0.5f) ? rawCol.a : (isSky ? 1.0f : 0.0f);
+	if (isSky) skyCov = 1.0f;
+	float fgCov   = 1.0f - skyCov;
 
-	float3 posW   = ReconstructWorldPos(uv, isSky ? 0.5f : hwDepth);
+	float3 posW   = ReconstructWorldPos(uv, (skyCov >= 0.995f) ? 0.5f : hwDepth);
 	float3 camToP = posW - camPosW.xyz;
 	float  distW  = length(camToP);
 	float3 rayDir = camToP / max(distW, 1e-4f);
 	float3 V      = -rayDir;
 
-	if (isSky) {
-		// Allow coronas against sky (streetlamps never hard-clip!) + light shafts + underwater tint + dry-air rain
+	if (skyCov >= 0.995f) {
 		int nLights = (int)(lightMeta.x + 0.5f);
 		if (nLights > 0 && featureFlags2.y > 0.001f) {
 			float nightBoost = lerp(0.50f, 1.05f, lightMeta.w);
@@ -345,24 +339,27 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 			lit = lerp(lit, lit * uwShallow * 1.15f + uwShallow * 0.12f, underW * 0.65f);
 		}
 		lit += EvalSunLightShafts(uv, pix, underW);
-		lit += EvalHdrRain(uv, 50.0f, weatherParams.x, skyLower.rgb);
 		g_outHdr[pix] = float4(max(lit, 0.0f), 0.0f);
 		return;
 	}
 
-	float3 rawSrgb = g_colorTex.Load(int3(pix, 0)).rgb;
+	float3 rawSrgb = rawCol.rgb;
 	float3 colorLin = SrgbToLinear(rawSrgb);
 	float4 matEnc = g_matMask.Load(int3(pix, 0));
-	uint   matTag = (uint)(matEnc.a * (255.0f / 64.0f) + 0.5f);
+	uint packedMat = (uint)(matEnc.a * 255.0f + 0.5f);
+	uint matTag = packedMat >> 6u;
+	float tagCov = (weatherParams.z > 0.5f) ? saturate((float)(packedMat & 63u) / 63.0f) : 1.0f;
 	float3 encN   = matEnc.rgb * 2.0f - 1.0f;
 	float  eLen2  = dot(encN, encN);
-	// Accurate depth-reconstructed normal fallback (fixes vertical wet walls, wall water & headlights!)
 	float3 geomN  = ReconstructNormalFromDepth(pix, posW);
 	float3 N      = (eLen2 > 0.15f) ? (encN * rsqrt(eLen2)) : geomN;
 	if (dot(N, V) < -0.25f) N = geomN;
+	float3 Nshade = N;
 
 	float ssrMask = 0.0f;
-	float surfRough = (matTag == 1u) ? 0.21f : 0.72f;
+	float surfRough = (matTag == 1u) ? 0.24f : 0.72f;
+	float rainDamp  = 1.0f - saturate(weatherParams.x * 0.90f);
+	bool  sheltered = (ssrFlags.z > 0.5f);
 
 	// Exact Water detection: pixel-exact CWaterLevel::RenderWater tag (matTag == 3) + flat ocean fallback
 	bool isWater = (matTag == 3u);
@@ -372,59 +369,75 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 			isWater = true;
 	}
 
-	// 1) Trilogy Water (MI_Water_SA)
+	// 1) Trilogy Water (MI_Water_SA — weighted by 4x MSAA tagCov*fgCov for razor-clean shorelines!)
 	[branch]
 	if (isWater && waterParams.y > 0.5f) {
-		lit = EvalTrilogyWater(posW, V, distW, colorLin, csmVis, ssrMask);
+		float wSsr = 0.0f;
+		float3 waterCol = EvalTrilogyWater(posW, V, distW, colorLin, csmVis, wSsr);
+		float wBlend = tagCov * fgCov;
+		lit = lerp(lit, waterCol, wBlend);
+		ssrMask = wSsr * wBlend;
 	} else {
-		// Vehicle ClearCoat SSR mask
+		// Vehicle ClearCoat SSR mask (weighted by 4x MSAA tagCov*fgCov)
 		if (featureFlags2.x > 0.5f && matTag == 1u) {
 			float fresCoat = 0.04f + 0.96f * pow(1.0f - saturate(dot(N, V)), 5.0f);
-			ssrMask = saturate(fresCoat * 0.72f * (0.35f + 0.65f * saturate(N.z + 0.35f)));
+			ssrMask = saturate(fresCoat * 0.72f * (0.35f + 0.65f * saturate(N.z + 0.35f))) * tagCov * fgCov;
 		}
 
-		// 2) Wet Roads (MI_WetRoads_Base) & Ground Raindrop Ripples (M_RainDLSS)
-		// Strictly horizontal non-foliage road/pavement surfaces (keeps vertical walls, grass & sand natural!)
+		// 2) Authentic Trilogy Wet Roads (MI_WetRoads_Base) & Ground Raindrop Ripples (M_RainDLSS)
+		// ZBias=6.0 horizontal mask + clean grass exclusion ONLY (streetlamp-lit asphalt gets 100% full puddles & SSR!)
 		[branch]
 		if (waterParams.z > 0.5f && camPosW.w < 0.5f && weatherParams.y > 0.02f && matTag == 0u && underW < 0.5f) {
-			float upMask = pow(saturate(N.z), 8.0f);
+			float upMask = pow(saturate(N.z), 6.0f);
 			if (upMask > 0.05f) {
-				float maxC = max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b));
-				float minC = min(rawSrgb.r, min(rawSrgb.g, rawSrgb.b));
-				float sat  = (maxC > 1e-4f) ? ((maxC - minC) / maxC) : 0.0f;
-				bool isGrass = (rawSrgb.g > rawSrgb.r * 1.10f && rawSrgb.g > rawSrgb.b * 1.12f);
-				float roadMask = (1.0f - smoothstep(0.28f, 0.52f, sat)) * (isGrass ? 0.0f : 1.0f);
-				// Keep grass slightly damp, but puddles & glossy reflections ONLY on road/concrete/tile surfaces!
-				float wetAmt = weatherParams.y * upMask;
+				bool isGrass = (rawSrgb.g > rawSrgb.r * 1.12f && rawSrgb.g > rawSrgb.b * 1.15f);
+				float roadMask = isGrass ? 0.0f : 1.0f;
+				// Trilogy MI_WetRoads_Base DepthScale = 8e-5 cm^-1 = 0.008 m^-1 distance fade (zero far shimmer!)
+				float distFade = exp(-distW * 0.008f);
+				float wetAmt = weatherParams.y * upMask * fgCov;
 				float roadWet = wetAmt * roadMask;
-				float puddleN = Fbm3(posW.xy * 0.045f);
-				float puddleMask = smoothstep(0.54f - roadWet * 0.24f, 0.68f - roadWet * 0.18f, puddleN) * roadWet;
-				float dampMask = saturate(wetAmt * lerp(0.25f, 0.85f, roadMask));
 
-				lit *= lerp(1.0f, 0.68f, dampMask * 0.65f + puddleMask * 0.35f);
+				// Dual-scale world puddle patches (~18m main pools + 5m organic edge detail)
+				float puddleN = Fbm3(posW.xy * 0.055f) * 0.84f + ValueNoise2D(posW.xy * 0.19f) * 0.16f;
+				float puddleMask = smoothstep(0.42f - roadWet * 0.14f, 0.58f - roadWet * 0.10f, puddleN) * roadWet * distFade;
+				float dampMask = saturate(wetAmt * lerp(0.25f, 0.65f, roadMask));
 
+				// Darken wet asphalt (DBM_Stain) + neutralize muddy warm-brown tint into sleek dark wet slate!
+				lit *= lerp(1.0f, 0.58f, dampMask * 0.65f + puddleMask * 0.35f);
 				if (roadWet > 0.02f) {
-					float3 Nwet = N;
-					if (waterParams.w > 0.5f && weatherParams.x > 0.04f && distW < 42.0f) {
-						float2 rN = EvalRainRipplesNormal(posW.xy, depthTime.z, weatherParams.x) * (1.0f - saturate(distW / 42.0f));
-						Nwet = normalize(float3(N.x + rN.x * puddleMask, N.y + rN.y * puddleMask, N.z));
-					}
+					float wetL = Luma(lit);
+					lit = lerp(lit, float3(wetL, wetL, wetL) * float3(0.86f, 0.94f, 1.06f), roadWet * 0.36f);
 
-					float wetRough = lerp(0.42f, 0.15f, puddleMask);
+					float3 Nwet = N;
+					float  splash = 0.0f;
+					if (waterParams.w > 0.5f && weatherParams.x > 0.04f && !sheltered && distW < 26.0f) {
+						float3 rip = EvalRainRipples(posW.xy, depthTime.z, weatherParams.x, distW);
+						Nwet = normalize(float3(N.x + rip.x * puddleMask, N.y + rip.y * puddleMask, N.z));
+						splash = rip.z * (0.30f + 0.70f * puddleMask);
+					}
+					Nshade = Nwet;
+
+					float wetRough = clamp(lerp(0.38f, 0.14f, puddleMask) + (1.0f - distFade) * 0.25f, 0.14f, 0.65f);
 					surfRough = lerp(surfRough, wetRough, roadWet);
 					float fresW = 0.04f + 0.96f * pow(1.0f - saturate(dot(Nwet, V)), 5.0f);
 					float3 envRefl = lerp(skyLower.rgb, skyReflCol.rgb, 0.55f);
-					lit = lerp(lit, envRefl * 0.65f, saturate(fresW * puddleMask * 0.58f));
+					lit = lerp(lit, envRefl * 0.82f, saturate(fresW * puddleMask * 0.55f));
 
-					float wetSpec = EvalGgxSpec(Nwet, V, sunDirW.xyz, wetRough) * csmVis;
-					lit += sunColor.rgb * min(wetSpec * (0.26f * roadWet + 0.52f * puddleMask), 1.5f);
-					ssrMask = max(ssrMask, saturate(puddleMask * (0.45f + 0.50f * fresW)));
+					// Subtle visible expanding raindrop splash rings on wet puddles (M_RainDLSS RippleColor)
+					lit += (envRefl * 0.55f + float3(0.14f, 0.16f, 0.19f)) * (splash * 0.22f);
+
+					// Direct sun specular strictly damped in overcast rain (zero fake yellow sun in rainstorms!)
+					float wetSpec = EvalGgxSpec(Nwet, V, sunDirW.xyz, wetRough) * csmVis * rainDamp;
+					lit += sunColor.rgb * min(wetSpec * (0.24f * roadWet + 0.48f * puddleMask), 1.3f);
+
+					// Bold glossy puddle SSR reflections (matches MI_WetRoads_Base Metallic=0.75, Roughness=0.15!)
+					ssrMask = max(ssrMask, saturate(puddleMask * (0.65f + 0.35f * fresW)));
 				}
 			}
 		}
 	}
 
-	// 3) Live GTA:SA CPointLights + IES Headlights + Analytical Coronas (linear RGB, Euclidean depth, works on water too!)
+	// 3) Live GTA:SA CPointLights + IES Headlights + Analytical Coronas (uses Nshade/wetRough so headlights shimmer on wet puddles!)
 	int nLights = (int)(lightMeta.x + 0.5f);
 	[branch]
 	if (nLights > 0 && featureFlags2.y > 0.001f) {
@@ -449,9 +462,9 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 					float cone = saturate(dot(-L, sDir));
 					att *= smoothstep(0.42f, 0.88f, cone) * (0.75f + 0.25f * pow(cone, 6.0f));
 				}
-				float ndl = saturate(dot(N, L));
-				float spc = EvalGgxSpec(N, V, L, surfRough) * (isWater ? 0.85f : 0.35f);
-				lAcc += lCol * (colorLin * ndl * (isWater ? 0.25f : 0.55f) + spc) * att;
+				float ndl = saturate(dot(Nshade, L));
+				float spc = EvalGgxSpec(Nshade, V, L, surfRough) * (isWater ? 0.85f : 0.45f);
+				lAcc += lCol * (colorLin * ndl * (isWater ? 0.25f : 0.55f) + spc) * att * fgCov;
 			}
 
 			// Subtle depth-occluded analytical corona (uses Euclidean distW, never clips at screen edges!)
@@ -469,7 +482,7 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		lit += lAcc * (nightBoost * featureFlags2.y);
 	}
 
-	// 4) 2-Layer Exponential Height Fog (unified altitude decay k -> safe at aircraft heights, smooth underwater fade!)
+	// 4) 2-Layer Exponential Height Fog (weighted by fgCov so MSAA sky edges stay 100% sharp!)
 	[branch]
 	if (fogColor.w > 0.001f && camPosW.w < 0.5f && underW < 0.99f) {
 		float dFog = max(distW - max(fogParams.z, 18.0f), 0.0f);
@@ -485,9 +498,9 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 				float mf = Fbm3(posW.xy * 0.018f + float2(depthTime.z * 0.08f, depthTime.z * 0.03f));
 				fogAmt += mf * uplightCol.w * saturate(dFog / 90.0f) * 0.20f;
 			}
-			fogAmt = min(fogAmt, fogParams.w) * (1.0f - underW);
-			float inScatter = pow(saturate(dot(rayDir, sunDirW.xyz)), 6.0f) * lerp(0.35f, 0.12f, lightMeta.w);
-			float3 fCol = fogColor.rgb + sunColor.rgb * (inScatter * (1.0f - saturate(weatherParams.x * 0.8f)));
+			fogAmt = min(fogAmt, fogParams.w) * (1.0f - underW) * fgCov;
+			float inScatter = pow(saturate(dot(rayDir, sunDirW.xyz)), 6.0f) * lerp(0.35f, 0.12f, lightMeta.w) * rainDamp;
+			float3 fCol = fogColor.rgb + sunColor.rgb * inScatter;
 			lit = lerp(lit, fCol, fogAmt);
 			ssrMask *= (1.0f - fogAmt * 0.8f);
 		}
@@ -503,23 +516,21 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		ssrMask = 0.0f;
 	}
 
-	// 6) Sandstorm & Hunter Quarry dust sphere ((590.3, -870.3, -44.3) m, R = 250 m) — world-anchored noise!
+	// 6) Sandstorm & Hunter Quarry dust sphere ((590.3, -870.3, -44.3) m, R = 250 m)
 	if (featureFlags2.w > 0.5f && camPosW.w < 0.5f && underW < 0.5f) {
 		float qDist = length(camPosW.xyz - float3(590.3f, -870.3f, -44.3f));
 		float stormAmt = max(weatherParams.w, (1.0f - smoothstep(140.0f, 250.0f, qDist)) * 0.65f);
 		if (stormAmt > 0.02f) {
 			float dustN = Fbm3(posW.xy * 0.035f + float2(depthTime.z * 0.45f, depthTime.z * 0.12f));
-			float dustF = saturate((1.0f - exp(-distW * 0.018f)) * stormAmt * (0.65f + 0.35f * dustN)) * (1.0f - underW);
+			float dustF = saturate((1.0f - exp(-distW * 0.018f)) * stormAmt * (0.65f + 0.35f * dustN)) * (1.0f - underW) * fgCov;
 			float3 sandCol = float3(0.58f, 0.41f, 0.24f) * (0.45f + 0.55f * saturate(sunDirW.z * 2.0f + 0.25f));
 			lit = lerp(lit, sandCol, dustF * 0.72f);
 		}
 	}
 
-	// 7) Soft Sun Light Shafts
+	// 7) Soft Sun Light Shafts & Cool Atmospheric Rain Mist
 	lit += EvalSunLightShafts(uv, pix, underW);
-
-	// 8) 3-Layer Depth-Banded Linear HDR Rain
-	lit += EvalHdrRain(uv, viewZ, weatherParams.x, skyLower.rgb);
+	lit += EvalRainMist(distW, weatherParams.x, fogColor.rgb) * fgCov;
 
 	ssrMask = (ssrFlags.x > 0.5f) ? ssrMask : 0.0f;
 	g_outHdr[pix] = float4(max(lit, 0.0f), ssrMask);

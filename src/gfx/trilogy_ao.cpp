@@ -329,7 +329,8 @@ ID3D11ShaderResourceView *TrilogyAO::ComputeDepthAndAO(ID3D11DeviceContext *ctx,
 	cb.aoParams2[0]   = g_cfg.aoStrength;
 	cb.aoParams2[1]   = (float)numSlices;
 	cb.aoParams2[2]   = (float)stepsPerSide;
-	cb.aoParams2[3]   = (float)(m_frameIdx & 63u);
+	// Freeze GTAO temporal IGN rotation when TAA=0 so disoccluded edges never boil/shimmer during camera pans!
+	cb.aoParams2[3]   = (g_cfg.taaQuality > 0) ? (float)(m_frameIdx & 63u) : 0.0f;
 	cb.flags[0]       = halfRes ? 1.0f : 0.0f;
 	cb.flags[1]       = g_cfg.aoMultiBounce ? 1.0f : 0.0f;
 	cb.flags[2]       = g_cfg.aoTemporal ? 1.0f : 0.0f;

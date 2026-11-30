@@ -885,8 +885,10 @@ void D3D11Executor::BindSlotTargets(ID3D11Texture2D *const colorTex[2], ID3D11Te
 }
 
 void D3D11Executor::BindMsaaSlotTargets(ID3D11Texture2D *const msaaColorTex[2], ID3D11RenderTargetView *const msaaColorRtv[2],
+                                        ID3D11ShaderResourceView *const msaaColorSrv[2],
                                         ID3D11DepthStencilView *const msaaDepthDsv[2], ID3D11ShaderResourceView *const msaaDepthSrv[2],
                                         ID3D11RenderTargetView *const msaaMatMaskRtv[2], ID3D11ShaderResourceView *const msaaMatMaskSrv[2],
+                                        ID3D11RenderTargetView *const colorRtv[2],
                                         ID3D11DepthStencilView *const depthDsv[2], UINT msaaSamples, UINT msaaW, UINT msaaH)
 {
 	m_slotMsaaSamples = (msaaSamples > 1u) ? msaaSamples : 1u;
@@ -895,10 +897,12 @@ void D3D11Executor::BindMsaaSlotTargets(ID3D11Texture2D *const msaaColorTex[2], 
 	for (int i = 0; i < 2; ++i) {
 		m_slotMsaaColorTex[i]   = msaaColorTex ? msaaColorTex[i] : nullptr;
 		m_slotMsaaColorRtv[i]   = msaaColorRtv ? msaaColorRtv[i] : nullptr;
+		m_slotMsaaColorSrv[i]   = msaaColorSrv ? msaaColorSrv[i] : nullptr;
 		m_slotMsaaDepthDsv[i]   = msaaDepthDsv ? msaaDepthDsv[i] : nullptr;
 		m_slotMsaaDepthSrv[i]   = msaaDepthSrv ? msaaDepthSrv[i] : nullptr;
 		m_slotMsaaMatMaskRtv[i] = msaaMatMaskRtv ? msaaMatMaskRtv[i] : nullptr;
 		m_slotMsaaMatMaskSrv[i] = msaaMatMaskSrv ? msaaMatMaskSrv[i] : nullptr;
+		m_slotColorRtv[i]       = colorRtv ? colorRtv[i] : nullptr;
 		m_slotDepthDsv[i]       = depthDsv ? depthDsv[i] : nullptr;
 	}
 }
@@ -939,15 +943,17 @@ bool D3D11Executor::ShouldUseA2c() const
 	                      (aOp != D3DTOP_DISABLE && (aA1 == D3DTA_TEXTURE || aA2 == D3DTA_TEXTURE));
 	if (!usesTex0) return false;
 	if (m_rs[D3DRS_ALPHATESTENABLE] == 0) return false;
-	if (m_rs[D3DRS_ALPHABLENDENABLE] != 0) return false;
 	if (m_rs[D3DRS_ZWRITEENABLE] == 0) return false;
-	// Restrict A2C strictly to two-sided foliage/fences (D3DCULL_NONE) so single-sided coplanar
-	// wall graffiti, posters, and SA-MP wall boards use exact D3D9 binary alpha-test without
-	// MSAA subsample Z-fighting against the wall behind them.
-	if (m_rs[D3DRS_CULLMODE] != D3DCULL_NONE) return false;
+	if (m_vdecl && m_vdecl->IsRhw()) return false;
+	// Exclude additive glows/flares & coplanar depth-biased wall decals; INCLUDE GTA:SA cutout trees,
+	// palms, bushes, fences & railings (which GTA:SA renders with ALPHABLENDENABLE=1 + ALPHATESTENABLE=1!)
+	const bool blendEn = (m_rs[D3DRS_ALPHABLENDENABLE] != 0);
+	if (blendEn && m_rs[D3DRS_DESTBLEND] == D3DBLEND_ONE) return false;
+	if (m_rs[D3DRS_DEPTHBIAS] != 0 || m_rs[D3DRS_SLOPESCALEDEPTHBIAS] != 0) return false;
 	const DWORD af = m_rs[D3DRS_ALPHAFUNC];
 	const DWORD aRef = m_rs[D3DRS_ALPHAREF] & 0xFFu;
-	return (af == D3DCMP_GREATER || af == D3DCMP_GREATEREQUAL) && aRef >= 64u;
+	// Soft glass/windows/particles typically use aRef <= 4; foliage/fences use aRef >= 8 (commonly 16..128)
+	return (af == D3DCMP_GREATER || af == D3DCMP_GREATEREQUAL) && aRef >= 8u;
 }
 
 bool D3D11Executor::ShouldApplyJitter() const
@@ -1250,11 +1256,11 @@ ID3D11BlendState *D3D11Executor::ResolveBlendState()
 	const bool additiveBlend = blendEn && (dstB == D3DBLEND_ONE);
 	const bool isRhw = (m_vdecl && m_vdecl->IsRhw());
 	const bool isWaterDraw = (m_matTag == 3u);
-	// Write smooth normals + matTag for opaque Z-writing 3D draws AND all CWaterLevel::RenderWater draws.
-	// Exclude RHW 2D overlays and non-water alpha-blended glass/decals so they never clobber background normals!
-	const bool matMaskWrite = trackMatMask && !isRhw && !additiveBlend && m_ps == nullptr && (m0 & 7u) != 0 &&
-	                          ((!blendEn && m_rs[D3DRS_ZWRITEENABLE] != 0) || isWaterDraw);
+	// Write smooth normals + matTag for opaque/A2C Z-writing 3D draws AND all CWaterLevel::RenderWater draws.
+	// Exclude RHW 2D overlays and non-water/non-A2C alpha-blended glass/decals so they never clobber background normals!
 	const bool useA2c = ShouldUseA2c();
+	const bool matMaskWrite = trackMatMask && !isRhw && !additiveBlend && m_ps == nullptr && (m0 & 7u) != 0 &&
+	                          (((!blendEn || useA2c) && m_rs[D3DRS_ZWRITEENABLE] != 0) || isWaterDraw);
 
 	bool hudTrackActive = false;
 	if (trackHud && (m0 & 7u)) {
@@ -1298,7 +1304,9 @@ ID3D11BlendState *D3D11Executor::ResolveBlendState()
 		D3D11_BLEND_DESC bd = {};
 		bd.AlphaToCoverageEnable = useA2c ? TRUE : FALSE;
 		auto &rt = bd.RenderTarget[0];
-		rt.BlendEnable = blendEn ? TRUE : FALSE;
+		// When hardware A2C handles cutout coverage, disable alpha blending on RT0 so foliage/fence edges
+		// stay razor-clean without double-blending or dark alpha fringes!
+		rt.BlendEnable = (blendEn && !useA2c) ? TRUE : FALSE;
 		rt.SrcBlend  = MapBlend(srcB, false);
 		rt.DestBlend = MapBlend(dstB, false);
 		rt.BlendOp   = MapBlendOp(bOp);
@@ -1457,15 +1465,17 @@ ID3D11SamplerState *D3D11Executor::ResolveSampler(UINT s)
 	DWORD af   = m_ss[s][D3DSAMP_MAXANISOTROPY];
 	float lodBias = DwordToFloat(m_ss[s][D3DSAMP_MIPMAPLODBIAS]);
 
-	// Upgrade 3D world samplers to crisp 16x Anisotropic Filtering (eliminates blurry GTA:SA roads & walls!)
-	// Strictly gated to main 3D color target, never 2D UI / ESC menu / offscreen RTs / explicit no-mip textures.
+	// Upgrade 3D world samplers to crisp 16x Anisotropic Filtering + trilinear mip filtering!
+	// Strictly gated to main 3D color target; clamp lodBias >= 0 at taa=0 so unmipped/fine textures never shimmer.
 	const bool is3dWorld = !m_sawSnapshot && !m_execFrontEnd && (!m_vdecl || !m_vdecl->IsRhw()) &&
 	                       m_execSlot >= 0 && m_execSlot < 2 && m_curRtTex[0] == m_slotColorTex[m_execSlot];
 	if (is3dWorld && g_cfg.trilogyEnabled && g_cfg.anisoLevel > 1 &&
 	    minF >= D3DTEXF_LINEAR && magF >= D3DTEXF_LINEAR) {
 		minF = D3DTEXF_ANISOTROPIC;
 		magF = D3DTEXF_ANISOTROPIC;
+		if (mipF == D3DTEXF_NONE) mipF = D3DTEXF_LINEAR;
 		if ((int)af < g_cfg.anisoLevel) af = (DWORD)g_cfg.anisoLevel;
+		if (g_cfg.taaQuality == 0 && lodBias < 0.0f) lodBias = 0.0f;
 	}
 
 	const bool isAniso = (minF == D3DTEXF_ANISOTROPIC || magF == D3DTEXF_ANISOTROPIC) && af > 1;
@@ -2965,16 +2975,15 @@ void D3D11Executor::ResolveMsaaTargets(ID3D11DeviceContext *ctx, int slot)
 
 	ID3D11RenderTargetView *nullRtvs[5] = {};
 	ctx->OMSetRenderTargets(5, nullRtvs, nullptr);
-	ID3D11ShaderResourceView *nullSrvs[2] = {};
-	ctx->PSSetShaderResources(0, 2, nullSrvs);
-	m_boundSrv[0] = m_boundSrv[1] = nullptr;
-	m_boundSrvTex[0] = m_boundSrvTex[1] = nullptr;
+	ID3D11ShaderResourceView *nullSrvs[3] = {};
+	ctx->PSSetShaderResources(0, 3, nullSrvs);
+	m_boundSrv[0] = m_boundSrv[1] = m_boundSrv[2] = nullptr;
+	m_boundSrvTex[0] = m_boundSrvTex[1] = m_boundSrvTex[2] = nullptr;
 
-	// 1. Hardware MSAA color resolve -> 1x m_slotColorTex[slot]
-	ctx->ResolveSubresource(m_slotColorTex[slot], 0, m_slotMsaaColorTex[slot], 0, DXGI_FORMAT_B8G8R8A8_UNORM);
-
-	// 2. Closest-foreground-sample MSAA Depth + Material/Normal G-Buffer resolve -> 1x m_slotDepthDsv + m_slotMatMaskRtv
+	// Unified Coverage-Preserving MSAA Color + Depth + MatMask/Normal Resolve in ONE pass!
+	// Writes foreground-only RGB + skyCov in RT0.a, closest normal + (matTag|tagCov) in RT1, closest fg depth in DSV.
 	if (m_msaaResolvePS && m_msaaResolveCB && m_msaaResolveDs &&
+	    m_slotMsaaColorSrv[slot] && m_slotColorRtv[slot] &&
 	    m_slotMsaaDepthSrv[slot] && m_slotDepthDsv[slot] && m_slotMsaaW > 0 && m_slotMsaaH > 0) {
 		const bool hasMat = (m_slotMsaaMatMaskSrv[slot] != nullptr && m_slotMatMaskRtv[slot] != nullptr);
 		D3D11_MAPPED_SUBRESOURCE ms = {};
@@ -2994,8 +3003,8 @@ void D3D11Executor::ResolveMsaaTargets(ID3D11DeviceContext *ctx, int slot)
 		}
 
 		D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)m_slotMsaaW, (float)m_slotMsaaH, 0.0f, 1.0f };
-		ID3D11RenderTargetView *rtv0 = hasMat ? m_slotMatMaskRtv[slot] : nullptr;
-		ctx->OMSetRenderTargets(hasMat ? 1u : 0u, hasMat ? &rtv0 : nullptr, m_slotDepthDsv[slot]);
+		ID3D11RenderTargetView *rtvs[2] = { m_slotColorRtv[slot], hasMat ? m_slotMatMaskRtv[slot] : nullptr };
+		ctx->OMSetRenderTargets(hasMat ? 2u : 1u, rtvs, m_slotDepthDsv[slot]);
 		ctx->RSSetViewports(1, &vp);
 		ctx->RSSetState(m_utilRast);
 		ctx->OMSetBlendState(m_utilBlendAll, nullptr, 0xFFFFFFFFu);
@@ -3006,16 +3015,22 @@ void D3D11Executor::ResolveMsaaTargets(ID3D11DeviceContext *ctx, int slot)
 		ctx->VSSetConstantBuffers(0, 1, &m_utilCB);
 		ctx->PSSetShader(m_msaaResolvePS, nullptr, 0);
 		ctx->PSSetConstantBuffers(0, 1, &m_msaaResolveCB);
-		ID3D11ShaderResourceView *srvs[2] = { m_slotMsaaDepthSrv[slot], hasMat ? m_slotMsaaMatMaskSrv[slot] : nullptr };
-		ctx->PSSetShaderResources(0, 2, srvs);
+		ID3D11ShaderResourceView *srvs[3] = {
+			m_slotMsaaDepthSrv[slot],
+			hasMat ? m_slotMsaaMatMaskSrv[slot] : nullptr,
+			m_slotMsaaColorSrv[slot]
+		};
+		ctx->PSSetShaderResources(0, 3, srvs);
 		ctx->Draw(4, 0);
-		ctx->PSSetShaderResources(0, 2, nullSrvs);
+		ctx->PSSetShaderResources(0, 3, nullSrvs);
 		ctx->OMSetRenderTargets(5, nullRtvs, nullptr);
 
 		m_boundVS = nullptr; m_boundPS = nullptr; m_boundIL = nullptr;
 		m_boundBlend = nullptr; m_boundDepth = nullptr; m_boundRast = nullptr;
 		m_boundTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
 		m_boundVsCb[0] = {}; m_boundPsCb[0] = {};
+	} else {
+		ctx->ResolveSubresource(m_slotColorTex[slot], 0, m_slotMsaaColorTex[slot], 0, DXGI_FORMAT_B8G8R8A8_UNORM);
 	}
 
 	m_repResolvedMsaa = true;
@@ -4165,8 +4180,10 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 
 	m_msaaActive = (!m_execFrontEnd && m_slotMsaaSamples > 1u && m_execSlot >= 0 && m_execSlot < 2 &&
 	                m_slotMsaaColorTex[m_execSlot] != nullptr && m_slotMsaaColorRtv[m_execSlot] != nullptr &&
+	                m_slotMsaaColorSrv[m_execSlot] != nullptr && m_slotColorRtv[m_execSlot] != nullptr &&
 	                m_slotMsaaDepthDsv[m_execSlot] != nullptr && m_slotMsaaDepthSrv[m_execSlot] != nullptr &&
 	                m_msaaResolvePS != nullptr && m_msaaResolveCB != nullptr && m_msaaResolveDs != nullptr);
+	execRes.msaaActive = m_msaaActive;
 	if (!isContinuation) {
 		m_repResolvedMsaa = false;
 		m_repEverUsedMsaa = false;
@@ -4334,9 +4351,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				m_dirtyFfpDraw = true;
 				m_dirtyVsMeta = true;
 			}
-			if (m_after3dColor) {
-				m_dirtySamplers = 0xFFFFu;
-			}
+			m_dirtySamplers = 0xFFFFu;
 			ReplayOp op = {};
 			op.kind = ReplayKind::SetTargets;
 			op.u.targets = p;
@@ -4460,6 +4475,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				m_tss[p.stage][p.type] = p.val;
 				if (p.type == D3DTSS_TEXCOORDINDEX || p.type == D3DTSS_TEXTURETRANSFORMFLAGS)
 					m_dirtyFfpDraw = true;
+				if (p.stage == 0) m_dirtyBlend = true;
 				m_dirtyFfpPs = true;
 			}
 			break;
@@ -4653,6 +4669,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				m_dirtyVsMeta = true;
 				if (rhwChanged) {
 					m_dirtyRast = true;
+					m_dirtyBlend = true;
 					m_dirtyFfpPs = true;
 					m_dirtySamplers = 0xFFFFu;
 				}

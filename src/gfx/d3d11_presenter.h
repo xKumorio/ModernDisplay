@@ -55,6 +55,7 @@ struct FrameCameraParams {
 	GtaPointLight lights[kMaxLights] = {};
 	bool  hasViewProj   = false;
 	bool  inInterior    = false;
+	bool  sheltered     = false; // GTA:SA CCullZones::CamNoRain() (roofs, bridges, tunnels, overpasses)
 };
 
 struct PrePresentResult {

@@ -100,6 +100,16 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 	float3 N = (dot(encN, encN) > 0.15f) ? normalize(encN) : geomN;
 	float3 V = normalize(camPosW.xyz - posW);
 	if (dot(N, V) < -0.25f) N = geomN;
+
+	// Subtle animated raindrop wobble on close wet puddles so SSR reflections visibly ripple!
+	if (ssrParams.z > 0.04f && N.z > 0.85f && viewZ < 26.0f) {
+		float rf = ssrParams.z * (1.0f - smoothstep(10.0f, 26.0f, viewZ)) * 0.022f;
+		float t = ssrParams.w * 4.5f;
+		float wx = sin(posW.x * 7.5f + t) * cos(posW.y * 6.8f - t * 0.8f);
+		float wy = cos(posW.x * 6.3f - t * 0.9f) * sin(posW.y * 7.9f + t * 0.7f);
+		N = normalize(float3(N.x + wx * rf, N.y + wy * rf, N.z));
+	}
+
 	float3 R = reflect(-V, N);
 	if (dot(R, N) < 0.02f) {
 		g_outSsr[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -136,6 +146,7 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 	uv1   = uv0 + deltaUv * tMaxScreen;
 	invW1 = lerp(invW0, invW1, tMaxScreen);
 
+	// Static IGN when TAA=0 (skyReflCol.w == 0) eliminates half-res reflection boiling!
 	float jitter = IGN(float2(dtid.xy) + float2(13.1f, 29.7f) * frac(skyReflCol.w * 0.11f));
 	static const int kSteps = 20;
 	bool hit = false;
@@ -250,7 +261,7 @@ void cs_ssr_temporal(uint3 dtid : SV_DispatchThreadID)
 	g_outSsr[dtid.xy] = lerp(hist, cur, 0.28f);
 }
 
-// Pass 3: Un-premultiply Temporal SSR cleanly + SkyReflectionColor fallback (ZERO dark halos/trails!)
+// Pass 3: Depth-Aware Bilateral Upsample + Un-premultiply Temporal SSR + SkyReflectionColor fallback
 [numthreads(8, 8, 1)]
 void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 {
@@ -262,13 +273,36 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 	float4 hdr = g_tex0.Load(int3(dtid.xy, 0));
 	float mask = hdr.a;
 	if (mask > 0.02f) {
-		float4 ssr = g_tex1.SampleLevel(g_smpLinear, uv, 0);
+		// Depth-aware 4-tap bilateral upsample kills 2x2 blocky silhouette bleed across cars & curbs!
+		float centerZ = g_linDepth.Load(int3(dtid.xy, 0));
+		float2 halfCoord = uv * halfSizeInv.xy - 0.5f;
+		int2 baseH = int2(floor(halfCoord));
+		float2 fracH = frac(halfCoord);
+		int2 maxH = int2((int)halfSizeInv.x - 1, (int)halfSizeInv.y - 1);
+
+		float4 ssrSum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+		float  wSum   = 0.0f;
+		float  invSigma = 1.0f / max(centerZ * 0.06f, 0.25f);
+		[unroll]
+		for (int dy = 0; dy <= 1; ++dy) {
+			[unroll]
+			for (int dx = 0; dx <= 1; ++dx) {
+				int2 hp = clamp(baseH + int2(dx, dy), int2(0, 0), maxH);
+				float2 huv = (float2(hp) + 0.5f) * halfSizeInv.zw;
+				float hz = g_linDepth.SampleLevel(g_smpPoint, huv, 1);
+				float bw = (dx == 0 ? (1.0f - fracH.x) : fracH.x) * (dy == 0 ? (1.0f - fracH.y) : fracH.y);
+				float dw = exp(-abs(hz - centerZ) * invSigma);
+				float wt = bw * dw + 1e-4f;
+				ssrSum += g_tex1.Load(int3(hp, 0)) * wt;
+				wSum   += wt;
+			}
+		}
+		float4 ssr = ssrSum / max(wSum, 1e-4f);
 		float conf = saturate(ssr.a);
-		// Un-premultiply hit radiance so hit/miss transitions NEVER bleed toward black!
 		float3 hitCol = (conf > 0.005f) ? (ssr.rgb / conf) : skyReflCol.rgb;
 		float3 envCol = (ssrParams.y < 0.5f) ? skyReflCol.rgb : (hdr.rgb * 0.6f);
 		float3 finalRefl = lerp(envCol, hitCol, conf);
-		float blend = saturate(mask * lerp(0.18f, 0.78f, conf));
+		float blend = saturate(mask * lerp(0.32f, 0.88f, conf));
 		hdr.rgb = lerp(hdr.rgb, finalRefl, blend);
 	}
 	g_outSsr[dtid.xy] = float4(hdr.rgb, 1.0f);

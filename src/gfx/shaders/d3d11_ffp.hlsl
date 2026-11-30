@@ -502,10 +502,11 @@ FfpPixelOutput MakeFfpOutput(float4 cur, float3 smoothN)
 	FfpPixelOutput o;
 	o.color = cur;
 	if (psFlags.x & (1u << 23u)) {
-		uint matTag = (psFlags.x >> 24u) & 0xFu;
+		uint matTag = (psFlags.x >> 24u) & 0x3u;
 		float nl2 = dot(smoothN, smoothN);
 		float3 encN = (nl2 > 0.01f) ? (smoothN * rsqrt(nl2) * 0.5f + 0.5f) : float3(0.5f, 0.5f, 0.5f);
-		o.coverage = float4(encN, (float)matTag * (64.0f / 255.0f));
+		// Top 2 bits = matTag (0..3), bottom 6 bits = tagCov (63 = 1.0 full coverage for non-MSAA & solid MSAA)
+		o.coverage = float4(encN, (float)(matTag * 64u + 63u) / 255.0f);
 	} else {
 		o.coverage = cur;
 	}
@@ -610,9 +611,9 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 			// so cutout fences, railings, palm leaves, and trees stay solid inside and anti-aliased on edges
 			// without lifting transparent fence gaps into dithered stipple dots.
 			float aRef = asfloat(psFlags.y);
-			float fw = clamp(fwidth(cur.a), 0.04f, 0.35f);
+			float fw = clamp(fwidth(cur.a), 0.02f, 0.35f);
 			cur.a = saturate((cur.a - aRef) / fw + 0.5f);
-			clip(cur.a - 0.12f);
+			clip(cur.a - 0.05f);
 		} else {
 			DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
 		}
@@ -656,9 +657,9 @@ FfpPixelOutput ps_ffp_1tex_fog_at(VsToPs inp)
 	if (alphaFunc != 0u) {
 		if (psFlags.x & (1u << 12u)) {
 			float aRef = asfloat(psFlags.y);
-			float fw = clamp(fwidth(cur.a), 0.04f, 0.35f);
+			float fw = clamp(fwidth(cur.a), 0.02f, 0.35f);
 			cur.a = saturate((cur.a - aRef) / fw + 0.5f);
-			clip(cur.a - 0.12f);
+			clip(cur.a - 0.05f);
 		} else {
 			DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
 		}

@@ -53,7 +53,8 @@ if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_bloom_prefilter /Vn kTrilogyBloomPreCS /Fh build\obj\trilogy_bloom_pre_cs_bc.h src\gfx\shaders\trilogy_post.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_bloom_down /Vn kTrilogyBloomDownCS /Fh build\obj\trilogy_bloom_down_cs_bc.h src\gfx\shaders\trilogy_post.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_bloom_up /Vn kTrilogyBloomUpCS /Fh build\obj\trilogy_bloom_up_cs_bc.h src\gfx\shaders\trilogy_post.hlsl || exit /b 1
-"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_tonemap /Vn kTrilogyTonemapPS /Fh build\obj\trilogy_tonemap_ps_bc.h src\gfx\shaders\trilogy_post.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T cs_5_0 /E cs_tonemap /Vn kTrilogyTonemapCS /Fh build\obj\trilogy_tonemap_cs_bc.h src\gfx\shaders\trilogy_post.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_5_0 /E ps_edge_aa /Vn kTrilogyEdgeAaPS /Fh build\obj\trilogy_edge_aa_ps_bc.h src\gfx\shaders\trilogy_post.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_blit /Vn kBlitVS /Fh build\obj\blit_vs_bc.h src\gfx\shaders\present_hud.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_blit_gamma /Vn kBlitGammaPS /Fh build\obj\blit_gamma_ps_bc.h src\gfx\shaders\present_hud.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_hud /Vn kHudVS /Fh build\obj\hud_vs_bc.h src\gfx\shaders\present_hud.hlsl || exit /b 1

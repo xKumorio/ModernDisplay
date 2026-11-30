@@ -47,8 +47,9 @@ private:
 	ID3D11ComputeShader    *m_csBloomPrefilter = nullptr;
 	ID3D11ComputeShader    *m_csBloomDown      = nullptr;
 	ID3D11ComputeShader    *m_csBloomUp        = nullptr;
+	ID3D11ComputeShader    *m_csTonemap        = nullptr;
 	ID3D11VertexShader     *m_vsFullscreen     = nullptr;
-	ID3D11PixelShader      *m_psTonemap        = nullptr;
+	ID3D11PixelShader      *m_psEdgeAa         = nullptr;
 
 	// Constant buffers & fixed pipeline states
 	ID3D11Buffer           *m_cbWorld          = nullptr;

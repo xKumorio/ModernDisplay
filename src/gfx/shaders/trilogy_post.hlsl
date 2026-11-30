@@ -292,30 +292,32 @@ float3 EvalUe4Aces(float3 x)
 	return saturate(mul(ACESOutputMat, mapped));
 }
 
-struct FullscreenIn {
-	float4 pos : SV_POSITION;
-	float2 uv  : TEXCOORD0;
-};
-
-float4 ps_tonemap(FullscreenIn inp) : SV_TARGET0
+[numthreads(8, 8, 1)]
+void cs_tonemap(uint3 dtid : SV_DispatchThreadID)
 {
-	float2 uv = inp.uv;
-	int2 pix = int2(inp.pos.xy);
-	float3 hdr = g_srcTex.SampleLevel(g_smpPoint, uv, 0).rgb;
+	uint w = (uint)sizeInv.x;
+	uint h = (uint)sizeInv.y;
+	if (dtid.x >= w || dtid.y >= h) return;
+
+	int2 pix = int2(dtid.xy);
+	float2 uv = (float2(pix) + 0.5f) * sizeInv.zw;
+	float3 hdr = g_srcTex.Load(int3(pix, 0)).rgb;
 
 	// AO debug bypass
 	if (whiteBal.w > 0.5f) {
-		return float4(saturate(hdr), 1.0f);
+		float3 dbg = saturate(hdr);
+		g_outTex[pix] = float4(dbg, Luma(dbg));
+		return;
 	}
 
-	// Strict AMD-style bounded RCAS sharpen (clamped strictly inside [mn, mx] -> ZERO edge ringing halos!)
-	float sharpen = taaParams.y;
+	// Strictly gate RCAS sharpen by TAA enabled (NEVER sharpen raw MSAA edges — causes shimmer!)
+	float sharpen = (jitterParams.w > 0.5f) ? taaParams.y : 0.0f;
 	if (sharpen > 0.005f) {
-		float2 d = sizeInv.zw;
-		float3 cN = g_srcTex.SampleLevel(g_smpPoint, uv + float2( 0,   -d.y), 0).rgb;
-		float3 cS = g_srcTex.SampleLevel(g_smpPoint, uv + float2( 0,    d.y), 0).rgb;
-		float3 cW = g_srcTex.SampleLevel(g_smpPoint, uv + float2(-d.x,  0),   0).rgb;
-		float3 cE = g_srcTex.SampleLevel(g_smpPoint, uv + float2( d.x,  0),   0).rgb;
+		int2 maxP = int2(w - 1, h - 1);
+		float3 cN = g_srcTex.Load(int3(clamp(pix + int2( 0, -1), 0, maxP), 0)).rgb;
+		float3 cS = g_srcTex.Load(int3(clamp(pix + int2( 0,  1), 0, maxP), 0)).rgb;
+		float3 cW = g_srcTex.Load(int3(clamp(pix + int2(-1,  0), 0, maxP), 0)).rgb;
+		float3 cE = g_srcTex.Load(int3(clamp(pix + int2( 1,  0), 0, maxP), 0)).rgb;
 		float3 mn = min(hdr, min(min(cN, cS), min(cW, cE)));
 		float3 mx = max(hdr, max(max(cN, cS), max(cW, cE)));
 		float3 blur = (cN + cS + cW + cE) * 0.25f;
@@ -337,12 +339,10 @@ float4 ps_tonemap(FullscreenIn inp) : SV_TARGET0
 	float3 col;
 	if (gradeParams.w > 0.5f) {
 		col = EvalUe4Aces(hdr);
-		// Gentle UE4 PostSettings contrast around mid-grey 0.18
 		float contrast = gradeParams.z;
 		if (abs(contrast - 1.0f) > 0.005f) {
 			col = saturate(pow(max(col / 0.18f, 1e-5f), contrast) * 0.18f);
 		}
-		// Saturation
 		float sat = gradeParams.y;
 		float l = Luma(col);
 		col = saturate(lerp(float3(l, l, l), col, sat));
@@ -353,11 +353,129 @@ float4 ps_tonemap(FullscreenIn inp) : SV_TARGET0
 	// Linear -> sRGB
 	float3 srgb = pow(max(col, 0.0f), 1.0f / 2.2f);
 
-	// UE4 GrainQuantization: triangular 1-LSB dither eliminates 8-bit sky banding!
-	float r1 = frac(52.9829189f * frac(dot(float2(pix) + float2(taaParams.z * 5.588238f, 0.0f), float2(0.06711056f, 0.00583715f))));
-	float r2 = frac(52.9829189f * frac(dot(float2(pix) + float2(0.0f, taaParams.z * 3.141593f), float2(0.06711056f, 0.00583715f))));
+	// Static dither when TAA=0 (eliminates 1-LSB temporal buzz on dark surfaces!)
+	float dFrame = (jitterParams.w > 0.5f) ? taaParams.z : 0.0f;
+	float r1 = frac(52.9829189f * frac(dot(float2(pix) + float2(dFrame * 5.588238f, 0.0f), float2(0.06711056f, 0.00583715f))));
+	float r2 = frac(52.9829189f * frac(dot(float2(pix) + float2(0.0f, dFrame * 3.141593f), float2(0.06711056f, 0.00583715f))));
 	float dither = (r1 + r2 - 1.0f) * (0.75f / 255.0f);
 	srgb = saturate(srgb + dither);
 
-	return float4(srgb, 1.0f);
+	// Store perceptual sRGB luma in .a for FXAA 3.11 Edge AA pass
+	float srgbLuma = dot(srgb, float3(0.299f, 0.587f, 0.114f));
+	g_outTex[pix] = float4(srgb, srgbLuma);
+}
+
+// ============================================================================
+// Pass 4: Conservative FXAA 3.11 Quality 29 Post-Tonemap Edge AA (3D-only, 0% HUD blur!)
+// Smooths remaining 1x CSM shadow edges, cutouts & sub-pixel stairsteps while keeping
+// flat/textured surfaces 100% razor-sharp (conservative subpix=0.35 -> ZERO blur!).
+// ============================================================================
+struct FullscreenIn {
+	float4 pos : SV_POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+float4 ps_edge_aa(FullscreenIn inp) : SV_TARGET0
+{
+	float2 uv = inp.uv;
+	float4 rgbyM = g_srcTex.SampleLevel(g_smpLinear, uv, 0);
+	if (whiteBal.w > 0.5f || jitterParams.w > 0.5f) {
+		// Bypass during AO debug or when TAA is already active
+		return float4(rgbyM.rgb, 1.0f);
+	}
+
+	float2 rcp = sizeInv.zw;
+	float lumaM  = rgbyM.a;
+	float lumaN  = g_srcTex.SampleLevel(g_smpLinear, uv + float2( 0.0f, -rcp.y), 0).a;
+	float lumaS  = g_srcTex.SampleLevel(g_smpLinear, uv + float2( 0.0f,  rcp.y), 0).a;
+	float lumaW  = g_srcTex.SampleLevel(g_smpLinear, uv + float2(-rcp.x,  0.0f), 0).a;
+	float lumaE  = g_srcTex.SampleLevel(g_smpLinear, uv + float2( rcp.x,  0.0f), 0).a;
+
+	float rangeMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+	float rangeMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+	float range = rangeMax - rangeMin;
+
+	// Skip non-edge interior texture pixels (preserves 100% of road/brick/sign sharpness!)
+	if (range < max(0.055f, rangeMax * 0.125f)) {
+		return float4(rgbyM.rgb, 1.0f);
+	}
+
+	float lumaNW = g_srcTex.SampleLevel(g_smpLinear, uv + float2(-rcp.x, -rcp.y), 0).a;
+	float lumaNE = g_srcTex.SampleLevel(g_smpLinear, uv + float2( rcp.x, -rcp.y), 0).a;
+	float lumaSW = g_srcTex.SampleLevel(g_smpLinear, uv + float2(-rcp.x,  rcp.y), 0).a;
+	float lumaSE = g_srcTex.SampleLevel(g_smpLinear, uv + float2( rcp.x,  rcp.y), 0).a;
+
+	float lumaNS = lumaN + lumaS;
+	float lumaWE = lumaW + lumaE;
+	float lumaNWSW = lumaNW + lumaSW;
+	float lumaNENE = lumaNE + lumaSE;
+	float lumaNWNE = lumaNW + lumaNE;
+	float lumaSWSE = lumaSW + lumaSE;
+
+	float edgeHorz = abs(-2.0f * lumaW + lumaNWSW) + abs(-2.0f * lumaM + lumaNS) * 2.0f + abs(-2.0f * lumaE + lumaNENE);
+	float edgeVert = abs(-2.0f * lumaN + lumaNWNE) + abs(-2.0f * lumaM + lumaWE) * 2.0f + abs(-2.0f * lumaS + lumaSWSE);
+	bool isHorz = (edgeHorz >= edgeVert);
+
+	float luma1 = isHorz ? lumaN : lumaW;
+	float luma2 = isHorz ? lumaS : lumaE;
+	float grad1 = abs(luma1 - lumaM);
+	float grad2 = abs(luma2 - lumaM);
+	bool is1Steep = (grad1 >= grad2);
+	float gradScaled = 0.25f * max(grad1, grad2);
+
+	float stepLen = isHorz ? rcp.y : rcp.x;
+	float lumaLocalAvg = is1Steep ? (0.5f * (luma1 + lumaM)) : (0.5f * (luma2 + lumaM));
+	if (is1Steep) stepLen = -stepLen;
+
+	float2 curUv = uv;
+	if (isHorz) curUv.y += stepLen * 0.5f;
+	else        curUv.x += stepLen * 0.5f;
+
+	float2 off = isHorz ? float2(rcp.x, 0.0f) : float2(0.0f, rcp.y);
+	float2 uv1 = curUv - off;
+	float2 uv2 = curUv + off;
+	float end1 = g_srcTex.SampleLevel(g_smpLinear, uv1, 0).a - lumaLocalAvg;
+	float end2 = g_srcTex.SampleLevel(g_smpLinear, uv2, 0).a - lumaLocalAvg;
+	bool reached1 = abs(end1) >= gradScaled;
+	bool reached2 = abs(end2) >= gradScaled;
+
+	static const float kSteps[7] = { 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 4.0f, 8.0f };
+	[unroll]
+	for (int i = 0; i < 7; ++i) {
+		if (!reached1) {
+			uv1 -= off * kSteps[i];
+			end1 = g_srcTex.SampleLevel(g_smpLinear, uv1, 0).a - lumaLocalAvg;
+			reached1 = abs(end1) >= gradScaled;
+		}
+		if (!reached2) {
+			uv2 += off * kSteps[i];
+			end2 = g_srcTex.SampleLevel(g_smpLinear, uv2, 0).a - lumaLocalAvg;
+			reached2 = abs(end2) >= gradScaled;
+		}
+		if (reached1 && reached2) break;
+	}
+
+	float dist1 = isHorz ? (uv.x - uv1.x) : (uv.y - uv1.y);
+	float dist2 = isHorz ? (uv2.x - uv.x) : (uv2.y - uv.y);
+	bool isDir1 = (dist1 < dist2);
+	float distFinal = min(dist1, dist2);
+	float edgeLen = max(dist1 + dist2, 1e-5f);
+	float pixelOffset = -distFinal / edgeLen + 0.5f;
+
+	bool isMltAvg = lumaM < lumaLocalAvg;
+	bool correctVar = ((isDir1 ? end1 : end2) < 0.0f) != isMltAvg;
+	float finalOff = correctVar ? pixelOffset : 0.0f;
+
+	// Conservative subpixel AA (0.35 max -> eliminates thin-wire/fence shimmer WITHOUT softening textures!)
+	float lumaAvg = (1.0f / 12.0f) * (2.0f * (lumaNS + lumaWE) + lumaNWSW + lumaNENE);
+	float sub1 = clamp(abs(lumaAvg - lumaM) / max(range, 1e-4f), 0.0f, 1.0f);
+	float sub2 = (-2.0f * sub1 + 3.0f) * sub1 * sub1;
+	float subOff = sub2 * sub2 * 0.35f;
+	finalOff = max(finalOff, subOff);
+
+	float2 finalUv = uv;
+	if (isHorz) finalUv.y += finalOff * stepLen;
+	else        finalUv.x += finalOff * stepLen;
+
+	return float4(g_srcTex.SampleLevel(g_smpLinear, finalUv, 0).rgb, 1.0f);
 }

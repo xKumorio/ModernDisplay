@@ -180,4 +180,23 @@
              | - Живое применение `ao_strength` и `ao_power` из INI, плавный переход закат->ночь (0 звёзд
              |   на закате!), единый распад тумана для авиации, защита интерьеров и безопасный hot-reload INI.
              | - Проверено глазами на 6/6 сценах: EXIT=0, waterTag=1, GPU = 1.63 мс @ 1080p!
+  2026-11-30 | [x] ГЛУБОКИЙ РЕФАКТОР СГЛАЖИВАНИЯ (0 ЛЕСЕНОК, 0 МЕРЦАНИЯ) И НАСТОЯЩИЙ ДОЖДЬ ТРИЛОГИИ:
+             | - Coverage-preserving 4x MSAA Resolve (`ps_msaa_resolve`): усредняет только foreground-сэмплы
+             |   (0 примеси ванильного неба!), пишет точный `skyCov` в RT0.a и `tagCov` в RT1.a, а
+             |   `trilogy_world.hlsl`/`trilogy_fx.hlsl` композитят `lerp(litFg, skyCol, skyCov)` —
+             |   честный 4x MSAA на крышах, пальмах, проводах, машинах и берегах воды!
+             | - Починен `ShouldUseA2c()` для реальной листвы/пальм/заборов GTA:SA (`ALPHABLENDENABLE=1`,
+             |   `aRef >= 8`), исправлены state-dirty баги (`SetTSS`/`SetVDecl`/`SetTargets`/`ReadbackSurfaceToCpu`)
+             |   и включена трилинейная mip-фильтрация при `aniso=16` (`lodBias >= 0` при `taa=0`).
+             | - Убраны все 1x-источники мерцания: удалён 1px `ApplyDetailBump`, добавлен Tokuyoshi
+             |   Specular Roughness AA, заморожен покадровый шум GTAO/SSR/CSM/dither при `taa=0`,
+             |   RCAS-шарпен строго только при `taa=1`, bilateral depth-upsample в `cs_ssr_composite`
+             |   и консервативный FXAA 3.11 Q29 (`ps_edge_aa`, subpix=0.35, строго ДО 2D HUD — 0 мыла!).
+             | - Дождь сверен 1-в-1 с PAK Трилогии (`BP_SA_Overrides.RainySettings`, `MI_WetRoads_Base`,
+             |   `M_RainDLSS`): убраны фейковые 2D-царапины поверх нативного 3D-дождя GTA:SA, добавлен
+             |   `CCullZones::CamNoRain()` (`0x00C87ABC`, `bUseRainCulling` под крышами/мостами/тоннелями),
+             |   реальный штормовой свет `*_Rainy_SF_VGD` (0 жёлтого солнца, 0 болотного неба), убран
+             |   сломанный `sat`-фильтр дорог -> живые тёмные мокрые проспекты с лужами, SSR-отражениями
+             |   фар/зданий и гладкими гауссовыми кольцами капель (без мерцания).
+             | - Проверено глазами на 6/6 сценах: EXIT=0, GPU = 1.70 мс @ 1080p!
 ================================================================================

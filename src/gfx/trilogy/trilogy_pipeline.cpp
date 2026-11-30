@@ -16,7 +16,8 @@
 #include "trilogy_bloom_pre_cs_bc.h"
 #include "trilogy_bloom_down_cs_bc.h"
 #include "trilogy_bloom_up_cs_bc.h"
-#include "trilogy_tonemap_ps_bc.h"
+#include "trilogy_tonemap_cs_bc.h"
+#include "trilogy_edge_aa_ps_bc.h"
 
 #include <math.h>
 #include <string.h>
@@ -222,8 +223,9 @@ bool TrilogyPipeline::Init(ID3D11Device *dev)
 	    FAILED(dev->CreateComputeShader(kTrilogyBloomPreCS,     sizeof(kTrilogyBloomPreCS),     nullptr, &m_csBloomPrefilter)) ||
 	    FAILED(dev->CreateComputeShader(kTrilogyBloomDownCS,    sizeof(kTrilogyBloomDownCS),    nullptr, &m_csBloomDown)) ||
 	    FAILED(dev->CreateComputeShader(kTrilogyBloomUpCS,      sizeof(kTrilogyBloomUpCS),      nullptr, &m_csBloomUp)) ||
+	    FAILED(dev->CreateComputeShader(kTrilogyTonemapCS,      sizeof(kTrilogyTonemapCS),      nullptr, &m_csTonemap)) ||
 	    FAILED(dev->CreateVertexShader(kBlitVS,                 sizeof(kBlitVS),                nullptr, &m_vsFullscreen)) ||
-	    FAILED(dev->CreatePixelShader(kTrilogyTonemapPS,        sizeof(kTrilogyTonemapPS),      nullptr, &m_psTonemap))) {
+	    FAILED(dev->CreatePixelShader(kTrilogyEdgeAaPS,         sizeof(kTrilogyEdgeAaPS),       nullptr, &m_psEdgeAa))) {
 		Shutdown();
 		return false;
 	}
@@ -363,8 +365,9 @@ void TrilogyPipeline::Shutdown()
 	SafeRel(m_cbPost);
 	SafeRel(m_cbSsr);
 	SafeRel(m_cbWorld);
-	SafeRel(m_psTonemap);
+	SafeRel(m_psEdgeAa);
 	SafeRel(m_vsFullscreen);
+	SafeRel(m_csTonemap);
 	SafeRel(m_csBloomUp);
 	SafeRel(m_csBloomDown);
 	SafeRel(m_csBloomPrefilter);
@@ -557,10 +560,27 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 			c[0] *= s; c[1] *= s; c[2] *= s;
 		}
 	};
+	// Smoothly weather-interpolated fog, rainstorm & sandstorm parameters (zero pop on weather change!)
+	auto isFogId = [](int wid) -> float {
+		return (wid == 9 || wid == 8 || wid == 16 || wid == 19) ? 1.0f : 0.0f;
+	};
+	auto isRainId = [](int wid) -> float {
+		return (wid == 8 || wid == 16) ? 1.0f : 0.0f;
+	};
+	const float wT = ClampF(cam.weatherInterp, 0.0f, 1.0f);
+	const float foggyBlend = LerpF(isFogId(cam.oldWeather), isFogId(cam.newWeather), wT);
+	const float rainyWBlend = LerpF(isRainId(cam.oldWeather), isRainId(cam.newWeather), wT);
+	const float sandBlend  = LerpF(cam.oldWeather == 19 ? 1.0f : 0.0f, cam.newWeather == 19 ? 1.0f : 0.0f, wT);
+	const float rainC      = ClampF(cam.rain, 0.0f, 1.0f);
+	const float rainStorm  = (rainC > rainyWBlend * 0.78f) ? rainC : (rainyWBlend * 0.78f);
+	// Instant SA-MP wetness responsiveness (CWeather::WetRoads ramps slowly over 20-30s after /setweather)
+	const float effWet     = (ClampF(cam.wetRoads, 0.0f, 1.0f) > rainC * 0.85f) ? ClampF(cam.wetRoads, 0.0f, 1.0f) : (rainC * 0.85f);
+
 	float skyUp[3]   = { env.skyUpper[0], env.skyUpper[1], env.skyUpper[2] };
 	float skyLow[3]  = { env.skyLower[0], env.skyLower[1], env.skyLower[2] };
 	float fogCol[3]  = { env.fogColor[0], env.fogColor[1], env.fogColor[2] };
 	float skyRefl[3] = { env.skyRefl[0],  env.skyRefl[1],  env.skyRefl[2]  };
+	float skylight[3]= { env.skylight[0], env.skylight[1], env.skylight[2] };
 	if (skyLow[0] + skyLow[1] + skyLow[2] < 0.008f) {
 		if (fogCol[0] + fogCol[1] + fogCol[2] > 0.012f) {
 			skyLow[0] = fogCol[0]; skyLow[1] = fogCol[1]; skyLow[2] = fogCol[2];
@@ -570,35 +590,48 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 			skyLow[2] = skyUp[2] * 0.8f + 0.032f;
 		}
 	}
-	sanitizeSkyColor(skyUp,   0.58f);
-	sanitizeSkyColor(skyLow,  0.68f);
-	sanitizeSkyColor(fogCol,  0.54f);
-	sanitizeSkyColor(skyRefl, 0.48f);
-	// Smoothly crossfade Sun -> Moon color during twilight (zero abrupt pop!)
+	sanitizeSkyColor(skyUp,    0.58f);
+	sanitizeSkyColor(skyLow,   0.68f);
+	sanitizeSkyColor(fogCol,   0.54f);
+	sanitizeSkyColor(skyRefl,  0.48f);
+	sanitizeSkyColor(skylight, 0.45f);
+
+	// Authentic Trilogy VGD BP_SA_Overrides.RainySettings (*_Rainy_SF_VGD, RepressSkyAmt=0.65):
+	// Cool overcast storm slate sky/fog/skylight/clouds instead of legacy GSG mint-green / red-brown curves!
+	if (rainStorm > 0.01f) {
+		const float stormSkyUp[3]  = { LerpF(0.068f, 0.018f, nightClock), LerpF(0.082f, 0.024f, nightClock), LerpF(0.102f, 0.036f, nightClock) };
+		const float stormSkyLow[3] = { LerpF(0.095f, 0.026f, nightClock), LerpF(0.112f, 0.033f, nightClock), LerpF(0.132f, 0.046f, nightClock) };
+		const float stormFog[3]    = { LerpF(0.088f, 0.028f, nightClock), LerpF(0.106f, 0.038f, nightClock), LerpF(0.125f, 0.052f, nightClock) };
+		const float stormLight[3]  = { LerpF(0.098f, 0.038f, nightClock), LerpF(0.135f, 0.072f, nightClock), LerpF(0.155f, 0.110f, nightClock) };
+		const float rt = ClampF(rainStorm * 0.90f, 0.0f, 0.92f);
+		for (int i = 0; i < 3; ++i) {
+			skyUp[i]    = LerpF(skyUp[i],    stormSkyUp[i],  rt);
+			skyLow[i]   = LerpF(skyLow[i],   stormSkyLow[i], rt);
+			fogCol[i]   = LerpF(fogCol[i],   stormFog[i],    rt);
+			skyRefl[i]  = LerpF(skyRefl[i],  stormSkyLow[i], rt);
+			skylight[i] = LerpF(skylight[i], stormLight[i],  rt);
+		}
+	}
+
+	// Smoothly crossfade Sun -> Moon color during twilight, and suppress direct yellow sun during rainstorm!
 	float sunC[3] = { env.sunColor[0], env.sunColor[1], env.sunColor[2] };
-	if (sunC[0] + sunC[1] + sunC[2] < 0.15f) {
+	const bool curveHasSun = (env.sunColor[3] > 0.02f) || (rainStorm < 0.25f);
+	if (curveHasSun && (sunC[0] + sunC[1] + sunC[2] < 0.15f)) {
 		sunC[0] = 1.0f; sunC[1] = 0.88f; sunC[2] = 0.72f;
 	}
-	sunC[0] = LerpF(sunC[0], 0.42f, nightClock);
-	sunC[1] = LerpF(sunC[1], 0.52f, nightClock);
-	sunC[2] = LerpF(sunC[2], 0.72f, nightClock);
+	const float stormSunFade = 1.0f - ClampF(rainStorm * 0.92f, 0.0f, 0.92f);
+	sunC[0] = LerpF(sunC[0], 0.42f, nightClock) * stormSunFade;
+	sunC[1] = LerpF(sunC[1], 0.52f, nightClock) * stormSunFade;
+	sunC[2] = LerpF(sunC[2], 0.72f, nightClock) * stormSunFade;
 
-	// Smoothly weather-interpolated fog & sandstorm parameters (zero pop on weather change!)
-	auto isFogId = [](int wid) -> float {
-		return (wid == 9 || wid == 8 || wid == 16 || wid == 19) ? 1.0f : 0.0f;
-	};
-	const float wT = ClampF(cam.weatherInterp, 0.0f, 1.0f);
-	const float foggyBlend = LerpF(isFogId(cam.oldWeather), isFogId(cam.newWeather), wT);
-	const float sandBlend  = LerpF(cam.oldWeather == 19 ? 1.0f : 0.0f, cam.newWeather == 19 ? 1.0f : 0.0f, wT);
-	const float rainC      = ClampF(cam.rain, 0.0f, 1.0f);
-	float fogDens  = LerpF(0.0018f + rainC * 0.0028f, 0.0046f, foggyBlend);
+	float fogDens  = LerpF(0.0018f + rainC * 0.0026f, 0.0044f, foggyBlend);
 	float fogStart = LerpF(LerpF(44.0f, 26.0f, rainC), 24.0f, foggyBlend);
-	float fogMaxOp = LerpF(0.40f + rainC * 0.22f, 0.64f, foggyBlend);
+	float fogMaxOp = LerpF(0.40f + rainC * 0.20f, 0.62f, foggyBlend);
 
-	// Stars strictly gated by dark night sky (never leak onto bright orange sunset!)
+	// Stars strictly gated by dark night sky & clear weather (never leak onto sunset or rain clouds!)
 	const float skyUpLuma = skyUp[0] * 0.2126f + skyUp[1] * 0.7152f + skyUp[2] * 0.0722f;
 	const float darkSkyMask = 1.0f - smoothstepF(0.04f, 0.14f, skyUpLuma);
-	const float starsAmt = smoothstepF(0.45f, 0.90f, nightClock) * darkSkyMask * ClampF(env.extras[3] * 0.75f + 0.25f, 0.0f, 1.0f);
+	const float starsAmt = smoothstepF(0.45f, 0.90f, nightClock) * darkSkyMask * (1.0f - rainStorm) * ClampF(env.extras[3] * 0.75f + 0.25f, 0.0f, 1.0f);
 
 	// ---- Pass 2: Unified Trilogy World Lighting, Shadows, Sky, Fog, Water, Wet/Ripples & Materials ----
 	TrilogyWorldCBData wcb = {};
@@ -633,7 +666,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	wcb.sunColor[0]      = sunC[0];
 	wcb.sunColor[1]      = sunC[1];
 	wcb.sunColor[2]      = sunC[2];
-	wcb.sunColor[3]      = ClampF(env.extras[0] * 0.45f, 0.25f, 1.5f);
+	wcb.sunColor[3]      = ClampF(env.extras[0] * 0.45f, 0.25f, 1.5f) * stormSunFade;
 	wcb.skyUpper[0]      = skyUp[0];
 	wcb.skyUpper[1]      = skyUp[1];
 	wcb.skyUpper[2]      = skyUp[2];
@@ -642,9 +675,9 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	wcb.skyLower[1]      = skyLow[1];
 	wcb.skyLower[2]      = skyLow[2];
 	wcb.skyLower[3]      = nightClock * ClampF(env.extras[1], 0.0f, 1.2f);
-	wcb.skylightCol[0]   = env.skylight[0];
-	wcb.skylightCol[1]   = env.skylight[1];
-	wcb.skylightCol[2]   = env.skylight[2];
+	wcb.skylightCol[0]   = skylight[0];
+	wcb.skylightCol[1]   = skylight[1];
+	wcb.skylightCol[2]   = skylight[2];
 	wcb.skylightCol[3]   = g_cfg.atmosphere;
 	wcb.skyReflCol[0]    = skyRefl[0] > 0.02f ? skyRefl[0] : skyLow[0];
 	wcb.skyReflCol[1]    = skyRefl[1] > 0.02f ? skyRefl[1] : skyLow[1];
@@ -662,20 +695,33 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	wcb.fogParams[1]     = 0.55f;
 	wcb.fogParams[2]     = fogStart;
 	wcb.fogParams[3]     = fogMaxOp;
-	const float dayCloudUp[3]  = { LerpF(0.84f, env.cloudUpper[0] * 1.35f, 0.35f), LerpF(0.82f, env.cloudUpper[1] * 1.35f, 0.35f), LerpF(0.78f, env.cloudUpper[2] * 1.35f, 0.35f) };
+	const float dayCloudUp[3]   = { LerpF(0.84f, env.cloudUpper[0] * 1.35f, 0.35f), LerpF(0.82f, env.cloudUpper[1] * 1.35f, 0.35f), LerpF(0.78f, env.cloudUpper[2] * 1.35f, 0.35f) };
 	const float nightCloudUp[3] = { env.cloudUpper[0] > 0.02f ? env.cloudUpper[0] : 0.09f, env.cloudUpper[1] > 0.02f ? env.cloudUpper[1] : 0.11f, env.cloudUpper[2] > 0.02f ? env.cloudUpper[2] : 0.15f };
-	wcb.cloudUpper[0]    = LerpF(dayCloudUp[0], nightCloudUp[0], nightClock);
-	wcb.cloudUpper[1]    = LerpF(dayCloudUp[1], nightCloudUp[1], nightClock);
-	wcb.cloudUpper[2]    = LerpF(dayCloudUp[2], nightCloudUp[2], nightClock);
+	float cUp[3]  = { LerpF(dayCloudUp[0], nightCloudUp[0], nightClock), LerpF(dayCloudUp[1], nightCloudUp[1], nightClock), LerpF(dayCloudUp[2], nightCloudUp[2], nightClock) };
+	float cLow[3] = { LerpF(LerpF(0.28f, env.cloudLower[0] * 1.45f, 0.35f), 0.035f, nightClock),
+	                  LerpF(LerpF(0.30f, env.cloudLower[1] * 1.45f, 0.35f), 0.042f, nightClock),
+	                  LerpF(LerpF(0.36f, env.cloudLower[2] * 1.45f, 0.35f), 0.058f, nightClock) };
+	if (rainStorm > 0.01f) {
+		// Cool overcast storm clouds (eliminates red-brown legacy RainySF CloudLowerColor!)
+		const float scUp[3]  = { LerpF(0.22f, 0.055f, nightClock), LerpF(0.25f, 0.062f, nightClock), LerpF(0.29f, 0.078f, nightClock) };
+		const float scLow[3] = { LerpF(0.08f, 0.022f, nightClock), LerpF(0.095f, 0.026f, nightClock), LerpF(0.115f, 0.036f, nightClock) };
+		for (int i = 0; i < 3; ++i) {
+			cUp[i]  = LerpF(cUp[i],  scUp[i],  rainStorm * 0.90f);
+			cLow[i] = LerpF(cLow[i], scLow[i], rainStorm * 0.90f);
+		}
+	}
+	wcb.cloudUpper[0]    = cUp[0];
+	wcb.cloudUpper[1]    = cUp[1];
+	wcb.cloudUpper[2]    = cUp[2];
 	const float curveCloud = ClampF(env.cloudParams[0] * 0.45f + env.cloudParams[1] * 0.35f, 0.0f, 0.90f);
-	wcb.cloudUpper[3]    = ClampF((curveCloud > 0.05f ? curveCloud : 0.32f) + rainC * 0.45f, 0.18f, 0.92f);
-	wcb.cloudLower[0]    = LerpF(LerpF(0.28f, env.cloudLower[0] * 1.45f, 0.35f), 0.035f, nightClock);
-	wcb.cloudLower[1]    = LerpF(LerpF(0.30f, env.cloudLower[1] * 1.45f, 0.35f), 0.042f, nightClock);
-	wcb.cloudLower[2]    = LerpF(LerpF(0.36f, env.cloudLower[2] * 1.45f, 0.35f), 0.058f, nightClock);
+	wcb.cloudUpper[3]    = ClampF((curveCloud > 0.05f ? curveCloud : 0.32f) + rainStorm * 0.50f, 0.18f, 0.94f);
+	wcb.cloudLower[0]    = cLow[0];
+	wcb.cloudLower[1]    = cLow[1];
+	wcb.cloudLower[2]    = cLow[2];
 	wcb.cloudLower[3]    = g_cfg.skyClouds ? 1.0f : 0.0f;
 	wcb.weatherParams[0] = rainC;
-	wcb.weatherParams[1] = ClampF(cam.wetRoads, 0.0f, 1.0f);
-	wcb.weatherParams[2] = 0.0f;
+	wcb.weatherParams[1] = effWet;
+	wcb.weatherParams[2] = execRes.msaaActive ? 1.0f : 0.0f; // enables exact 4x MSAA skyCov blending!
 	wcb.weatherParams[3] = sandBlend * 0.85f;
 	wcb.waterParams[0]   = cam.waterLevel;
 	wcb.waterParams[1]   = g_cfg.waterEnabled ? 1.0f : 0.0f;
@@ -704,7 +750,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	wcb.featureFlags2[3] = g_cfg.weatherFx ? 1.0f : 0.0f;
 	wcb.ssrFlags[0]      = g_cfg.ssrEnabled ? 1.0f : 0.0f;
 	wcb.ssrFlags[1]      = cam.inInterior ? 0.58f : 0.85f;
-	wcb.ssrFlags[2]      = (float)cam.oldWeather;
+	wcb.ssrFlags[2]      = cam.sheltered ? 1.0f : 0.0f; // GTA:SA CCullZones::CamNoRain() -> bUseRainCulling!
 	wcb.ssrFlags[3]      = cam.clockHours;
 	memcpy(wcb.mInvViewProj, invCurVP, 64);
 	memcpy(wcb.mViewProj,    cam.viewProj, 64);
@@ -772,10 +818,11 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		scb.halfSizeInv[2] = 1.0f / (float)m_halfW; scb.halfSizeInv[3] = 1.0f / (float)m_halfH;
 		scb.camPosW[0]     = cam.camPos[0]; scb.camPosW[1] = cam.camPos[1]; scb.camPosW[2] = cam.camPos[2]; scb.camPosW[3] = cam.farZ;
 		scb.skyReflCol[0]  = wcb.skyReflCol[0]; scb.skyReflCol[1] = wcb.skyReflCol[1]; scb.skyReflCol[2] = wcb.skyReflCol[2];
-		scb.skyReflCol[3]  = (float)(m_frameIdx & 255u);
+		// Freeze SSR IGN jitter when TAA=0 so half-res reflections NEVER boil!
+		scb.skyReflCol[3]  = (g_cfg.taaQuality > 0) ? (float)(m_frameIdx & 255u) : 0.0f;
 		scb.ssrParams[0]   = canSsrReproj ? 1.0f : 0.0f;
 		scb.ssrParams[1]   = cam.inInterior ? 1.0f : 0.0f;
-		scb.ssrParams[2]   = cam.inInterior ? 0.58f : 0.85f;
+		scb.ssrParams[2]   = (g_cfg.rainRipples && !cam.sheltered && rainC > 0.04f) ? rainC : 0.0f;
 		scb.ssrParams[3]   = cam.timeSec;
 		scb.projInfo[0]    = cam.projA;
 		scb.projInfo[1]    = cam.projB;
@@ -812,14 +859,14 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		ctx->CSSetShaderResources(0, 6, nullSrvs);
 		m_ssrIdx = curSsr;
 
-		// 3C: Composite SSR cleanly into m_hdrTex[0] (ping-pong!)
-		ID3D11ShaderResourceView *compSrvs[2] = { m_hdrSrv[1], m_ssrHistSrv[curSsr] };
+		// 3C: Depth-aware bilateral composite of half-res SSR cleanly into m_hdrTex[0] (ping-pong!)
+		ID3D11ShaderResourceView *compSrvs[4] = { m_hdrSrv[1], m_ssrHistSrv[curSsr], nullptr, linDepthSrv };
 		ctx->CSSetShader(m_csSsrComposite, nullptr, 0);
-		ctx->CSSetShaderResources(0, 2, compSrvs);
+		ctx->CSSetShaderResources(0, 4, compSrvs);
 		ctx->CSSetUnorderedAccessViews(0, 1, &m_hdrUav[0], nullptr);
 		ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
 		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-		ctx->CSSetShaderResources(0, 2, nullSrvs);
+		ctx->CSSetShaderResources(0, 4, nullSrvs);
 		curHdrSrv = m_hdrSrv[0];
 	}
 
@@ -931,8 +978,20 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	}
 	ctx->CSSetShader(nullptr, nullptr, 0);
 
-	// ---- Pass 6: Analytical UE4 ACES Filmic Tonemapper + Sharpen + Dither -> 3D Color RTV ----
+	// ---- Pass 6A: Compute ACES Filmic Tonemapper + Bloom + Dither -> free m_hdrTex (sRGB + Luma in .a) ----
+	const int toneOutIdx = (postSrcSrv == m_hdrSrv[0]) ? 1 : 0;
 	WriteCB(ctx, m_cbPost, pcb);
+	ctx->CSSetConstantBuffers(0, 1, &m_cbPost);
+	ctx->CSSetShader(m_csTonemap, nullptr, 0);
+	ID3D11ShaderResourceView *toneSrvs[2] = { postSrcSrv, bloomFinalSrv };
+	ctx->CSSetShaderResources(0, 2, toneSrvs);
+	ctx->CSSetUnorderedAccessViews(0, 1, &m_hdrUav[toneOutIdx], nullptr);
+	ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+	ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+	ctx->CSSetShaderResources(0, 2, nullSrvs);
+	ctx->CSSetShader(nullptr, nullptr, 0);
+
+	// ---- Pass 6B: Conservative FXAA 3.11 Q29 Post-Tonemap Edge AA -> 3D Color RTV (0% HUD blur, 0% texture blur!) ----
 	D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
 	ctx->OMSetRenderTargets(1, &colorRtv, nullptr);
 	ctx->RSSetViewports(1, &vp);
@@ -942,15 +1001,15 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	ctx->IASetInputLayout(nullptr);
 	ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	ctx->VSSetShader(m_vsFullscreen, nullptr, 0);
-	ctx->PSSetShader(m_psTonemap, nullptr, 0);
+	ctx->PSSetShader(m_psEdgeAa, nullptr, 0);
 	ctx->PSSetConstantBuffers(0, 1, &m_cbPost);
 	ctx->PSSetSamplers(0, 2, smps);
-	ID3D11ShaderResourceView *psSrvs[2] = { postSrcSrv, bloomFinalSrv };
-	ctx->PSSetShaderResources(0, 2, psSrvs);
+	ID3D11ShaderResourceView *edgeSrv = m_hdrSrv[toneOutIdx];
+	ctx->PSSetShaderResources(0, 1, &edgeSrv);
 	ctx->Draw(3, 0);
 
 	// Cleanly unbind all resources so D3D11Executor resumes 2D HUD/chat/nametags with 0 hazards!
-	ctx->PSSetShaderResources(0, 2, nullSrvs);
+	ctx->PSSetShaderResources(0, 1, nullSrvs);
 	ctx->OMSetRenderTargets(1, nullRtvs, nullptr);
 
 	// Commit previous-frame linear depth AFTER GTAO, SSR, and TAA have all finished reading PrevDepthSrv()!

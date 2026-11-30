@@ -355,6 +355,7 @@ private:
 	int                       m_appliedMsaaCfg = 0;
 	ID3D11Texture2D          *m_msaaColorTex[2] = {};
 	ID3D11RenderTargetView   *m_msaaColorRtv[2] = {};
+	ID3D11ShaderResourceView *m_msaaColorSrv[2] = {};
 	ID3D11Texture2D          *m_msaaDepthTex[2] = {};
 	ID3D11DepthStencilView   *m_msaaDepthDsv[2] = {};
 	ID3D11ShaderResourceView *m_msaaDepthSrv[2] = {};
