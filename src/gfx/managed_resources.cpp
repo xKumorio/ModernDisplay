@@ -31,20 +31,6 @@ static bool IsBlockCompressedFormat(D3DFORMAT fmt)
 	       fmt == (D3DFORMAT)MAKEFOURCC('A', 'T', 'I', '2');
 }
 
-static bool IsPow2(UINT v) { return v != 0 && (v & (v - 1u)) == 0; }
-
-static bool CanAutoMipDirect(D3DFORMAT fmt)
-{
-	return fmt == D3DFMT_A8R8G8B8 || fmt == D3DFMT_X8R8G8B8 ||
-	       fmt == D3DFMT_R5G6B5   || fmt == D3DFMT_A1R5G5B5 ||
-	       fmt == D3DFMT_A4R4G4B4;
-}
-
-static bool CanAutoMipDxt(D3DFORMAT fmt)
-{
-	return fmt == D3DFMT_DXT1 || fmt == D3DFMT_DXT3 || fmt == D3DFMT_DXT5;
-}
-
 static inline uint32_t PackBgra(uint32_t r, uint32_t g, uint32_t b, uint32_t a)
 {
 	return (a << 24) | (r << 16) | (g << 8) | b;
@@ -876,22 +862,7 @@ HRESULT CreateManagedTexture9(IDirect3DDevice9Ex *devEx, IDirect3DDevice9 *proxy
 	}
 	D3DFORMAT asyncDxtFmt = D3DFMT_UNKNOWN;
 	bool autoMipDirect = false;
-	const bool wantAutoMip = (g_cfg.anisotropy >= 2) && (levels == 1u) && (usage == 0u) &&
-	                         (width >= 32u && height >= 32u && width <= 2048u && height <= 2048u) &&
-	                         IsPow2(width) && IsPow2(height);
-	if (wantAutoMip && CanAutoMipDirect(format)) {
-		hr = devEx->CreateTexture(width, height, 0, D3DUSAGE_AUTOGENMIPMAP, format, D3DPOOL_DEFAULT, &gpuTex, nullptr);
-		if (SUCCEEDED(hr) && gpuTex) {
-			gpuTex->SetAutoGenFilterType(D3DTEXF_LINEAR);
-			autoMipDirect = true;
-		}
-	} else if (wantAutoMip && CanAutoMipDxt(format)) {
-		// Create fast 1-level DXT GPU texture immediately (0ms hitch on Frame 0), then upgrade asynchronously on worker thread!
-		asyncDxtFmt = format;
-	}
-	if (!gpuTex) {
-		hr = devEx->CreateTexture(width, height, levels, gpuUsage, format, D3DPOOL_DEFAULT, &gpuTex, nullptr);
-	}
+	hr = devEx->CreateTexture(width, height, levels, gpuUsage, format, D3DPOOL_DEFAULT, &gpuTex, nullptr);
 	if (FAILED(hr) || !gpuTex) {
 		if (g_texErrLogs < 16) {
 			++g_texErrLogs;

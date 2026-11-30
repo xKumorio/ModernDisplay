@@ -224,10 +224,9 @@ void FinalizeLocked()
 	FormatReasons(allSyncReasons, reasonsBuf, sizeof(reasonsBuf));
 
 	Log("==================== ModernDisplay Profiler Report ====================");
-	Log("Prof CFG: backend=%s async=%d reflex=%s fpsLimit=%d ao=%d aa=%d ssr=%d gi=%.2f bloom=%.2f tm=%d af=%d",
+	Log("Prof CFG: backend=%s async=%d reflex=%s fpsLimit=%d hiz=%d",
 	    RenderBackendName(g_cfg.backend), g_cfg.asyncPresent ? 1 : 0, ReflexModeName(g_cfg.reflex),
-	    g_cfg.fpsLimit, g_cfg.aoQuality, g_cfg.aaQuality, g_cfg.ssrQuality,
-	    g_cfg.giStrength, g_cfg.bloomStrength, g_cfg.tonemapMode, g_cfg.anisotropy);
+	    g_cfg.fpsLimit, g_cfg.hizCull ? 1 : 0);
 	Log("Prof FPS: frames=%u | avg=%.1f FPS (%.2fms) | 1%%LOW=%.1f FPS (%.2fms) | 0.1%%LOW=%.1f FPS (%.2fms)",
 	    (unsigned)n, avgFps, avgDt, low1Fps, low1Dt, low01Fps, low01Dt);
 	UINT lastPresent = 0, lastRefresh = 0;
@@ -783,7 +782,7 @@ void ProfDumpDebugState(char *chat1, size_t cap1,
 	    g_cfg.fpsLimit, g_cfg.bgFpsLimit,
 	    ReflexModeName(g_cfg.reflex), t.lowLatBackend ? t.lowLatBackend : "OFF",
 	    t.iFlip ? 1 : 0, t.vrr ? 1 : 0, t.tearing ? 1 : 0,
-	    t.gameW, t.gameH, t.swapW, t.swapH, t.refreshHz, g_cfg.renderScale,
+	    t.gameW, t.gameH, t.swapW, t.swapH, t.refreshHz, 1.0f,
 	    g_cfg.stateCache ? 1 : 0, g_cfg.smartManaged ? 1 : 0,
 	    g_cfg.hizCull ? 1 : 0, hs.hookInstalled ? 1 : 0);
 
@@ -793,15 +792,6 @@ void ProfDumpDebugState(char *chat1, size_t cap1,
 	    (unsigned long long)hs.culledTotal, (unsigned long long)hs.testedTotal,
 	    (unsigned long long)hs.culledAtomic, (unsigned long long)hs.testedAtomic,
 	    (unsigned long long)hs.culledFx, (unsigned long long)hs.testedFx);
-
-	Log("Debug FX: ao=%d(%.2f) msaa=%dx aa=%d ssr=%d gi=%.2f rain=%d(lens=%d,lit=%d) bloom=%.2f(flare=%d) fog=%.2f csm=%d sunSh=%.2f pbr=%.2f car=%.2f shafts=%.2f win=%.2f neon=%.2f sky=%.2f lights=%.2f tm=%d clar=%.2f cas=%.2f vib=%.2f af=%dx deband=%d 10b=%d lut='%s'",
-	    g_cfg.aoQuality, g_cfg.aoStrength, g_cfg.msaaSamples, g_cfg.aaQuality, g_cfg.ssrQuality,
-	    g_cfg.giStrength, g_cfg.rainFx ? 1 : 0, g_cfg.rainLensDrops ? 1 : 0, g_cfg.rainLighting ? 1 : 0,
-	    g_cfg.bloomStrength, g_cfg.bloomFlare ? 1 : 0, g_cfg.fogStrength,
-	    g_cfg.csmQuality, g_cfg.sunShadows, g_cfg.pbrRelief, g_cfg.carPbr,
-	    g_cfg.sunShafts, g_cfg.winRefl, g_cfg.neonGlow, g_cfg.skyClouds, g_cfg.dynLights,
-	    g_cfg.tonemapMode, g_cfg.clarity, g_cfg.sharpness, g_cfg.vibrance,
-	    g_cfg.anisotropy, g_cfg.deband ? 1 : 0, g_cfg.output10Bit ? 1 : 0, g_cfg.lutName);
 
 	if (gta.valid) {
 		Log("Debug GTA: area=%d(%s) time=%02d:%02d pos=(%.1f,%.1f,%.1f) | lights=%u/32 rain=%.2f wet=%.2f | CRenderer: visEnt=%d visLod=%d invis=%d",
@@ -826,11 +816,7 @@ void ProfDumpDebugState(char *chat1, size_t cap1,
 		         g_cfg.dbgInstancing ? 1 : 0, g_cfg.dbg2dBatch ? 1 : 0);
 	}
 	if (chat2 && cap2) {
-		snprintf(chat2, cap2,
-		         "FX: msaa=%dx aa=%d ao=%d ssr=%d csm=%d lights=%.0f%% neon=%.0f%% pbr=%.0f%%",
-		         g_cfg.msaaSamples, g_cfg.aaQuality, g_cfg.aoQuality, g_cfg.ssrQuality,
-		         g_cfg.csmQuality, g_cfg.dynLights * 100.0f, g_cfg.neonGlow * 100.0f,
-		         g_cfg.pbrRelief * 100.0f);
+		snprintf(chat2, cap2, "GRAPHICS: stripped (Trilogy clean core)");
 	}
 	if (chat3 && cap3) {
 		if (gta.valid) {

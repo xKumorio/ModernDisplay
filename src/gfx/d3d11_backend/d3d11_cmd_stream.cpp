@@ -17,12 +17,6 @@
 #include "util_blit_ps_bc.h"
 #include "util_clear_vs_bc.h"
 #include "util_clear_ps_bc.h"
-#include "csm_inst_vs_bc.h"
-#include "csm_cutout_ps_bc.h"
-#include "planar_refl_vs_bc.h"
-#include "planar_refl_ps_bc.h"
-#include "planar_refl_skin_ps_bc.h"
-#include "msaa_resolve_bc.h"
 
 #include <algorithm>
 #include <intrin.h>
@@ -446,26 +440,7 @@ bool D3D11Executor::Init(ID3D11Device *dev)
 	if (FAILED(dev->CreateVertexShader(kUtilClearVS, sizeof(kUtilClearVS), nullptr, &m_clearVS))) return false;
 	if (FAILED(dev->CreatePixelShader(kUtilClearPS, sizeof(kUtilClearPS), nullptr, &m_clearPS))) return false;
 
-	// Hardware MSAA -> 1x Depth + MatMask resolve shader (optional, non-fatal on FL < 10.1)
-	if (dev->GetFeatureLevel() >= D3D_FEATURE_LEVEL_10_1) {
-		if (SUCCEEDED(dev->CreatePixelShader(kMsaaResolvePS, sizeof(kMsaaResolvePS), nullptr, &m_msaaResolvePS)) && m_msaaResolvePS) {
-			D3D11_BUFFER_DESC rcbd = {};
-			rcbd.ByteWidth = sizeof(MsaaResolveCBData);
-			rcbd.Usage = D3D11_USAGE_DYNAMIC;
-			rcbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-			rcbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-			dev->CreateBuffer(&rcbd, nullptr, &m_msaaResolveCB);
-
-			D3D11_DEPTH_STENCIL_DESC rds = {};
-			rds.DepthEnable = TRUE;
-			rds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
-			rds.DepthFunc = D3D11_COMPARISON_ALWAYS;
-			dev->CreateDepthStencilState(&rds, &m_msaaResolveDs);
-		}
-	}
-
-	// Probe D3D11.1 ConstantBufferOffsetting and allocate large CB1 ring buffer FIRST
-	// (CSM draw CB sizing depends on m_hasCbOffsetting!)
+	// Probe D3D11.1 ConstantBufferOffsetting and allocate large CB1 ring buffer
 	m_hasCbOffsetting = false;
 	m_cbRingCap = kCbRingBytes;
 	{
@@ -486,80 +461,6 @@ bool D3D11Executor::Init(ID3D11Device *dev)
 				}
 			}
 		}
-	}
-
-	// Render-Thread CSM depth-only + cutout shaders (optional, non-fatal if unavailable)
-	dev->CreateVertexShader(kCsmInstVS, sizeof(kCsmInstVS), nullptr, &m_csmInstVS);
-	dev->CreatePixelShader(kCsmCutoutPS, sizeof(kCsmCutoutPS), nullptr, &m_csmCutoutPS);
-	if (m_csmInstVS && m_csmCutoutPS) {
-		D3D11_RASTERIZER_DESC crd = {};
-		crd.FillMode = D3D11_FILL_SOLID;
-		crd.CullMode = D3D11_CULL_NONE;
-		crd.DepthBias = 60;
-		crd.DepthBiasClamp = 0.02f;
-		crd.SlopeScaledDepthBias = 1.8f;
-		crd.DepthClipEnable = FALSE; // depth pancaking so behind-camera skyscrapers still cast shadows
-		dev->CreateRasterizerState(&crd, &m_csmRast);
-
-		D3D11_DEPTH_STENCIL_DESC cdsd = {};
-		cdsd.DepthEnable = TRUE;
-		cdsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
-		cdsd.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
-		dev->CreateDepthStencilState(&cdsd, &m_csmDsState);
-
-		D3D11_BUFFER_DESC cbd = {};
-		cbd.Usage = D3D11_USAGE_DYNAMIC;
-		cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-		cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-		cbd.ByteWidth = 64u;
-		dev->CreateBuffer(&cbd, nullptr, &m_csmFrameCB);
-
-		cbd.ByteWidth = m_hasCbOffsetting ? (kCsmDrawCbMax * 256u) : 256u;
-		dev->CreateBuffer(&cbd, nullptr, &m_csmDrawCB);
-
-		D3D11_BUFFER_DESC wbd = {};
-		wbd.ByteWidth = kCsmMaxWorlds * 64u;
-		wbd.Usage = D3D11_USAGE_DYNAMIC;
-		wbd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		wbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-		wbd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-		wbd.StructureByteStride = 64u;
-		if (SUCCEEDED(dev->CreateBuffer(&wbd, nullptr, &m_csmWorldBuf)) && m_csmWorldBuf) {
-			D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
-			srvd.Format = DXGI_FORMAT_UNKNOWN;
-			srvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-			srvd.Buffer.FirstElement = 0;
-			srvd.Buffer.NumElements = kCsmMaxWorlds;
-			if (FAILED(dev->CreateShaderResourceView(m_csmWorldBuf, &srvd, &m_csmWorldSrv)))
-				SafeRel(m_csmWorldBuf);
-		}
-		m_csmDraws.reserve(1024u);
-		m_csmWorlds.reserve(4096u * 16u);
-		m_csmSkinConsts.reserve(64u * 256u * 4u);
-		m_csmDrawCbStaging.reserve(1024u * 256u);
-	}
-
-	// Render-Thread True 3D Planar World Reflection shaders (reuses m_csmWorldSrv + m_csmDsState!)
-	dev->CreateVertexShader(kPlanarReflVS, sizeof(kPlanarReflVS), nullptr, &m_planarVS);
-	dev->CreatePixelShader(kPlanarReflPS, sizeof(kPlanarReflPS), nullptr, &m_planarPS);
-	dev->CreatePixelShader(kPlanarReflSkinPS, sizeof(kPlanarReflSkinPS), nullptr, &m_planarSkinPS);
-	if (m_planarVS && m_planarPS && m_csmWorldSrv) {
-		D3D11_RASTERIZER_DESC prd = {};
-		prd.FillMode = D3D11_FILL_SOLID;
-		prd.CullMode = D3D11_CULL_NONE;
-		prd.DepthClipEnable = TRUE;
-		dev->CreateRasterizerState(&prd, &m_planarRast);
-
-		D3D11_BUFFER_DESC pbd = {};
-		pbd.Usage = D3D11_USAGE_DYNAMIC;
-		pbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-		pbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-		pbd.ByteWidth = 128u;
-		dev->CreateBuffer(&pbd, nullptr, &m_planarFrameCB);
-
-		pbd.ByteWidth = m_hasCbOffsetting ? (kCsmDrawCbMax * 256u) : 256u;
-		dev->CreateBuffer(&pbd, nullptr, &m_planarDrawCB);
-		m_planarDrawCbStaging.reserve(1024u * 256u);
 	}
 
 	auto makeDynCB = [&](UINT bytes, ID3D11Buffer *&out) -> bool {
@@ -1487,19 +1388,6 @@ ID3D11SamplerState *D3D11Executor::ResolveSampler(UINT s)
 	DWORD mipF = m_ss[s][D3DSAMP_MIPFILTER];
 	DWORD af   = m_ss[s][D3DSAMP_MAXANISOTROPY];
 	float lodBias = DwordToFloat(m_ss[s][D3DSAMP_MIPMAPLODBIAS]);
-	const bool hudDraw = m_after3dColor && m_curRtTex[0] == m_after3dColor;
-	const bool is3dDraw = !hudDraw && !(!m_vs && m_vdecl && m_vdecl->IsRhw()) &&
-	                      (m_rs[D3DRS_ZENABLE] != D3DZB_FALSE);
-	if (g_cfg.anisotropy >= 2 && is3dDraw) {
-		if (minF == D3DTEXF_LINEAR || minF == D3DTEXF_POINT) {
-			minF = D3DTEXF_ANISOTROPIC;
-			af = (DWORD)g_cfg.anisotropy;
-		} else if ((minF == D3DTEXF_ANISOTROPIC || magF == D3DTEXF_ANISOTROPIC) && af < (DWORD)g_cfg.anisotropy) {
-			af = (DWORD)g_cfg.anisotropy;
-		}
-		if (mipF == D3DTEXF_POINT || mipF == D3DTEXF_NONE) mipF = D3DTEXF_LINEAR;
-		if (lodBias < 0.0f) lodBias = 0.0f;
-	}
 
 	const bool isAniso = (minF == D3DTEXF_ANISOTROPIC || magF == D3DTEXF_ANISOTROPIC) && af > 1;
 	const UINT maxAniso = isAniso ? ((af > 16) ? 16u : (UINT)af) : 1u;
@@ -4407,7 +4295,6 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				case D3DRS_ZENABLE:
 					m_dirtyDepth = true;
 					if (m_execJitterActive) m_dirtyFfpFrame = true;
-					if (g_cfg.anisotropy >= 2) m_dirtySamplers |= 0xFFFFu;
 					break;
 				case D3DRS_ZWRITEENABLE:
 					m_dirtyDepth = true; m_dirtyBlend = true;
@@ -4540,14 +4427,12 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 		case CmdOp::SetVS: {
 			const auto &p = *reinterpret_cast<const PaySetVS *>(body);
 			if (m_vs != p.vs) {
-				bool hadVs = (m_vs != nullptr);
 				AssignPrivRefDeferred(m_vs, p.vs, m_deferredPrivRel);
 				m_dirtyLayout = true;
 				m_dirtyBatchLayout = true;
 				m_dirtyRast = true;
 				m_dirtyFfpPs = true;
 				m_dirtyVsMeta = true;
-				if (hadVs != (m_vs != nullptr) && g_cfg.anisotropy >= 2) m_dirtySamplers |= 0xFFFFu;
 				if (m_vs) m_dirtyCustomVsF = true;
 				else { m_dirtyFfpFrame = true; m_dirtyFfpDraw = true; }
 			}
@@ -4650,7 +4535,6 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				if (rhwChanged) {
 					m_dirtyRast = true;
 					m_dirtyFfpPs = true;
-					if (g_cfg.anisotropy >= 2) m_dirtySamplers |= 0xFFFFu;
 				}
 			}
 			break;

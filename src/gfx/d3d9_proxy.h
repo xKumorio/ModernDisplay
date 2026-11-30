@@ -29,8 +29,4 @@ int              QueryExternalSubtickState();
 void             NotifyInputSample();
 void             NotifyBefore2dStuff();
 bool             IsObsGameCaptureAttached();
-void             ReadRadarBounds(UINT width, UINT height, float (&bounds)[4]);
-using RenderRwObject = void *(__cdecl *)(void *);
-void            *RenderPlayerClump(void *clump, RenderRwObject render);
-void            *RenderEquippedAtomic(void *atomic, RenderRwObject render);
 DisplayTelemetry GetDisplayTelemetry();

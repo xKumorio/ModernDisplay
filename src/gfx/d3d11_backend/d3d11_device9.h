@@ -9,8 +9,6 @@
 
 #include "../d3d9_proxy.h"
 #include "../d3d11_presenter.h"
-#include "../player_reflection.h"
-#include "../road_surface.h"
 #include "../../core/frame_pacer.h"
 #include "d3d11_resources9.h"
 #include "d3d11_cmd_stream.h"
@@ -226,8 +224,6 @@ public:
 	UINT RefreshHz() const { return m_refreshHz; }
 	void MarkInputSampled();
 	void OnBefore2dStuff();
-	void *RenderPlayer(void *clump, RenderRwObject render);
-	void *RenderPlayerWeapon(void *atomic, RenderRwObject render);
 	DisplayTelemetry SnapshotTelemetry() const { return m_presenter.SnapshotTelemetry(true, m_refreshHz); }
 	ID3D11Device *D3D11Dev() const { return m_presenter.Device(); }
 	const D3DPRESENT_PARAMETERS &PresentParams() const { return m_pp; }
@@ -545,11 +541,6 @@ private:
 	D3DMATRIX        m_sceneViewMat = {};
 	D3DMATRIX        m_sceneProjMat = {};
 	FrameCameraParams m_curCamParams = {};
-	RoadSurfaceCache m_roadSurfaceCache;
-	PlayerReflection m_playerMirror;
-	bool             m_replayPlayerDraw = false;
-	bool             m_actorCaptured = false;
-	float            m_actorGround[4] = {};
 
 	// Thread-safe LRU GPU resource pool
 	struct PooledTex {

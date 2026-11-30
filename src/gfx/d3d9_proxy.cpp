@@ -3,10 +3,7 @@
 #include "d3d11_presenter.h"
 #include "d3d11_backend/d3d11_device9.h"
 #include "async_screenshot.h"
-#include "blit_bc.h"
 #include "managed_resources.h"
-#include "rain_lighting.h"
-#include "player_reflection.h"
 #include "../core/frame_pacer.h"
 #include "../core/profiler.h"
 #include "../core/profiler_stack.h"
@@ -352,8 +349,6 @@ public:
 		for (int i = 0; i < D3D11Presenter::kNumSlots; ++i)
 			m_real->CreateQuery(D3DQUERYTYPE_EVENT, &m_evQuery[i]);
 		m_real->CreateStateBlock(D3DSBT_ALL, &m_defaultState);
-		m_real->CreateStateBlock(D3DSBT_ALL, &m_depthCopySB);
-		m_real->CreatePixelShader((const DWORD *)kD3D9DepthCopyPS, &m_depthCopyPS);
 		m_proxyBackBuffer = new ProxyStableSurface9(this, false);
 		m_proxyDepthSurf  = new ProxyStableSurface9(this, true);
 		SchedulerInitProcess();
@@ -373,8 +368,6 @@ public:
 		UnhookWindowProc();
 		ReleaseGameTargets();
 		m_presenter.Shutdown();
-		SafeRelease(m_depthCopyPS);
-		SafeRelease(m_depthCopySB);
 		SafeRelease(m_defaultState);
 		for (int i = 0; i < D3D11Presenter::kNumSlots; ++i)
 			SafeRelease(m_evQuery[i]);
@@ -649,48 +642,10 @@ public:
 		if (ProfIsActive()) ProfStackFrameBegin(m_curFrameId, qpcNow.QuadPart);
 	}
 
-	static bool WantDepthTargets()
-	{
-		return g_cfg.aoQuality > 0 || g_cfg.ssrQuality > 0 || g_cfg.giStrength > 0.001f ||
-		       g_cfg.fogStrength > 0.001f || g_cfg.aaQuality >= 3 ||
-		       g_cfg.sunShadows > 0.001f || g_cfg.pbrRelief > 0.001f ||
-		       g_cfg.skyClouds > 0.001f || g_cfg.dynLights > 0.001f;
-	}
-
-	static bool Want3dMaskTargets()
-	{
-		return g_cfg.brightness != 100 || g_cfg.ssrQuality > 0 || (g_cfg.depthCas && (g_cfg.aoQuality > 0 || g_cfg.aaQuality > 0 || g_cfg.ssrQuality > 0 ||
-		                          g_cfg.giStrength > 0.001f || g_cfg.rainFx ||
-		                          g_cfg.bloomStrength > 0.001f || g_cfg.fogStrength > 0.001f ||
-		                          g_cfg.sunShadows > 0.001f || g_cfg.pbrRelief > 0.001f ||
-		                          g_cfg.skyClouds > 0.001f || g_cfg.dynLights > 0.001f ||
-		                          g_cfg.tonemapMode > 0 || g_cfg.clarity > 0.001f ||
-		                          g_cfg.sharpness > 0.001f || fabsf(g_cfg.vibrance) > 0.001f ||
-		                          g_cfg.deband || g_cfg.lutName[0] != 0));
-	}
-
-	static bool WantRoadPuddles()
-	{
-		return g_cfg.rainFx && g_cfg.ssrQuality > 0;
-	}
-
 	static void ComputeScaledGameSize(UINT baseW, UINT baseH, UINT &outW, UINT &outH)
 	{
-		float sc = g_cfg.renderScale;
-		if (sc <= 1.01f || baseW == 0 || baseH == 0) {
-			outW = baseW;
-			outH = baseH;
-			return;
-		}
-		if (sc > 2.0f) sc = 2.0f;
-		UINT w = ((UINT)lroundf((float)baseW * sc)) & ~1u;
-		UINT h = ((UINT)lroundf((float)baseH * sc)) & ~1u;
-		if (w > 3840u) { h = (UINT)((uint64_t)h * 3840u / w) & ~1u; w = 3840u; }
-		if (h > 2160u) { w = (UINT)((uint64_t)w * 2160u / h) & ~1u; h = 2160u; }
-		if (w < 320u) w = 320u;
-		if (h < 240u) h = 240u;
-		outW = w;
-		outH = h;
+		outW = baseW;
+		outH = baseH;
 	}
 
 	static bool IsSceneProjection(const D3DMATRIX &p)
@@ -699,299 +654,12 @@ public:
 		       fabsf(p._11) > 0.30f && fabsf(p._22) > 0.30f && p._33 > 0.99f && p._33 < 1.15f;
 	}
 
-	void ReadGtaCameraParams(FrameCameraParams &out) const
-	{
-		out = {};
-		if (m_pp.BackBufferWidth > 0 && m_pp.BackBufferHeight > 0) {
-			float aspect = (float)m_pp.BackBufferWidth / (float)m_pp.BackBufferHeight;
-			out.projScaleY = 1.428f;
-			out.projScaleX = out.projScaleY / aspect;
-		}
-		if (!IsGtaSaUs10()) return;
-		__try {
-			const BYTE *cam = *(const BYTE *const *)0x00C1703C;
-			if (!cam) return;
-			float rvx   = *(const float *)(cam + 0x70); // 1 / viewWindow.x
-			float rvy   = *(const float *)(cam + 0x74); // 1 / viewWindow.y
-			float nearZ = *(const float *)(cam + 0x80);
-			float farZ  = *(const float *)(cam + 0x84);
-			if (rvx > 0.1f && rvx < 50.0f && rvy > 0.1f && rvy < 50.0f) {
-				out.projScaleX = rvx;
-				out.projScaleY = rvy;
-			}
-			if (nearZ > 0.05f && nearZ < 20.0f && farZ > nearZ + 10.0f && farZ < 20000.0f) {
-				out.nearZ = nearZ;
-				out.farZ  = farZ;
-			}
-
-			// Live GTA SA weather, interior state, sky horizon colors & sun vector
-			float rain  = *(const float *)0x00C81324;
-			float wet   = *(const float *)0x00C81308;
-			float wfog  = *(const float *)0x00C81300;
-			float cloud = *(const float *)0x00C81304;
-			int   area  = *(const int *)0x00B72914;
-			if (rain  >= 0.0f && rain  <= 2.0f) out.rain          = (rain  > 1.0f) ? 1.0f : rain;
-			if (wet   >= 0.0f && wet   <= 2.0f) out.wetRoads      = (wet   > 1.0f) ? 1.0f : wet;
-			if (wfog  >= 0.0f && wfog  <= 2.0f) out.weatherFog    = (wfog  > 1.0f) ? 1.0f : wfog;
-			if (cloud >= 0.0f && cloud <= 2.0f) out.cloudCoverage = (cloud > 1.0f) ? 1.0f : cloud;
-			out.clockHours = *(const BYTE *)0xB70153 + *(const BYTE *)0xB70152 / 60.0f;
-			out.inInterior = (area != 0);
-
-			const BYTE *cc = (const BYTE *)0x00B7C4A0; // CTimeCycle::m_CurrentColours
-			uint16_t stR = *(const uint16_t *)(cc + 0x28);
-			uint16_t stG = *(const uint16_t *)(cc + 0x2A);
-			uint16_t stB = *(const uint16_t *)(cc + 0x2C);
-			uint16_t sbR = *(const uint16_t *)(cc + 0x2E);
-			uint16_t sbG = *(const uint16_t *)(cc + 0x30);
-			uint16_t sbB = *(const uint16_t *)(cc + 0x32);
-			uint16_t scR = *(const uint16_t *)(cc + 0x34);
-			uint16_t scG = *(const uint16_t *)(cc + 0x36);
-			uint16_t scB = *(const uint16_t *)(cc + 0x38);
-			if (stR <= 255 && stG <= 255 && stB <= 255) {
-				out.skyTop[0] = (float)stR / 255.0f;
-				out.skyTop[1] = (float)stG / 255.0f;
-				out.skyTop[2] = (float)stB / 255.0f;
-			}
-			if (sbR <= 255 && sbG <= 255 && sbB <= 255) {
-				out.skyBot[0] = (float)sbR / 255.0f;
-				out.skyBot[1] = (float)sbG / 255.0f;
-				out.skyBot[2] = (float)sbB / 255.0f;
-			}
-			if (scR <= 255 && scG <= 255 && scB <= 255) {
-				out.sunColor[0] = (float)scR / 255.0f;
-				out.sunColor[1] = (float)scG / 255.0f;
-				out.sunColor[2] = (float)scB / 255.0f;
-			}
-			float fs = *(const float *)(cc + 0x60);
-			if (fs >= -50.0f && fs <= 1500.0f) out.fogStart = fs;
-
-			int sunIdx = *(const int *)0x00B79FD0;
-			if (sunIdx >= 0 && sunIdx < 16) {
-				const float *sv = (const float *)(0x00B7CA50 + (size_t)sunIdx * 12u);
-				float slen = sqrtf(sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2]);
-				if (slen > 0.01f && slen < 10.0f) {
-					out.sunDirWorld[0] = sv[0] / slen;
-					out.sunDirWorld[1] = sv[1] / slen;
-					out.sunDirWorld[2] = sv[2] / slen;
-				}
-			}
-
-			// Live GTA:SA dynamic point lights (CPointLights::NumLights / aLights, stride 0x30)
-			uint32_t rawNumLights = *(const uint32_t *)0x00C3F0D0;
-			if (rawNumLights > 32u) rawNumLights = 32u;
-			out.rawPointLightCount = rawNumLights;
-			if (g_cfg.dynLights > 0.001f && m_hasSceneMats) {
-				uint32_t numLights = rawNumLights;
-				if (numLights > 0u) {
-					// Camera world position from inverse rigid view matrix: -R^T * t
-					const float *vm = &m_sceneViewMat._11;
-					const float camX = -(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]);
-					const float camY = -(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]);
-					const float camZ = -(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]);
-					struct LightCand {
-						float score;
-						WorldPointLight l;
-					};
-					LightCand cands[32];
-					uint32_t candN = 0;
-					const BYTE *base = (const BYTE *)0x00C3F0E0;
-					for (uint32_t i = 0; i < numLights; ++i) {
-						const BYTE *lp = base + (size_t)i * 0x30u;
-						uint8_t ltype = *(const uint8_t *)(lp + 0x2C);
-						if (ltype > 1u) continue; // Skip dark/negative lights (2=DARK, 4=EXTRA_DARK)
-						const float lx = *(const float *)(lp + 0x00);
-						const float ly = *(const float *)(lp + 0x04);
-						const float lz = *(const float *)(lp + 0x08);
-						const float range = *(const float *)(lp + 0x18);
-						const float cr = *(const float *)(lp + 0x1C);
-						const float cg = *(const float *)(lp + 0x20);
-						const float cb = *(const float *)(lp + 0x24);
-						if (!(range > 0.5f && range < 220.0f)) continue;
-						float maxC = (cr > cg) ? ((cr > cb) ? cr : cb) : ((cg > cb) ? cg : cb);
-						if (!(maxC > 0.02f && maxC < 20.0f)) continue;
-						auto isFinF = [](float v) { uint32_t b = 0; memcpy(&b, &v, 4); return (b & 0x7F800000u) != 0x7F800000u; };
-						if (!isFinF(lx) || !isFinF(ly) || !isFinF(lz)) continue;
-						const float dx = lx - camX, dy = ly - camY, dz = lz - camZ;
-						const float distSq = dx * dx + dy * dy + dz * dz;
-						const float maxDist = range + 140.0f;
-						if (distSq > maxDist * maxDist) continue;
-						LightCand &c = cands[candN++];
-						c.score = (maxC * range * range) / (distSq + 16.0f);
-						c.l.posRad[0] = lx;
-						c.l.posRad[1] = ly;
-						c.l.posRad[2] = lz;
-						c.l.posRad[3] = range;
-						c.l.colInt[0] = (cr > 0.0f) ? ((cr < 4.0f) ? cr : 4.0f) : 0.0f;
-						c.l.colInt[1] = (cg > 0.0f) ? ((cg < 4.0f) ? cg : 4.0f) : 0.0f;
-						c.l.colInt[2] = (cb > 0.0f) ? ((cb < 4.0f) ? cb : 4.0f) : 0.0f;
-						c.l.colInt[3] = (ltype == 1u) ? 1.0f : 0.0f;
-					}
-					// Select top 16 most visually impactful lights
-					uint32_t take = (candN < 16u) ? candN : 16u;
-					for (uint32_t a = 0; a < take; ++a) {
-						uint32_t best = a;
-						for (uint32_t b = a + 1; b < candN; ++b) {
-							if (cands[b].score > cands[best].score) best = b;
-						}
-						if (best != a) {
-							LightCand tmp = cands[a];
-							cands[a] = cands[best];
-							cands[best] = tmp;
-						}
-						out.pointLights[a] = cands[a].l;
-					}
-					out.pointLightCount = take;
-				}
-			}
-		} __except (EXCEPTION_EXECUTE_HANDLER) {
-		}
-		if (m_hasSceneMats) {
-			const float *v = &m_sceneViewMat._11;
-			const float *p = &m_sceneProjMat._11;
-			out.projSignX = (m_sceneProjMat._11 < 0.0f) ? -1.0f : 1.0f;
-			out.camPitchZ = m_sceneViewMat._33; // dot(WorldUp +Z, CamFwd) in [-1..+1]
-			memcpy(out.viewMat, v, sizeof(out.viewMat));
-			for (int r = 0; r < 4; ++r) {
-				for (int c = 0; c < 4; ++c) {
-					double s = 0.0;
-					for (int k = 0; k < 4; ++k)
-						s += (double)v[r * 4 + k] * (double)p[k * 4 + c];
-					out.viewProj[r * 4 + c] = (float)s;
-				}
-			}
-			out.hasViewProj = true;
-		}
-	}
-
-	bool CopySceneDepth(IDirect3DSurface9 *destination, UINT w, UINT h)
-	{
-		bool copied = false;
-		if (m_intzDepthTex && destination && m_depthCopyPS && m_depthCopySB &&
-		    SUCCEEDED(m_depthCopySB->Capture())) {
-			IDirect3DSurface9 *prevRt0 = nullptr;
-			IDirect3DSurface9 *prevDs  = nullptr;
-			D3DVIEWPORT9 prevVp = {};
-			m_real->GetRenderTarget(0, &prevRt0);
-			m_real->GetDepthStencilSurface(&prevDs);
-			m_real->GetViewport(&prevVp);
-			// Unbind INTZ as depth-stencil before binding it as SRV texture on stage 0.
-			m_real->SetDepthStencilSurface(nullptr);
-			if (SUCCEEDED(m_real->SetRenderTarget(0, destination))) {
-				D3DVIEWPORT9 vp = { 0, 0, w, h, 0.0f, 1.0f };
-				m_real->SetViewport(&vp);
-				m_real->SetRenderState(D3DRS_ZENABLE, FALSE);
-				m_real->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-				m_real->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-				m_real->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-				m_real->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-				m_real->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-				m_real->SetRenderState(D3DRS_FOGENABLE, FALSE);
-				m_real->SetRenderState(D3DRS_COLORWRITEENABLE, 0x0F);
-				m_real->SetVertexShader(nullptr);
-				m_real->SetPixelShader(m_depthCopyPS);
-				m_real->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
-				m_real->SetTexture(0, m_intzDepthTex);
-				m_real->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-				m_real->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-				m_real->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-				m_real->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-				m_real->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-
-				struct QuadVert { float x, y, z, rhw, u, v; };
-				const float fw = (float)w, fh = (float)h;
-				const QuadVert q[4] = {
-					{ -0.5f,      -0.5f,      0.0f, 1.0f, 0.0f, 0.0f },
-					{ fw - 0.5f,  -0.5f,      0.0f, 1.0f, 1.0f, 0.0f },
-					{ -0.5f,      fh - 0.5f,  0.0f, 1.0f, 0.0f, 1.0f },
-					{ fw - 0.5f,  fh - 0.5f,  0.0f, 1.0f, 1.0f, 1.0f },
-				};
-				if (SUCCEEDED(m_real->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(QuadVert))))
-					copied = true;
-				m_real->SetTexture(0, nullptr);
-			}
-
-			m_depthCopySB->Apply();
-			m_real->SetRenderTarget(0, prevRt0 ? prevRt0 : m_backBufferSurf);
-			m_real->SetDepthStencilSurface(prevDs ? prevDs : m_depthSurf);
-			m_real->SetViewport(&prevVp);
-			SafeRelease(prevRt0);
-			SafeRelease(prevDs);
-			InvalidateStateCache();
-		}
-		return copied;
-	}
-
-	void *RenderPlayer(void *clump, RenderRwObject render)
-	{
-		if (m_actorCaptured || m_frontEndFrame || m_captured3dThisFrame || !m_rt0IsBackBuffer ||
-		    !m_playerMirror.handles[m_writeSlot] || !WantRoadPuddles() || !IsGtaSaUs10()) return render(clump);
-		const float rain = *(const float *)0xC81324, wet = *(const float *)0xC81308;
-		if ((rain <= .05f && wet <= .65f) || *(const int *)0xB72914) return render(clump);
-		const BYTE *ped = *reinterpret_cast<const BYTE *const *>(0xB6F5F0);
-		constexpr DWORD inVehicle = 1u << 8;
-		if (!ped || (*reinterpret_cast<const DWORD *>(ped + 0x46C) & inVehicle)) return render(clump);
-		const BYTE *matrix = *reinterpret_cast<const BYTE *const *>(ped + 0x14);
-		const float *pos = reinterpret_cast<const float *>(matrix ? matrix + 0x30 : ped + 4);
-		float ground[4] = {pos[0], pos[1], pos[2], 0};
-		if (!FindPavedGround(pos[0],pos[1],pos[2],ground[3])) return render(clump);
-		FlushUpBatch();
-		if (!m_playerMirror.Begin(m_real,ground)) return render(clump);
-		m_replayPlayerDraw = true;
-		void *result = render(clump);
-		m_replayPlayerDraw = false;
-		m_actorCaptured = m_playerMirror.End();
-		if (m_actorCaptured) {
-			memcpy(m_actorGround,ground,sizeof(ground));
-			static bool logged = false;
-			if (!logged) { logged = true; Log("Rain: reflected local player's animated clump"); }
-		}
-		return result;
-	}
-
-	void *RenderPlayerWeapon(void *atomic, RenderRwObject render)
-	{
-		if (!m_actorCaptured || m_replayPlayerDraw || m_captured3dThisFrame || !m_rt0IsBackBuffer)
-			return render(atomic);
-		FlushUpBatch();
-		if (!m_playerMirror.Resume(m_real)) return render(atomic);
-		m_replayPlayerDraw = true;
-		void *result = render(atomic);
-		m_replayPlayerDraw = false;
-		// A custom weapon material may be unsupported. Keep the completed body pass.
-		const bool weaponCaptured = m_playerMirror.End();
-		if (weaponCaptured) {
-			static bool logged = false;
-			if (!logged) { logged = true; Log("Rain: captured equipped weapon in player reflection"); }
-		}
-		return result;
-	}
-
-	// Capture the finished world before the game and SA-MP draw their interfaces.
+	// Capture the finished world boundary before the game and SA-MP draw their interfaces.
 	void OnBefore2dStuff()
 	{
 		FlushUpBatch();
 		if (m_frontEndFrame || m_captured3dThisFrame || !m_real || !m_backBufferSurf) return;
 		m_captured3dThisFrame = true;
-		const int slot = m_writeSlot;
-		const bool doDepth = m_intzDepthTex && m_sharedDepthSurf[slot] && m_depthCopyPS;
-		const bool radarAa = g_cfg.aaQuality > 0 && g_cfg.depthCas;
-		if (doDepth || ((g_cfg.rainFx || radarAa) && !m_hasCameraParamsThisFrame)) {
-			ReadGtaCameraParams(m_curCamParams);
-			m_hasCameraParamsThisFrame = true;
-		}
-		if (radarAa)
-			ReadRadarBounds(m_pp.BackBufferWidth, m_pp.BackBufferHeight, m_curCamParams.radarBounds);
-		const bool captureRain = WantRoadPuddles() && !m_curCamParams.inInterior &&
-		                         (m_curCamParams.rain > 0.05f || m_curCamParams.wetRoads > 0.65f);
-		const bool do3d = m_shared3dSurf[slot] && (g_cfg.depthCas || g_cfg.brightness != 100 || g_cfg.ssrQuality > 0);
-		if (!do3d && !doDepth) return;
-
-		m_presenter.WaitForSlot(slot);
-		if (m_actorCaptured) m_actorCaptured = captureRain && m_playerMirror.CopyToSlot(m_real, slot);
-		if (do3d && SUCCEEDED(m_real->StretchRect(m_backBufferSurf, nullptr, m_shared3dSurf[slot], nullptr, D3DTEXF_NONE)))
-			m_has3dMaskThisFrame = true;
-		if (doDepth)
-			m_hasDepthThisFrame = CopySceneDepth(m_sharedDepthSurf[slot], m_pp.BackBufferWidth, m_pp.BackBufferHeight);
 	}
 
 	void ApplyBorderless(bool force)
@@ -1364,24 +1032,6 @@ public:
 					}
 				}
 			}
-			// Alt+F11 cycles Live Before/After Split-Screen Wipe (OFF -> 50% -> Auto-Sweep -> Mouse Follow; avoids NVIDIA ShadowPlay Alt+F9)
-			if (msg == WM_SYSKEYDOWN && wp == VK_F11 && !(lp & 0x40000000)) {
-				s_swallowSysMenu = true;
-				g_cfg.compareMode = (g_cfg.compareMode + 1) % 4;
-				ConfigNotifyChanged();
-				return 0;
-			}
-			// Alt+Left / Alt+Right nudges split line by +/-5% while compare mode is active
-			if (msg == WM_SYSKEYDOWN && (wp == VK_LEFT || wp == VK_RIGHT) && g_cfg.compareMode != 0) {
-				s_swallowSysMenu = true;
-				g_cfg.compareMode = 1;
-				float nextPos = g_cfg.comparePos + ((wp == VK_RIGHT) ? 0.05f : -0.05f);
-				if (nextPos < 0.05f) nextPos = 0.05f;
-				if (nextPos > 0.95f) nextPos = 0.95f;
-				g_cfg.comparePos = nextPos;
-				ConfigNotifyChanged();
-				return 0;
-			}
 			// Alt+F10 toggles minimal bare-typography D3D11 latency/FPS telemetry HUD
 			if (msg == WM_SYSKEYDOWN && wp == VK_F10 && !(lp & 0x40000000)) {
 				s_swallowSysMenu = true;
@@ -1686,32 +1336,20 @@ public:
 			}
 		}
 
-		// Live target rebuild on runtime config changes (/md ao, /md ssaa, /md af, /md sharp, /md lut)
+		// Live target rebuild on runtime native-resolution config changes
 		LONG cfgSeq = InterlockedCompareExchange(&g_cfgSeq, 0, 0);
 		if (cfgSeq != m_proxyCfgSeq || (outputSizeChanged && m_borderless && g_cfg.nativeResolution)) {
 			m_proxyCfgSeq = cfgSeq;
-			m_presenter.UpdateSwapFormatIfChanged();
-			memset(m_ssValid, 0, sizeof(m_ssValid)); // Apply updated AF immediately
-			const bool wantDepth  = WantDepthTargets();
-			const bool want3dMask = Want3dMaskTargets();
 			UINT wantW = m_logicalBaseW ? m_logicalBaseW : m_pp.BackBufferWidth;
 			UINT wantH = m_logicalBaseH ? m_logicalBaseH : m_pp.BackBufferHeight;
 			UseNativeOutputSize(m_borderless, m_presenter.SwapWidth(), m_presenter.SwapHeight(), wantW, wantH);
-			ComputeScaledGameSize(wantW, wantH, wantW, wantH);
-			bool needRebuild = (wantW != m_pp.BackBufferWidth || wantH != m_pp.BackBufferHeight) ||
-			                   (wantDepth != (m_intzDepthTex != nullptr)) ||
-				                   (want3dMask && !m_shared3dTex[0]);
-			if (needRebuild && wantW >= 320 && wantH >= 240) {
+			if ((wantW != m_pp.BackBufferWidth || wantH != m_pp.BackBufferHeight) && wantW >= 320 && wantH >= 240) {
 				m_presenter.DrainAsync();
 				m_pp.BackBufferWidth = wantW;
 				m_pp.BackBufferHeight = wantH;
-				// Never call ResetEx mid-game (allowResetEx=false): live rebuild uses safe offscreen/INTZ
-				// targets so GTA SA / SA-MP / SAMPFUNCS D3DPOOL_DEFAULT resources stay 100% intact.
 				if (CreateGameTargets(wantW, wantH, false))
 					SyncGtaRenderResolution(wantW, wantH, !m_borderless);
-				Log("Graphics: live targets rebuilt (%ux%u, ao=%d, intz=%d, 3dmask=%d, ssaa=%.2f)",
-					wantW, wantH, g_cfg.aoQuality, m_intzDepthTex ? 1 : 0,
-					m_shared3dTex[0] ? 1 : 0, g_cfg.renderScale);
+				Log("Bridge: live targets rebuilt (%ux%u)", wantW, wantH);
 			}
 		}
 
@@ -1759,24 +1397,10 @@ public:
 		m_frontSlot = slot;
 		uint64_t fid = m_curFrameId;
 		int64_t inQpc = m_curInputQpc;
-		if (!m_hasCameraParamsThisFrame) {
-			m_curCamParams = {};
-			if (g_cfg.rainFx)
-				ReadGtaCameraParams(m_curCamParams);
-		}
-		if (m_hasDepthThisFrame && m_has3dMaskThisFrame && WantRoadPuddles() && IsGtaSaUs10() &&
-		    m_curCamParams.hasViewProj && !m_curCamParams.inInterior &&
-		    (m_curCamParams.rain > 0.05f || m_curCamParams.wetRoads > 0.65f)) {
-			RoadSurfaceGrid &grid = m_presenter.RoadGridForSlot(slot);
-			m_curCamParams.hasRoadGrid = m_roadSurfaceCache.Update(m_curCamParams.viewMat, grid);
-			if (m_actorCaptured) {
-				memcpy(m_curCamParams.actorCrop, m_playerMirror.crop, sizeof(m_curCamParams.actorCrop));
-				memcpy(m_curCamParams.actorGround, m_actorGround, sizeof(m_curCamParams.actorGround));
-			}
-		}
+		m_curCamParams = {};
 		m_hasPresented = true;
 		m_presenter.SubmitFrame(slot, fid, g_cfg.asyncPresent, m_isMinimized, inQpc,
-		                        m_has3dMaskThisFrame, m_hasDepthThisFrame, &m_curCamParams, m_frontEndFrame,
+		                        false, &m_curCamParams, m_frontEndFrame,
 		                        nullptr, nullptr, true, m_curTargetFps, m_curTargetPresentQpc);
 		m_writeSlot ^= 1;
 
@@ -1785,11 +1409,9 @@ public:
 
 		SampTick();
 		ConfigPollHotReload();
-		if (IsGtaSaUs10()) UpdateRainLighting(g_cfg.rainLighting);
 		m_renderStartedThisFrame = false;
 		m_inputSampledThisFrame = false;
 		m_captured3dThisFrame = false;
-		m_actorCaptured = false;
 		m_has3dMaskThisFrame = false;
 		m_hasDepthThisFrame = false;
 		m_hasCameraParamsThisFrame = false;
@@ -1932,12 +1554,9 @@ public:
 
 		D3DFORMAT wantDs = (m_pp.EnableAutoDepthStencil && m_pp.AutoDepthStencilFormat != D3DFMT_UNKNOWN)
 			? m_pp.AutoDepthStencilFormat : D3DFMT_D24S8;
-		const bool wantDepth  = WantDepthTargets();
-		const bool want3dMask = Want3dMaskTargets();
-		const D3DMULTISAMPLE_TYPE effMsaa = wantDepth ? D3DMULTISAMPLE_NONE : m_requestedMsaa;
-		bool sameRealTargets = !wantDepth && m_realUsesSwapchain && m_backBufferSurf && m_depthSurf &&
+		const D3DMULTISAMPLE_TYPE effMsaa = m_requestedMsaa;
+		bool sameRealTargets = m_realUsesSwapchain && m_backBufferSurf && m_depthSurf &&
 		                       m_sharedTex[0] && m_sharedTex[1] &&
-		                       (!want3dMask || m_shared3dTex[0] != nullptr) &&
 		                       m_realPP.BackBufferWidth == newW && m_realPP.BackBufferHeight == newH &&
 		                       m_realPP.MultiSampleType == effMsaa &&
 		                       m_realPP.MultiSampleQuality == m_requestedMsaaQ &&
@@ -2781,41 +2400,6 @@ public:
 	HRESULT STDMETHODCALLTYPE SetSamplerState(DWORD Sampler, D3DSAMPLERSTATETYPE Type, DWORD Value) override
 	{
 		const UINT t = (UINT)Type;
-		const int af = g_cfg.anisotropy;
-		if (af >= 2 && Sampler < 8 && !m_inStateBlock && !m_frontEndFrame && !m_captured3dThisFrame) {
-			if (Type == D3DSAMP_MINFILTER && Value == D3DTEXF_LINEAR) {
-				Value = D3DTEXF_ANISOTROPIC;
-				const DWORD wantAf = (DWORD)af;
-				if (!m_ssValid[Sampler][D3DSAMP_MAXANISOTROPY] || m_ssVal[Sampler][D3DSAMP_MAXANISOTROPY] != wantAf) {
-					FlushUpBatch();
-					if (SUCCEEDED(m_real->SetSamplerState(Sampler, D3DSAMP_MAXANISOTROPY, wantAf))) {
-						m_ssValid[Sampler][D3DSAMP_MAXANISOTROPY] = 1;
-						m_ssVal[Sampler][D3DSAMP_MAXANISOTROPY] = wantAf;
-					}
-				}
-				// Ensure 3D world textures (including newly auto-mipmapped railway/road TXDs!) always use Trilinear mip filtering
-				if (!m_captured3dThisFrame && (!m_ssValid[Sampler][D3DSAMP_MIPFILTER] || m_ssVal[Sampler][D3DSAMP_MIPFILTER] != D3DTEXF_LINEAR)) {
-					FlushUpBatch();
-					if (SUCCEEDED(m_real->SetSamplerState(Sampler, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR))) {
-						m_ssValid[Sampler][D3DSAMP_MIPFILTER] = 1;
-						m_ssVal[Sampler][D3DSAMP_MIPFILTER] = D3DTEXF_LINEAR;
-					}
-				}
-			} else if (Type == D3DSAMP_MIPFILTER && (Value == D3DTEXF_POINT || (!m_captured3dThisFrame && Value == D3DTEXF_NONE))) {
-				// Upgrade mip-none/point -> smooth Trilinear AF during 3D world rendering (eliminates rail/road texture shimmer!)
-				Value = D3DTEXF_LINEAR;
-			} else if (Type == D3DSAMP_MAXANISOTROPY && Value < (DWORD)af) {
-				Value = (DWORD)af;
-			} else if (Type == D3DSAMP_MIPMAPLODBIAS) {
-				// Clamp negative LOD bias (< 0) that causes shimmering texture crawl on roads/fences/roofs
-				float bias = 0.0f;
-				memcpy(&bias, &Value, sizeof(float));
-				if (bias < 0.0f) {
-					bias = 0.0f;
-					memcpy(&Value, &bias, sizeof(DWORD));
-				}
-			}
-		}
 		if (CacheActive() && Sampler < 8 && t < 16) {
 			if (m_ssValid[Sampler][t] && m_ssVal[Sampler][t] == Value) return S_OK;
 			FlushUpBatch();
@@ -2860,38 +2444,17 @@ public:
 		FlushUpBatch();
 		m_dirtySinceClear = true;
 		FlushBoundManagedTextures();
-		if (m_replayPlayerDraw && m_playerMirror.Bind(m_real)) {
-			HRESULT replay = m_real->DrawPrimitive(PrimitiveType, StartVertex, PrimitiveCount);
-			m_playerMirror.Restore(m_real, replay);
-		}
 		return m_real->DrawPrimitive(PrimitiveType, StartVertex, PrimitiveCount);
 	}
 	HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(D3DPRIMITIVETYPE Type, INT BaseVertexIndex, UINT MinVertexIndex, UINT NumVertices, UINT startIndex, UINT primCount) override
 	{
 		if (g_cfg.stateCache && primCount == 0) return S_OK;
-		// A stationary camera may keep the device transforms across frames without a SetTransform call.
-		if (!m_hasSceneMats && !m_checkedDrawTransforms && !m_captured3dThisFrame &&
-		    m_rt0IsBackBuffer && WantRoadPuddles()) {
-			m_checkedDrawTransforms = true;
-			D3DMATRIX view, projection;
-			if (SUCCEEDED(m_real->GetTransform(D3DTS_PROJECTION, &projection)) && IsSceneProjection(projection) &&
-			    SUCCEEDED(m_real->GetTransform(D3DTS_VIEW, &view)) &&
-			    fabsf(view._41) + fabsf(view._42) + fabsf(view._43) > 0.25f) {
-				m_sceneViewMat = view;
-				m_sceneProjMat = projection;
-				m_hasSceneMats = true;
-			}
-		}
 		m_dirtySinceClear = true;
-		if (!m_replayPlayerDraw && m_hasCpuMeshVertices && m_hasCpuMeshIndices && !(m_boundManagedMask && HasDirtyManagedResources()) &&
+		if (m_hasCpuMeshVertices && m_hasCpuMeshIndices && !(m_boundManagedMask && HasDirtyManagedResources()) &&
 		    TryBatchBufferedMesh(Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount))
 			return S_OK;
 		FlushUpBatch();
 		FlushBoundManagedTextures();
-		if (m_replayPlayerDraw && m_playerMirror.Bind(m_real)) {
-			HRESULT replay = m_real->DrawIndexedPrimitive(Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
-			m_playerMirror.Restore(m_real, replay);
-		}
 		return m_real->DrawIndexedPrimitive(Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
 	}
 	HRESULT STDMETHODCALLTYPE DrawPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount, CONST void *pVertexStreamZeroData, UINT VertexStreamZeroStride) override
@@ -2906,7 +2469,7 @@ public:
 		// State-cache-aware TRIANGLELIST coalescing: merges consecutive identical-state UP draws
 		// (SA-MP chat glyphs, nametags, 3D texts, ImGui quads) into a single GPU draw call!
 		// Uses raw fixed-capacity staging buffer (0 vector zero-fill, fits inside L1/driver 64KB UP fast-path).
-		if (!m_replayPlayerDraw && CacheActive() && PrimitiveType == D3DPT_TRIANGLELIST && pVertexStreamZeroData && VertexStreamZeroStride > 0 && PrimitiveCount <= 512u) {
+		if (CacheActive() && PrimitiveType == D3DPT_TRIANGLELIST && pVertexStreamZeroData && VertexStreamZeroStride > 0 && PrimitiveCount <= 512u) {
 			const UINT vCount = PrimitiveCount * 3u;
 			if (vCount && VertexStreamZeroStride <= kUpBatchMaxBytes / vCount) {
 				const UINT vBytes = vCount * VertexStreamZeroStride;
@@ -2927,9 +2490,6 @@ public:
 		}
 		FlushUpBatch();
 		m_streamValid[0] = 0;
-		if (m_replayPlayerDraw && m_playerMirror.Bind(m_real)) {
-			m_playerMirror.Restore(m_real, m_real->DrawPrimitiveUP(PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride));
-		}
 		return m_real->DrawPrimitiveUP(PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
 	}
 	HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT MinVertexIndex, UINT NumVertices, UINT PrimitiveCount, CONST void *pIndexData, D3DFORMAT IndexDataFormat, CONST void *pVertexStreamZeroData, UINT VertexStreamZeroStride) override
@@ -2941,7 +2501,7 @@ public:
 			FlushUpBatch();
 			FlushBoundManagedTextures();
 		}
-		if (!m_replayPlayerDraw && CacheActive() && PrimitiveType == D3DPT_TRIANGLELIST && IndexDataFormat == D3DFMT_INDEX16 &&
+		if (CacheActive() && PrimitiveType == D3DPT_TRIANGLELIST && IndexDataFormat == D3DFMT_INDEX16 &&
 		    pVertexStreamZeroData && pIndexData && VertexStreamZeroStride > 0 && MinVertexIndex == 0 && NumVertices > 0 && PrimitiveCount <= 512u) {
 			const UINT idxCount = PrimitiveCount * 3u;
 			if (VertexStreamZeroStride <= kUpBatchMaxBytes / NumVertices && idxCount <= kUpBatchMaxIndices) {
@@ -2980,9 +2540,6 @@ public:
 		FlushUpBatch();
 		m_streamValid[0] = 0;
 		m_ibValid = false;
-		if (m_replayPlayerDraw && m_playerMirror.Bind(m_real)) {
-			m_playerMirror.Restore(m_real, m_real->DrawIndexedPrimitiveUP(PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride));
-		}
 		return m_real->DrawIndexedPrimitiveUP(PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
 	}
 	HRESULT STDMETHODCALLTYPE ProcessVertices(UINT SrcStartIndex, UINT DestIndex, UINT VertexCount, IDirect3DVertexBuffer9 *pDestBuffer, IDirect3DVertexDeclaration9 *pVertexDecl, DWORD Flags) override { FlushUpBatch(); return m_real->ProcessVertices(SrcStartIndex, DestIndex, VertexCount, pDestBuffer, pVertexDecl, Flags); }
@@ -3452,8 +3009,6 @@ private:
 	{
 		FlushUpBatch();
 		m_presenter.UnbindSharedTextures();
-		m_playerMirror.Release();
-		m_actorCaptured = false;
 		ReleaseManagedMipScratch();
 		if (m_real) {
 			if ((!m_realUsesSwapchain || m_directFallbackSurf) && m_backBufferSurf) {
@@ -3496,14 +3051,8 @@ private:
 		D3DFORMAT dsFmt = (m_pp.EnableAutoDepthStencil && m_pp.AutoDepthStencilFormat != D3DFMT_UNKNOWN)
 			? m_pp.AutoDepthStencilFormat : D3DFMT_D24S8;
 
-		const bool wantDepth  = WantDepthTargets();
-		const bool want3dMask = Want3dMaskTargets();
-		D3DMULTISAMPLE_TYPE effMsaa = wantDepth ? D3DMULTISAMPLE_NONE : m_requestedMsaa;
-		DWORD effMsaaQ = wantDepth ? 0u : m_requestedMsaaQ;
-		if (wantDepth && m_requestedMsaa != D3DMULTISAMPLE_NONE) {
-			Log("AO: D3D11 XeGTAO active (quality=%d) - overriding MSAA=%d to non-MSAA INTZ depth (use render_scale=1.5 for SSAA)",
-				g_cfg.aoQuality, (int)m_requestedMsaa);
-		}
+		D3DMULTISAMPLE_TYPE effMsaa = m_requestedMsaa;
+		DWORD effMsaaQ = m_requestedMsaaQ;
 		m_pp.MultiSampleType = effMsaa;
 		m_pp.MultiSampleQuality = effMsaaQ;
 
@@ -3562,56 +3111,7 @@ private:
 		m_writeSlot = 0;
 		m_frontSlot = 0;
 
-		// Optional 3D-only snapshot ping-pong targets (isolates 2D SA-MP chat/HUD/dialogs from XeGTAO/CAS/LUT)
-		if (want3dMask) {
-			for (int i = 0; i < D3D11Presenter::kNumSlots; ++i) {
-				HANDLE sh = nullptr;
-				if (SUCCEEDED(m_real->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &m_shared3dTex[i], &sh)) &&
-				    m_shared3dTex[i] && sh &&
-				    SUCCEEDED(m_shared3dTex[i]->GetSurfaceLevel(0, &m_shared3dSurf[i])) && m_shared3dSurf[i]) {
-					m_shared3dHandle[i] = sh;
-				} else {
-					SafeRelease(m_shared3dSurf[i]);
-					SafeRelease(m_shared3dTex[i]);
-					m_shared3dHandle[i] = nullptr;
-				}
-			}
-		}
-
-		// Optional INTZ depth texture + shared R32F depth resolve targets for native D3D11 XeGTAO
-		bool intzReady = false;
-		if (wantDepth && m_depthCopyPS) {
-			if (SUCCEEDED(m_real->CreateTexture(w, h, 1, D3DUSAGE_DEPTHSTENCIL, FOURCC_INTZ, D3DPOOL_DEFAULT, &m_intzDepthTex, nullptr)) &&
-			    m_intzDepthTex &&
-			    SUCCEEDED(m_intzDepthTex->GetSurfaceLevel(0, &m_depthSurf)) && m_depthSurf) {
-				bool r32Ok = true;
-				for (int i = 0; i < D3D11Presenter::kNumSlots; ++i) {
-					HANDLE sh = nullptr;
-					if (FAILED(m_real->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &m_sharedDepthTex[i], &sh)) ||
-					    !m_sharedDepthTex[i] || !sh ||
-					    FAILED(m_sharedDepthTex[i]->GetSurfaceLevel(0, &m_sharedDepthSurf[i])) || !m_sharedDepthSurf[i]) {
-						r32Ok = false;
-						break;
-					}
-					m_sharedDepthHandle[i] = sh;
-				}
-				if (r32Ok) {
-					intzReady = true;
-				} else {
-					SafeRelease(m_depthSurf);
-					SafeRelease(m_intzDepthTex);
-					for (int i = 0; i < D3D11Presenter::kNumSlots; ++i) {
-						SafeRelease(m_sharedDepthSurf[i]);
-						SafeRelease(m_sharedDepthTex[i]);
-						m_sharedDepthHandle[i] = nullptr;
-					}
-				}
-			} else {
-				SafeRelease(m_depthSurf);
-				SafeRelease(m_intzDepthTex);
-			}
-		}
-
+		const bool intzReady = false;
 		const bool wantDirect = g_cfg.directRenderTargets && g_cfg.asyncPresent && m_presenter.CanShareRenderTargets() &&
 		                        m_pp.MultiSampleType == D3DMULTISAMPLE_NONE && m_pp.SwapEffect == D3DSWAPEFFECT_DISCARD;
 		if (wantDirect) useRealSwapchainNow = false;
@@ -3666,12 +3166,7 @@ private:
 		m_real->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF000000, 1.0f, 0);
 		InvalidateStateCache();
 
-		if (intzReady && want3dMask) m_playerMirror.Create(m_real);
-		return m_presenter.BindSharedTextures(
-			m_sharedHandle,
-			m_shared3dHandle[0] ? m_shared3dHandle : nullptr,
-			m_sharedDepthHandle[0] ? m_sharedDepthHandle : nullptr, m_playerMirror.handles,
-			w, h);
+		return m_presenter.BindSharedTextures(m_sharedHandle, nullptr, w, h);
 	}
 
 	IDirect3D9            *m_proxyD3D;
@@ -3693,8 +3188,6 @@ private:
 	D3DGAMMARAMP           m_gamma = {};
 
 	IDirect3DStateBlock9  *m_defaultState = nullptr;
-	IDirect3DStateBlock9  *m_depthCopySB = nullptr;
-	IDirect3DPixelShader9 *m_depthCopyPS = nullptr;
 	ProxyStableSurface9   *m_proxyBackBuffer = nullptr;
 	ProxyStableSurface9   *m_proxyDepthSurf = nullptr;
 	IDirect3DTexture9     *m_sharedTex[D3D11Presenter::kNumSlots] = {};
@@ -3712,12 +3205,7 @@ private:
 	int                    m_frontSlot = 0;
 	uint64_t               m_curFrameId = 0;
 	int64_t                m_curInputQpc = 0;
-	PlayerReflection       m_playerMirror;
-	float                  m_actorGround[4] = {};
-	bool                   m_actorCaptured = false;
-	bool m_replayPlayerDraw = false;
 	FrameCameraParams      m_curCamParams = {};
-	RoadSurfaceCache       m_roadSurfaceCache;
 	bool                   m_hasCameraParamsThisFrame = false;
 	bool                   m_rt0IsBackBuffer = true;
 	bool                   m_frontEndFrame = false;
@@ -4395,18 +3883,6 @@ void NotifyInputSample()
 	if ((QueryExternalSubtickState() & 1) != 0) return;
 	if (auto *d = d11::GetActiveD3D11Device()) { d->MarkInputSampled(); return; }
 	if (g_activeDev) g_activeDev->MarkInputSampled();
-}
-
-void *RenderEquippedAtomic(void *atomic, RenderRwObject render)
-{
-	if (auto *d = d11::GetActiveD3D11Device()) return d->RenderPlayerWeapon(atomic, render);
-	return g_activeDev ? g_activeDev->RenderPlayerWeapon(atomic, render) : render(atomic);
-}
-
-void *RenderPlayerClump(void *clump, RenderRwObject render)
-{
-	if (auto *d = d11::GetActiveD3D11Device()) return d->RenderPlayer(clump, render);
-	return g_activeDev ? g_activeDev->RenderPlayer(clump, render) : render(clump);
 }
 
 void NotifyBefore2dStuff()

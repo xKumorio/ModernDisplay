@@ -371,35 +371,6 @@ bool IsGameFrontendOpen()
 	}
 }
 
-void ReadRadarBounds(UINT width, UINT height, float (&bounds)[4])
-{
-	if (!g_origRenderEffects || IsGameFrontendOpen() || !width || !height) return;
-	struct RadarPoint { float x, y; };
-	using ToScreen = void (__cdecl *)(RadarPoint &, const RadarPoint &);
-	const auto transform = reinterpret_cast<ToScreen>(0x583480);
-	const RadarPoint corners[] = { {-1, -1}, {-1, 1}, {1, -1}, {1, 1} };
-	RadarPoint points[4] = {};
-	__try {
-		for (int i = 0; i < 4; ++i) transform(points[i], corners[i]);
-	} __except (EXCEPTION_EXECUTE_HANDLER) {
-		return;
-	}
-	float left = points[0].x, right = left, top = points[0].y, bottom = top;
-	for (const auto &p : points) {
-		left = (std::min)(left, p.x);
-		right = (std::max)(right, p.x);
-		top = (std::min)(top, p.y);
-		bottom = (std::max)(bottom, p.y);
-	}
-	if (!(right - left > 16 && right - left < width * 0.5f &&
-	      bottom - top > 16 && bottom - top < height * 0.5f)) return;
-	const float pad = height / 90.0f;
-	bounds[0] = (left - pad) / width;
-	bounds[1] = (top - pad) / height;
-	bounds[2] = (right + pad) / width;
-	bounds[3] = (bottom + pad) / height;
-}
-
 void PollGameFrontendMouse()
 {
 	static bool wasActive = false;
@@ -423,121 +394,17 @@ void PollGameFrontendMouse()
 	    !PtInRect(&rect, pos)) return;
 	if (NeedsVirtualClientMapping()) MapPhysicalClientToGame(pos.x, pos.y);
 
-	// Only write when the Win32 cursor actually moved — when DirectInput owns the mouse,
-	// GetCursorPos() stays stationary and writing it every frame would pin the ESC cursor in place.
 	if (justOpened || (pos.x == lastPos.x && pos.y == lastPos.y)) {
 		lastPos = pos;
 		return;
 	}
 	lastPos = pos;
 
-	// GTA's menu reads these WM_MOUSEMOVE coordinates. SA-MP can consume that message.
 	__try {
 		*reinterpret_cast<LONG *>(0xBA6828) = pos.x;
 		*reinterpret_cast<LONG *>(0xBA682C) = pos.y;
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
-}
-static DWORD g_origWheelSpray = 0;
-static DWORD g_origClumpRender = 0;
-static void *__cdecl hkEntityClumpRender(void *clump)
-{
-	auto render = reinterpret_cast<RenderRwObject>(g_origClumpRender);
-	if (g_cfg.rainFx && g_cfg.ssrQuality) {
-		const BYTE *player = *reinterpret_cast<const BYTE *const *>(0xB6F5F0);
-		if (player && *reinterpret_cast<void *const *>(player + 0x18) == clump)
-			return RenderPlayerClump(clump, render);
-	}
-	return render(clump);
-}
-
-static DWORD g_origWeaponAtomicRender = 0;
-static void *__cdecl hkWeaponAtomicRender(void *atomic)
-{
-	auto render = reinterpret_cast<RenderRwObject>(g_origWeaponAtomicRender);
-	const BYTE *player = *reinterpret_cast<const BYTE *const *>(0xB6F5F0);
-	if (atomic && player) {
-		const void *owner = *reinterpret_cast<void *const *>(static_cast<const BYTE *>(atomic) + 0x3C);
-		if (owner && *reinterpret_cast<void *const *>(player + 0x4F4) == owner)
-			return RenderEquippedAtomic(atomic, render);
-	}
-	return render(atomic);
-}
-
-static DWORD g_origRainHaze = 0;
-static DWORD g_origRainSplash = 0;
-
-static inline bool ShouldSuppressVanillaEntityShadows()
-{
-	// Hide GTA:SA's 2004 black circular ped blob and dark rectangular vehicle shadow decal
-	// ONLY when ModernDisplay's custom GPU shadow pipeline (CSM or Screen-Space Sun Shadows)
-	// is actually active (outdoors, daytime sun above horizon, not in heavy rain).
-	const bool gpuShadowsEnabled = (g_cfg.backend == RenderBackend::D3D11 && g_cfg.csmQuality > 0) || g_cfg.sunShadows > 0.001f;
-	if (!gpuShadowsEnabled) return false;
-	__try {
-		if (*(const int *)0x00B72914 != 0) return false; // interior -> keep vanilla shadows
-		const float rain = *(const float *)0x00C81324;
-		if (rain >= 0.88f) return false;
-		const int sunIdx = *(const int *)0x00B79FD0;
-		if (sunIdx >= 0 && sunIdx < 16) {
-			const float *sv = (const float *)(0x00B7CA50 + (size_t)sunIdx * 12u);
-			const float slen = sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2];
-			if (slen <= 1e-4f || (sv[2] * sv[2] < 0.0009f * slen) || sv[2] <= 0.0f) return false; // night
-		}
-	} __except (EXCEPTION_EXECUTE_HANDLER) {}
-	return true;
-}
-
-static DWORD g_origRtShadowUpdate = 0;
-static void __fastcall hkRtShadowUpdate(void *mgr, void *)
-{
-	if (ShouldSuppressVanillaEntityShadows()) return;
-	if (g_origRtShadowUpdate)
-		reinterpret_cast<void(__thiscall *)(void *)>(g_origRtShadowUpdate)(mgr);
-}
-
-static DWORD g_origDoRtShadow[2] = {};
-template <int Site>
-static void __fastcall hkDoRtShadowT(void *mgr, void *, void *entity)
-{
-	if (ShouldSuppressVanillaEntityShadows()) return;
-	if (g_origDoRtShadow[Site])
-		reinterpret_cast<void(__thiscall *)(void *, void *)>(g_origDoRtShadow[Site])(mgr, entity);
-}
-
-static DWORD g_origPedBlobShadow[2] = {};
-template <int Site>
-static void __cdecl hkPedBlobShadowT(void *ped, float dX, float dY, float fX, float fY, float sX, float sY)
-{
-	if (ShouldSuppressVanillaEntityShadows()) return;
-	if (g_origPedBlobShadow[Site])
-		reinterpret_cast<void(__cdecl *)(void *, float, float, float, float, float, float)>(g_origPedBlobShadow[Site])(ped, dX, dY, fX, fY, sX, sY);
-}
-
-static DWORD g_origVehShadow[5] = {};
-template <int Site>
-static void __cdecl hkVehShadowT(void *veh, int vehType)
-{
-	if (ShouldSuppressVanillaEntityShadows()) return;
-	if (g_origVehShadow[Site])
-		reinterpret_cast<void(__cdecl *)(void *, int)>(g_origVehShadow[Site])(veh, vehType);
-}
-
-// In GTA:SA 1.0 US, CWeather::AddRain (0x72A9A0) and CWeather::RenderRainStreaks (0x72AF70)
-// call CCullZones::CamNoRain (0x72DDB0) / PlayerNoRain (0x72DDC0), which suppress rain under
-// bridges and overpasses. Restrict rain suppression strictly to interiors (CGame::currArea != 0).
-static int __cdecl hkWeatherCamNoRain()
-{
-	if (!g_cfg.rainFx && g_cfg.ssrQuality == 0)
-		return reinterpret_cast<bool(__cdecl *)()>(0x72DDB0)() ? 1 : 0;
-	return (*(const int *)0x00B72914 != 0) ? 1 : 0;
-}
-
-static int __cdecl hkWeatherPlayerNoRain()
-{
-	if (!g_cfg.rainFx && g_cfg.ssrQuality == 0)
-		return reinterpret_cast<bool(__cdecl *)()>(0x72DDC0)() ? 1 : 0;
-	return (*(const int *)0x00B72914 != 0) ? 1 : 0;
 }
 
 static void __cdecl hkGameProcess()
@@ -550,109 +417,6 @@ static void __cdecl hkRenderEffects()
 {
 	((void(__cdecl *)())g_origRenderEffects)();
 	NotifyBefore2dStuff();
-}
-
-struct WheelPosition {
-	float x, y, z;
-};
-
-// GTA SA 1.0 US, FxPrtMult_c and the position overload of FxSystem_c::AddParticle.
-struct RainParticleMult {
-	float red, green, blue, alpha, size, rotation, life;
-};
-using AddRainParticle = void(__thiscall *)(void *, WheelPosition *, WheelPosition *, float,
-                                          RainParticleMult *, float, float, float, unsigned char);
-
-struct RainParticleBudget {
-	DWORD lastTick = 0;
-	float credits = 1.0f;
-
-	bool Take(float perSecond, float burst)
-	{
-		const DWORD now = GetTickCount();
-		if (now != lastTick) {
-			const float replenished = credits + (now - lastTick) * (perSecond * .001f);
-			credits = replenished < burst ? replenished : burst;
-			lastTick = now;
-		}
-		if (credits < 1.0f) return false;
-		credits -= 1.0f;
-		return true;
-	}
-};
-
-static void __fastcall hkRainHaze(void *fx, void *, WheelPosition *pos, WheelPosition *velocity,
-                                 float age, RainParticleMult *mult, float rotation,
-                                 float brightness, float localTime, unsigned char flags)
-{
-	auto emit = reinterpret_cast<AddRainParticle>(g_origRainHaze);
-	if (!g_cfg.rainFx || !mult || !pos) {
-		emit(fx, pos, velocity, age, mult, rotation, brightness, localTime, flags);
-		return;
-	}
-	// Same camera origin used by CWeather::AddRain when it places the haze.
-	const BYTE *matrix = *reinterpret_cast<const BYTE *const *>(0xB6F03C);
-	const auto *camera = reinterpret_cast<const WheelPosition *>(matrix ? matrix + 0x30 : (const BYTE *)0xB6F02C);
-	const float dx = pos->x - camera->x, dy = pos->y - camera->y;
-	const float distance2 = dx * dx + dy * dy;
-	if (distance2 <= 144.0f || mult->alpha <= 0.0f) return;
-	static RainParticleBudget budget;
-	if (!budget.Take(12.0f, 1.0f)) return;
-	float fade = (distance2 - 144.0f) / (400.0f - 144.0f);
-	if (fade > 1.0f) fade = 1.0f;
-	auto mist = *mult;
-	mist.alpha *= fade * .16f;
-	mist.size *= .55f;
-	emit(fx, pos, velocity, age, &mist, rotation, brightness, localTime, flags);
-}
-
-static void __fastcall hkRainSplash(void *fx, void *, WheelPosition *pos, WheelPosition *velocity,
-                                   float age, RainParticleMult *mult, float rotation,
-                                   float brightness, float localTime, unsigned char flags)
-{
-	auto emit = reinterpret_cast<AddRainParticle>(g_origRainSplash);
-	if (!g_cfg.rainFx || !mult) {
-		emit(fx, pos, velocity, age, mult, rotation, brightness, localTime, flags);
-		return;
-	}
-	static RainParticleBudget budget;
-	if (!budget.Take(160.0f, 10.0f)) return;
-	auto splash = *mult;
-	splash.alpha *= .65f;
-	splash.size *= .75f;
-	emit(fx, pos, velocity, age, &splash, rotation, brightness, localTime, flags);
-}
-
-static void __fastcall hkWheelSpray(void *fx, void *, void *vehicle, WheelPosition position,
-                                   unsigned char spinning, unsigned char inWater, float brightness)
-{
-	const int mode = g_cfg.wheelSpray;
-	if (mode == 0) {
-		static bool logged = false;
-		if (!logged) { logged = true; Log("Graphics: wheel spray suppressed"); }
-		return;
-	}
-	if (mode == 2 && inWater) {
-		struct VehicleSpray {
-			void *vehicle;
-			DWORD lastBurst;
-			unsigned count;
-		};
-		static VehicleSpray recent[256] = {};
-		auto &entry = recent[(reinterpret_cast<uintptr_t>(vehicle) >> 4) & 255u];
-		const DWORD now = GetTickCount();
-		if (entry.vehicle != vehicle || now - entry.lastBurst >= 33) {
-			entry = { vehicle, now, 0 };
-		}
-		if (entry.count >= 2) {
-			static bool logged = false;
-			if (!logged) { logged = true; Log("Graphics: water spray rate limit active"); }
-			return;
-		}
-		++entry.count;
-	}
-	using AddWheelSpray = void(__thiscall *)(void *, void *, WheelPosition, unsigned char, unsigned char, float);
-	((AddWheelSpray)g_origWheelSpray)(fx, vehicle, position, spinning, inWater, brightness);
 }
 
 static bool IsSystemD3D9Path(const wchar_t *path)
@@ -813,72 +577,8 @@ static void HookGtaInputMarker()
 		}
 	};
 
-	// GTA:SA 1.0 US: CGame::Process call in Idle (0x53E981 -> 0x53BEE0), right before CPad::UpdatePads.
-	// allowChained=true so we seamlessly chain on top of CLEO / SilentPatch / FramerateVigilante / SAMPFUNCS!
 	tryHookCall(0x53E981, 0x53BEE0, true, (void *)hkGameProcess, &g_origGameProcess, "Reflex: input marker");
-	// GTA:SA 1.0 US: RenderEffects + CPostEffects::Render call in Idle (0x53EAD3 -> 0x53E170).
-	// samp.dll overwrites 0x53EB12 (Render2dStuff), so hooking 0x53EAD3 and running NotifyBefore2dStuff()
-	// right after it returns guarantees we capture the complete 3D color + INTZ depth buffer BEFORE
-	// both SA-MP (chat/dialogs/nametags) and GTA SA (HUD/radar) draw any 2D UI.
-	tryHookCall(0x53EAD3, 0x53E170, true,  (void *)hkRenderEffects, &g_origRenderEffects, "Graphics: 3D/2D boundary");
-	tryHookCall(0x6D2DA8, 0x49FB30, false, (void *)hkWheelSpray, &g_origWheelSpray, "Graphics: wheel spray in water");
-	tryHookCall(0x6D2FE7, 0x49FB30, false, (void *)hkWheelSpray, &g_origWheelSpray, "Graphics: wheel spray on roads");
-	tryHookCall(0x53439C, 0x749B20, false, (void *)hkEntityClumpRender, &g_origClumpRender, "Rain: player reflection");
-	// RenderWeaponCB submits the positioned atomic through this call in both GTA and SilentPatch.
-	tryHookCall(0x7336D7, 0x7491C0, false, (void *)hkWeaponAtomicRender, &g_origWeaponAtomicRender, "Rain: equipped weapon");
-	tryHookCall(0x72AF59, 0x4AA440, false, (void *)hkRainHaze, &g_origRainHaze, "Rain: camera haze");
-	tryHookCall(0x72AD55, 0x4AA440, false, (void *)hkRainSplash, &g_origRainSplash, "Rain: surface splashes");
-
-	// Suppress GTA:SA's legacy black ped blob / realtime shadow and square vehicle underside decal when custom GPU shadows are active
-	// (leaves CShadows::StoreCarLightShadow at 0x70C500 untouched so headlights, brake lights & sirens stay 100% intact).
-	tryHookCall(0x53EA0D, 0x706AB0, true, (void *)hkRtShadowUpdate,       &g_origRtShadowUpdate,   "Shadows: realtime manager");
-	tryHookCall(0x5B1F3C, 0x706BA0, true, (void *)hkDoRtShadowT<0>,       &g_origDoRtShadow[0],    "Shadows: player realtime");
-	tryHookCall(0x5E68A8, 0x706BA0, true, (void *)hkDoRtShadowT<1>,       &g_origDoRtShadow[1],    "Shadows: ped realtime");
-	tryHookCall(0x5B1F81, 0x707B40, true, (void *)hkPedBlobShadowT<0>,    &g_origPedBlobShadow[0], "Shadows: player blob");
-	tryHookCall(0x5E6900, 0x707B40, true, (void *)hkPedBlobShadowT<1>,    &g_origPedBlobShadow[1], "Shadows: ped blob");
-	tryHookCall(0x6ABCF5, 0x70BDA0, true, (void *)hkVehShadowT<0>,        &g_origVehShadow[0],     "Shadows: car decal");
-	tryHookCall(0x6BD667, 0x70BDA0, true, (void *)hkVehShadowT<1>,        &g_origVehShadow[1],     "Shadows: bike decal");
-	tryHookCall(0x6C0B21, 0x70BDA0, true, (void *)hkVehShadowT<2>,        &g_origVehShadow[2],     "Shadows: bmx decal");
-	tryHookCall(0x6C58A0, 0x70BDA0, true, (void *)hkVehShadowT<3>,        &g_origVehShadow[3],     "Shadows: heli decal");
-	tryHookCall(0x6CA73A, 0x70BDA0, true, (void *)hkVehShadowT<4>,        &g_origVehShadow[4],     "Shadows: plane decal");
-
-	// Hook CCullZones::CamNoRain (0x72DDB0) and PlayerNoRain (0x72DDC0) calls inside
-	// CWeather::AddRain (0x72A9A0) and CWeather::RenderRainStreaks (0x72AF70) so rain does not
-	// vanish under bridges/overpasses and is suppressed only in real interiors (CGame::currArea != 0).
-	bool isUs10 = false;
-	__try {
-		isUs10 = (*(const DWORD *)0x0082457C == 0x94BFu || *(const DWORD *)0x008245BC == 0x94BFu);
-	} __except (EXCEPTION_EXECUTE_HANDLER) { isUs10 = false; }
-	if (isUs10) {
-		constexpr DWORD kWeatherRainStart = 0x72A9A0;
-		constexpr DWORD kWeatherRainEnd   = 0x72B630;
-		MEMORY_BASIC_INFORMATION mbi = {};
-		if (VirtualQuery((void *)(uintptr_t)kWeatherRainStart, &mbi, sizeof(mbi)) &&
-		    mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-		    (uintptr_t)mbi.BaseAddress + mbi.RegionSize >= (uintptr_t)kWeatherRainEnd) {
-			int hookedSites = 0;
-			for (DWORD addr = kWeatherRainStart; addr + 5 <= kWeatherRainEnd; ++addr) {
-				const BYTE *p = (const BYTE *)(uintptr_t)addr;
-				if (p[0] != 0xE8) continue;
-				int32_t rel = 0;
-				memcpy(&rel, p + 1, 4);
-				const DWORD target = (DWORD)(addr + 5 + rel);
-				if (target == 0x72DDB0) {
-					if (HookCallSite(addr, (void *)hkWeatherCamNoRain, nullptr)) {
-						++hookedSites;
-						addr += 4;
-					}
-				} else if (target == 0x72DDC0) {
-					if (HookCallSite(addr, (void *)hkWeatherPlayerNoRain, nullptr)) {
-						++hookedSites;
-						addr += 4;
-					}
-				}
-			}
-			if (hookedSites > 0)
-				Log("Rain: cull-zone suppression replaced with interior-only check (%d sites)", hookedSites);
-		}
-	}
+	tryHookCall(0x53EAD3, 0x53E170, true, (void *)hkRenderEffects, &g_origRenderEffects, "Engine: 3D/2D boundary");
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
