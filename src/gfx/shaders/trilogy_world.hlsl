@@ -173,10 +173,7 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 	float maxDist = (numCasc >= 3) ? csmSplitDist.z : csmSplitDist.y;
 
 	[branch]
-	if (shadowParams.x > 0.5f && ndotl > 0.06f && viewZ < maxDist) {
-		// Spatial IGN breaks up diagonal PCF striping with ZERO temporal shimmer when TAA=0!
-		float2 ignCoord = (lightMeta.z > 0.5f) ? (pix + float2(depthTime.w * 7.3f, depthTime.w * 11.1f)) : pix;
-		float rotAng = IGN(ignCoord) * (2.0f * PI);
+	if (shadowParams.x > 0.5f && ndotl > 0.08f && viewZ < maxDist) {
 		int c = 0;
 		if (numCasc >= 3 && viewZ > csmSplitDist.y) c = 2;
 		else if (numCasc >= 2 && viewZ > csmSplitDist.x) c = 1;
@@ -184,13 +181,12 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 		float nd = saturate(ndotl);
 		float sinTheta = sqrt(max(1.0f - nd * nd, 0.0f));
 		float texelW = (c == 0) ? csmWorldTexel.x : ((c == 1) ? csmWorldTexel.y : csmWorldTexel.z);
-		float pedMul = (matTag == 2u) ? 2.2f : 1.0f;
-		float slopeBias = (1.15f + 2.45f * sinTheta) * pedMul;
-		float sunOff = (matTag == 2u) ? 1.85f : (0.65f + 1.15f * sinTheta);
+		float pedMul = (matTag == 2u) ? 2.1f : 1.0f;
+		float slopeBias = (1.10f + 2.20f * sinTheta) * pedMul;
+		float sunOff = (matTag == 2u) ? 1.85f : (0.60f + 0.90f * sinTheta);
 		float3 biasedP = posW + normW * (texelW * slopeBias) + sunDirW.xyz * (texelW * sunOff);
-		float4 lp = (c == 0) ? mul(float4(biasedP, 1.0f), mCsmVP0)
-		          : ((c == 1) ? mul(float4(biasedP, 1.0f), mCsmVP1)
-		                      : mul(float4(biasedP, 1.0f), mCsmVP2));
+		float4x4 mCsm = (c == 0) ? mCsmVP0 : ((c == 1) ? mCsmVP1 : mCsmVP2);
+		float4 lp = mul(float4(biasedP, 1.0f), mCsm);
 		float2 uv = float2(lp.x * 0.5f + 0.5f, 0.5f - lp.y * 0.5f);
 		float z = lp.z;
 
@@ -199,28 +195,46 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 			c = c + 1;
 			texelW = (c == 1) ? csmWorldTexel.y : csmWorldTexel.z;
 			biasedP = posW + normW * (texelW * slopeBias) + sunDirW.xyz * (texelW * sunOff);
-			lp = (c == 1) ? mul(float4(biasedP, 1.0f), mCsmVP1) : mul(float4(biasedP, 1.0f), mCsmVP2);
+			mCsm = (c == 1) ? mCsmVP1 : mCsmVP2;
+			lp = mul(float4(biasedP, 1.0f), mCsm);
 			uv = float2(lp.x * 0.5f + 0.5f, 0.5f - lp.y * 0.5f);
 			z = lp.z;
 		}
 
 		[branch]
 		if (uv.x >= 0.005f && uv.x <= 0.995f && uv.y >= 0.005f && uv.y <= 0.995f && z > 0.0f && z < 1.0f) {
-			float s, cs;
-			sincos(rotAng, s, cs);
-			float radiusPx = (c == 0) ? 1.85f : ((c == 1) ? 1.55f : 1.25f);
+			// Exact Analytical Receiver-Plane Depth Bias (dz/du, dz/dv from surface normal N & cascade matrix):
+			// Eliminates ALL shadow acne on vertical walls, stairs & railings WITHOUT any IGN static grain!
+			float3 colX = float3(mCsm._11, mCsm._21, mCsm._31);
+			float3 colY = float3(mCsm._12, mCsm._22, mCsm._32);
+			float3 colZ = float3(mCsm._13, mCsm._23, mCsm._33);
+			float invRad   = max(length(colX), 1e-5f);
+			float invZSpan = max(length(colZ), 1e-6f);
+			float nr = dot(normW, colX / invRad);
+			float nu = dot(normW, colY / invRad);
+			float slopeFactor = (2.0f * invZSpan) / (invRad * max(nd, 0.22f));
+			float2 dzdUv = float2(slopeFactor * nr, -slopeFactor * nu);
+
+			// Noise-free 3x3 Tent Hardware Bilinear PCF (36 filtered taps -> 0% static grain, silky soft penumbra!)
+			float radiusPx = (c == 0) ? 1.35f : ((c == 1) ? 1.20f : 1.05f);
 			float stepUv = radiusPx * shadowParams.z;
-			float baseZBias = (c == 0 ? 0.00055f : (c == 1 ? 0.00095f : 0.00145f));
-			float cmpZ = z - baseZBias * (1.0f + 1.8f * sinTheta) - ((matTag == 2u) ? 0.00045f : 0.0f);
+			float baseZBias = (c == 0 ? 0.00050f : (c == 1 ? 0.00085f : 0.00130f));
+			float cmpZ = z - baseZBias * (1.0f + 1.15f * sinTheta) - ((matTag == 2u) ? 0.00045f : 0.0f);
+			float maxTapDz = (c == 0 ? 0.0032f : (c == 1 ? 0.0055f : 0.0090f));
 
 			float sum = 0.0f;
+			static const float kW[3] = { 1.0f, 2.0f, 1.0f };
 			[unroll]
-			for (int i = 0; i < 8; ++i) {
-				float2 p = kPoisson8[i];
-				float2 off = float2(p.x * cs - p.y * s, p.x * s + p.y * cs) * stepUv;
-				sum += g_csmTex.SampleCmpLevelZero(g_smpCmp, float3(uv + off, (float)c), cmpZ);
+			for (int dy = -1; dy <= 1; ++dy) {
+				[unroll]
+				for (int dx = -1; dx <= 1; ++dx) {
+					float2 off = float2((float)dx, (float)dy) * stepUv;
+					float tapDz = clamp(dot(off, dzdUv), -maxTapDz, maxTapDz);
+					float wTap = kW[dx + 1] * kW[dy + 1];
+					sum += g_csmTex.SampleCmpLevelZero(g_smpCmp, float3(uv + off, (float)c), cmpZ + tapDz) * wTap;
+				}
 			}
-			float vis = sum * 0.125f;
+			float vis = sum * (1.0f / 16.0f);
 			float fadeStart = maxDist * 0.72f;
 			float distFade = 1.0f - saturate((viewZ - fadeStart) / max(maxDist - fadeStart, 1.0f));
 			result = lerp(1.0f, vis, distFade);
@@ -229,17 +243,16 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 	return result;
 }
 
-// Smooth 3D world-space projected Contact Shadows (normal-offset + spatial IGN -> zero grazing wall bands!)
+// Smooth 3D world-space projected Contact Shadows (noise-free when TAA=0, normal-offset -> ZERO grain under overhangs!)
 float EvalContactShadow(float3 posW, float3 normW, float viewZ, float3 lightDirW, float2 pix)
 {
 	float result = 1.0f;
 	[branch]
-	if (shadowParams.w > 0.5f && viewZ <= 32.0f && viewZ >= 0.8f) {
-		float2 ignCoord = (lightMeta.z > 0.5f) ? (pix + float2(19.0f, 37.0f) * frac(depthTime.w * 0.13f)) : pix;
-		float jitter = IGN(ignCoord);
-		float rayLen = lerp(0.36f, 0.68f, saturate(viewZ / 32.0f));
-		float thickness = clamp(0.12f + viewZ * 0.007f, 0.12f, 0.40f);
-		float3 startW = posW + normW * (0.032f + viewZ * 0.0012f);
+	if (shadowParams.w > 0.5f && viewZ <= 30.0f && viewZ >= 0.8f) {
+		float jitter = (lightMeta.z > 0.5f) ? IGN(pix + float2(19.0f, 37.0f) * frac(depthTime.w * 0.13f)) : 0.5f;
+		float rayLen = lerp(0.36f, 0.64f, saturate(viewZ / 30.0f));
+		float thickness = clamp(0.14f + viewZ * 0.007f, 0.14f, 0.42f);
+		float3 startW = posW + normW * (0.045f + viewZ * 0.0015f);
 
 		float occ = 0.0f;
 		[loop]
@@ -253,12 +266,12 @@ float EvalContactShadow(float3 posW, float3 normW, float viewZ, float3 lightDirW
 					float rayZ = LinearizeHwDepth(clipP.z / clipP.w);
 					float sceneZ = g_linDepth.SampleLevel(g_smpPoint, suv, 0);
 					float dz = rayZ - sceneZ;
-					float hitW = smoothstep(0.045f, 0.10f, dz) * (1.0f - smoothstep(thickness * 0.65f, thickness, dz));
+					float hitW = smoothstep(0.06f, 0.14f, dz) * (1.0f - smoothstep(thickness * 0.65f, thickness, dz));
 					occ = max(occ, hitW * (1.0f - (float)i / 7.5f));
 				}
 			}
 		}
-		result = 1.0f - occ * 0.44f * (1.0f - smoothstep(18.0f, 32.0f, viewZ));
+		result = 1.0f - occ * 0.40f * (1.0f - smoothstep(16.0f, 30.0f, viewZ));
 	}
 	return result;
 }
@@ -485,7 +498,7 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	[branch]
 	if (camPosW.w < 0.5f && shadowParams.x > 0.5f && matTag != 3u) {
 		csmVis = EvalCsmShadow(posW, N, viewZ, ndotlGeom, float2(pix), matTag);
-		if (shadowParams.w > 0.5f && matTag == 0u && ndotlGeom > 0.14f) {
+		if (shadowParams.w > 0.5f && matTag == 0u && ndotlGeom > 0.25f) {
 			csmVis = min(csmVis, EvalContactShadow(posW, N, viewZ, sunDirW.xyz, float2(pix)));
 		}
 		// Subtle drifting California cumulus cloud shadows across sunny daytime roads & facades

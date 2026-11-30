@@ -1034,3 +1034,172 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	}
 	++m_frameIdx;
 }
+
+namespace {
+
+static constexpr size_t kTcTableSize = 8u * 23u; // 184 bytes = [8 time samples][23 weathers]
+
+struct TimeCycleBackup {
+	bool    captured = false;
+	bool    applied  = false;
+	uint8_t origAmbR[kTcTableSize];
+	uint8_t origAmbG[kTcTableSize];
+	uint8_t origAmbB[kTcTableSize];
+	uint8_t origObjR[kTcTableSize];
+	uint8_t origObjG[kTcTableSize];
+	uint8_t origObjB[kTcTableSize];
+	uint8_t origPfx1A[kTcTableSize];
+	uint8_t origPfx2A[kTcTableSize];
+	uint8_t origDirM[kTcTableSize];
+
+	uint8_t trilAmbR[kTcTableSize];
+	uint8_t trilAmbG[kTcTableSize];
+	uint8_t trilAmbB[kTcTableSize];
+	uint8_t trilObjR[kTcTableSize];
+	uint8_t trilObjG[kTcTableSize];
+	uint8_t trilObjB[kTcTableSize];
+	uint8_t trilPfx1A[kTcTableSize];
+	uint8_t trilPfx2A[kTcTableSize];
+	uint8_t trilDirM[kTcTableSize];
+};
+
+static TimeCycleBackup g_tcOverride = {};
+
+static uint8_t ClampU8(float v)
+{
+	if (v < 0.0f) return 0u;
+	if (v > 255.0f) return 255u;
+	return (uint8_t)(v + 0.5f);
+}
+
+static bool IsGtaSaUs10ForTc()
+{
+	__try {
+		return (*reinterpret_cast<const uint32_t *>(0x0082457C) == 0x000094BFu) ||
+		       (*reinterpret_cast<const uint8_t *>(0x005BBAC0) == 0x81u ||
+		        *reinterpret_cast<const uint8_t *>(0x005BBAC0) == 0x83u ||
+		        *reinterpret_cast<const uint8_t *>(0x005BBAC0) == 0x55u ||
+		        *reinterpret_cast<const uint8_t *>(0x005BBAC0) == 0xE9u);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
+static void BuildTrilogyTimeCycleTables(TimeCycleBackup &tc)
+{
+	// Exact GTA:SA aTimeSamples[8] = { 0, 5, 6, 7, 12, 19, 20, 22 }
+	static const int kSampleHour[8] = { 0, 5, 6, 7, 12, 19, 20, 22 };
+	for (int t = 0; t < 8; ++t) {
+		const int h = kSampleHour[t];
+		const bool isNight = (h == 0 || h == 22);
+		const bool isDusk  = (h == 5 || h == 6 || h == 19 || h == 20);
+		for (int w = 0; w < 23; ++w) {
+			const size_t idx = (size_t)t * 23u + (size_t)w;
+			const TrilogyHourSample &s = kTrilogyWeatherData[w][h];
+			const bool isRain = (w == 8 || w == 16);
+			const bool isFog  = (w == 9 || w == 19);
+
+			// Normalized subtle tint from Steam Trilogy skylight curve (prevents extreme mono-channel red/purple!)
+			float sr = ClampF(s.skylight[0], 0.02f, 1.0f);
+			float sg = ClampF(s.skylight[1], 0.02f, 1.0f);
+			float sb = ClampF(s.skylight[2], 0.02f, 1.0f);
+			const float sAvg = (sr + sg + sb) * (1.0f / 3.0f);
+			if (sAvg > 1e-3f) { sr /= sAvg; sg /= sAvg; sb /= sAvg; }
+			else              { sr = sg = sb = 1.0f; }
+			sr = LerpF(1.0f, ClampF(sr, 0.78f, 1.22f), 0.35f);
+			sg = LerpF(1.0f, ClampF(sg, 0.78f, 1.22f), 0.35f);
+			sb = LerpF(1.0f, ClampF(sb, 0.78f, 1.22f), 0.35f);
+			if (isRain) { sr = 0.90f; sg = 0.98f; sb = 1.10f; }
+
+			// Clean, balanced Trilogy world ambient (NEVER crushed (11,0,0) red-brown mud!)
+			float baseAmb = isNight ? 26.0f : (isDusk ? 44.0f : 62.0f);
+			if (isRain && !isNight) baseAmb = 50.0f;
+			else if (isFog && !isNight) baseAmb = 56.0f;
+
+			// Clean, bright vehicle/ped/object ambient (immune to dark PvP modloader timecyc!)
+			float baseObj = isNight ? 92.0f : (isDusk ? 156.0f : 196.0f);
+			if (isRain && !isNight) baseObj = 164.0f;
+			else if (isFog && !isNight) baseObj = 176.0f;
+
+			tc.trilAmbR[idx]  = ClampU8(baseAmb * sr);
+			tc.trilAmbG[idx]  = ClampU8(baseAmb * sg);
+			tc.trilAmbB[idx]  = ClampU8(baseAmb * sb);
+			tc.trilObjR[idx]  = ClampU8(baseObj * LerpF(1.0f, sr, 0.45f));
+			tc.trilObjG[idx]  = ClampU8(baseObj * LerpF(1.0f, sg, 0.45f));
+			tc.trilObjB[idx]  = ClampU8(baseObj * LerpF(1.0f, sb, 0.45f));
+			tc.trilPfx1A[idx] = 0u;
+			tc.trilPfx2A[idx] = 0u;
+			tc.trilDirM[idx]  = isNight ? 48u : (isRain ? 68u : (isDusk ? 88u : 100u));
+		}
+	}
+}
+
+} // namespace
+
+void TrilogyPipeline::SyncTimeCycleOverride(bool active)
+{
+	if (!IsGtaSaUs10ForTc()) return;
+
+	// Exact GTA:SA 1.0 US CTimeCycle static [8][23] table addresses (verified from 0x5BBAC0)
+	uint8_t *pAmbR  = reinterpret_cast<uint8_t *>(0x00B7C3C8);
+	uint8_t *pAmbG  = reinterpret_cast<uint8_t *>(0x00B7C310);
+	uint8_t *pAmbB  = reinterpret_cast<uint8_t *>(0x00B7C258);
+	uint8_t *pObjR  = reinterpret_cast<uint8_t *>(0x00B7C1A0);
+	uint8_t *pObjG  = reinterpret_cast<uint8_t *>(0x00B7C0E8);
+	uint8_t *pObjB  = reinterpret_cast<uint8_t *>(0x00B7C030);
+	uint8_t *pPfx1A = reinterpret_cast<uint8_t *>(0x00B7A598);
+	uint8_t *pPfx2A = reinterpret_cast<uint8_t *>(0x00B7A2B8);
+	uint8_t *pDirM  = reinterpret_cast<uint8_t *>(0x00B79FD8);
+
+	__try {
+		if (!g_tcOverride.captured) {
+			if (!active) return; // Never snapshot or touch before Trilogy is actually enabled!
+			memcpy(g_tcOverride.origAmbR,  pAmbR,  kTcTableSize);
+			memcpy(g_tcOverride.origAmbG,  pAmbG,  kTcTableSize);
+			memcpy(g_tcOverride.origAmbB,  pAmbB,  kTcTableSize);
+			memcpy(g_tcOverride.origObjR,  pObjR,  kTcTableSize);
+			memcpy(g_tcOverride.origObjG,  pObjG,  kTcTableSize);
+			memcpy(g_tcOverride.origObjB,  pObjB,  kTcTableSize);
+			memcpy(g_tcOverride.origPfx1A, pPfx1A, kTcTableSize);
+			memcpy(g_tcOverride.origPfx2A, pPfx2A, kTcTableSize);
+			memcpy(g_tcOverride.origDirM,  pDirM,  kTcTableSize);
+			BuildTrilogyTimeCycleTables(g_tcOverride);
+			g_tcOverride.captured = true;
+		}
+
+		if (active) {
+			// Enforce Trilogy priority (also guards against live Lua timecyc editors overwriting tables!)
+			if (!g_tcOverride.applied ||
+			    memcmp(pAmbR, g_tcOverride.trilAmbR, kTcTableSize) != 0 ||
+			    memcmp(pObjR, g_tcOverride.trilObjR, kTcTableSize) != 0 ||
+			    memcmp(pDirM, g_tcOverride.trilDirM, kTcTableSize) != 0) {
+				memcpy(pAmbR,  g_tcOverride.trilAmbR,  kTcTableSize);
+				memcpy(pAmbG,  g_tcOverride.trilAmbG,  kTcTableSize);
+				memcpy(pAmbB,  g_tcOverride.trilAmbB,  kTcTableSize);
+				memcpy(pObjR,  g_tcOverride.trilObjR,  kTcTableSize);
+				memcpy(pObjG,  g_tcOverride.trilObjG,  kTcTableSize);
+				memcpy(pObjB,  g_tcOverride.trilObjB,  kTcTableSize);
+				memcpy(pPfx1A, g_tcOverride.trilPfx1A, kTcTableSize);
+				memcpy(pPfx2A, g_tcOverride.trilPfx2A, kTcTableSize);
+				memcpy(pDirM,  g_tcOverride.trilDirM,  kTcTableSize);
+				if (!g_tcOverride.applied) {
+					g_tcOverride.applied = true;
+					Log("TrilogyPipeline: CTimeCycle priority override active (23x8 calibrated lighting, overrides modloader timecyc)");
+				}
+			}
+		} else if (g_tcOverride.applied) {
+			memcpy(pAmbR,  g_tcOverride.origAmbR,  kTcTableSize);
+			memcpy(pAmbG,  g_tcOverride.origAmbG,  kTcTableSize);
+			memcpy(pAmbB,  g_tcOverride.origAmbB,  kTcTableSize);
+			memcpy(pObjR,  g_tcOverride.origObjR,  kTcTableSize);
+			memcpy(pObjG,  g_tcOverride.origObjG,  kTcTableSize);
+			memcpy(pObjB,  g_tcOverride.origObjB,  kTcTableSize);
+			memcpy(pPfx1A, g_tcOverride.origPfx1A, kTcTableSize);
+			memcpy(pPfx2A, g_tcOverride.origPfx2A, kTcTableSize);
+			memcpy(pDirM,  g_tcOverride.origDirM,  kTcTableSize);
+			g_tcOverride.applied = false;
+			Log("TrilogyPipeline: CTimeCycle restored to user/modloader timecyc.dat");
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
+}

@@ -641,6 +641,7 @@ D3D11Device9::~D3D11Device9()
 	}
 	ReleaseSRWLockExclusive(&m_texScratchLock);
 	ReleaseGameTargets();
+	TrilogyPipeline::SyncTimeCycleOverride(false);
 	m_trilogy.Shutdown();
 	m_executor.Shutdown();
 	ShutdownShaderTranspiler();
@@ -4887,6 +4888,8 @@ HRESULT D3D11Device9::FinishPresent()
 	DWORD nowTick = GetTickCount();
 	if (m_startupFrames < 30 || (nowTick - m_lastWinSyncTick) >= 250) {
 		m_lastWinSyncTick = nowTick;
+		if (m_startupFrames >= 10)
+			TrilogyPipeline::SyncTimeCycleOverride(g_cfg.trilogyEnabled && g_cfg.classicLighting);
 		const bool wasMinimized = m_isMinimized;
 		m_isMinimized = (IsIconic(m_gameHwnd) != FALSE);
 		m_isForeground = (GetForegroundWindow() == m_gameHwnd);

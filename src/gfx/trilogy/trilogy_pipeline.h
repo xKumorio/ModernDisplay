@@ -16,6 +16,12 @@ public:
 	void Shutdown();
 	void ResetHistory();
 
+	// Main-thread GTA:SA CTimeCycle priority override:
+	// When active (trilogy=1 && classic_lighting=1), enforces clean Trilogy-calibrated 23x8 ambient,
+	// object-ambient, directional-mult (fixing 51-col uninitialized stack bug!) and neutral PostFx alpha
+	// over any modloader custom timecyc.dat; restores the user's exact original tables on /md off!
+	static void SyncTimeCycleOverride(bool active);
+
 	// Executes full 3D-only Trilogy pipeline:
 	//   Depth Pyramid + UE4 GTAO -> World Lighting / 3-Cascade CSM / Classic Lighting / Sky & VGD Clouds /
 	//   Height Fog / Water / Wet Roads & Ground Rain Ripples / Car ClearCoat / Dynamic Lights & Coronas ->
