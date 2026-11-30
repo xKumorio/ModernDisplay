@@ -1259,11 +1259,13 @@ ID3D11BlendState *D3D11Executor::ResolveBlendState()
 	const bool additiveBlend = blendEn && (dstB == D3DBLEND_ONE);
 	const bool isRhw = (m_vdecl && m_vdecl->IsRhw());
 	const bool isWaterDraw = ((m_matTag & 3u) == 3u);
-	// Write smooth normals + matTag for opaque/A2C Z-writing 3D draws AND all CWaterLevel::RenderWater draws.
-	// Exclude RHW 2D overlays and non-water/non-A2C alpha-blended glass/decals so they never clobber background normals!
+	// Write smooth normals + matTag for opaque/A2C Z-writing 3D draws, vehicle glossy windshields/windows, and water!
+	const bool isVehicleGlass = ((m_matTag & 3u) == 1u) && ((m_matTag & 8u) == 0u) && blendEn && !additiveBlend &&
+	                            (m_rs[D3DRS_ZWRITEENABLE] != 0) &&
+	                            ((m_rs[D3DRS_SPECULARENABLE] != 0) || (m_tss[1][D3DTSS_COLOROP] > D3DTOP_DISABLE));
 	const bool useA2c = ShouldUseA2c();
 	const bool matMaskWrite = trackMatMask && !isRhw && !additiveBlend && m_ps == nullptr && (m0 & 7u) != 0 &&
-	                          (((!blendEn || useA2c) && m_rs[D3DRS_ZWRITEENABLE] != 0) || isWaterDraw);
+	                          (((!blendEn || useA2c) && m_rs[D3DRS_ZWRITEENABLE] != 0) || isVehicleGlass || isWaterDraw);
 
 	bool hudTrackActive = false;
 	if (trackHud && (m0 & 7u)) {
@@ -4574,7 +4576,9 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 					m_dirtyFfpFrame = true; m_dirtyFfpPs = true; m_dirtyVsMeta = true; break;
 				case D3DRS_FOGENABLE: case D3DRS_FOGTABLEMODE: case D3DRS_FOGVERTEXMODE:
 				case D3DRS_SPECULARENABLE:
-					m_dirtyFfpDraw = true; m_dirtyFfpPs = true; m_dirtyVsMeta = true; m_dirtyPsMeta = true; break;
+					m_dirtyFfpDraw = true; m_dirtyFfpPs = true; m_dirtyVsMeta = true; m_dirtyPsMeta = true;
+					if ((m_matTag & 3u) == 1u) m_dirtyBlend = true;
+					break;
 				case D3DRS_LIGHTING:
 					m_dirtyFfpFrame = true; m_dirtyFfpDraw = true; m_dirtyFfpPs = true; break;
 				default:
@@ -4589,7 +4593,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				m_tss[p.stage][p.type] = p.val;
 				if (p.type == D3DTSS_TEXCOORDINDEX || p.type == D3DTSS_TEXTURETRANSFORMFLAGS)
 					m_dirtyFfpDraw = true;
-				if (p.stage == 0) m_dirtyBlend = true;
+				if (p.stage == 0 || (p.stage == 1 && (m_matTag & 3u) == 1u)) m_dirtyBlend = true;
 				m_dirtyFfpPs = true;
 			}
 			break;
@@ -5227,7 +5231,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 			const auto &p = *reinterpret_cast<const PaySetMaterialTag *>(body);
 			if (m_matTag != p.tag) {
 				if ((m_matTag & 4u) != (p.tag & 4u)) m_dirtyFfpDraw = true;
-				if (((m_matTag & 3u) == 3u) != ((p.tag & 3u) == 3u)) m_dirtyBlend = true;
+				if ((m_matTag & 3u) != (p.tag & 3u)) m_dirtyBlend = true;
 				m_matTag = p.tag;
 				m_dirtyFfpPs = true;
 			}

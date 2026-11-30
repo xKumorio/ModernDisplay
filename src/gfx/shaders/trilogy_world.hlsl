@@ -564,39 +564,62 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	// 5-7) Material-specific PBR (weighted by exact 4x MSAA tagCov -> ZERO 1x jagged car/ped outlines!)
 	[branch]
 	if (matTag == 1u) {
-		// Authentic UE4 Trilogy M_Vehicle_Paint (MSM_ClearCoat): bright SkyLight fill + horizon-aware reflection + crisp lacquer!
+		// Authentic UE4 Trilogy M_Vehicle_Paint (MSM_ClearCoat):
+		// - Preserves DEEP jet-black obsidian on black cars (NO milky grey additive floor!)
+		// - Lifts colored vehicle shadow sides cleanly via proportional SkyLight hemisphere fill
+		// - Crisp automotive dual-lobe ClearCoat sun gleam (sharp lacquer + paint-tinted metallic sheen)
+		// - Single unified environment/cloud/horizon/SSR reflection (via trilogy_ssr when ssr=1, fallback here when ssr=0!)
 		if (featureFlags2.x > 0.5f) {
 			float glossMask = tagCov;
+			float underGuard = smoothstep(-0.55f, -0.10f, N.z);
 			float extScale = (camPosW.w < 0.5f) ? 1.0f : 0.25f;
 
-			// 1) UE4 SkyLight Hemisphere Fill on shadowed vehicle panels (eliminates pitch-black RV/car sides!)
+			// 1) Proportional UE4 SkyLight fill on shaded colored panels (black cars stay deep jet-black!)
 			if (camPosW.w < 0.5f) {
 				float shadeLift = (1.0f - ndotl * csmVis * 0.62f) * dayWeight * atm * aoFinal;
-				float3 carAmb = (colorLin * 0.34f + float3(0.007f, 0.008f, 0.010f) * smoothstep(0.002f, 0.025f, origLuma)) * hemiTint;
-				lit += carAmb * (shadeLift * glossMask);
+				lit += colorLin * hemiTint * (0.36f * shadeLift * glossMask);
 			}
 
-			// 2) Physically-accurate Upper/Lower Hemisphere Reflection (NEVER reflects bright blue sky out of the ground!)
-			float3 reflDir = reflect(-V, N);
-			float3 skyDome = lerp(skyLower.rgb, skyUpper.rgb, pow(saturate(reflDir.z), 0.72f));
-			skyDome = lerp(skyDome, skyReflCol.rgb, 0.35f);
-			float3 urbanGround = lerp(float3(0.085f, 0.080f, 0.072f), saturate(uplightCol.rgb * 0.50f + skyLower.rgb * 0.25f), 0.55f) * dayWeight;
-			float3 envRefl = lerp(urbanGround, skyDome, smoothstep(-0.14f, 0.16f, reflDir.z));
-			float envL = Luma(envRefl);
-			envRefl = lerp(float3(envL, envL, envL), envRefl, 0.70f);
-
-			// Guard rubber/wheel-wells/undercarriage from fake sky glow while keeping glossy dark paint richly reflective!
-			float rubberGuard = smoothstep(-0.35f, 0.12f, N.z) * smoothstep(0.003f, 0.018f, origLuma + saturate(N.z) * 0.02f);
-			float fresCoat = (0.045f + 0.30f * pow(1.0f - ndotv, 4.0f)) * glossMask * rubberGuard;
-			lit += envRefl * (fresCoat * 0.66f * extScale * (0.45f + 0.55f * aoFinal));
+			// 2) Fallback high-contrast automotive environment reflection ONLY when SSR pass is disabled
+			if (ssrFlags.x <= 0.5f) {
+				float3 R = reflect(-V, N);
+				float rz = R.z;
+				float3 skyDome = lerp(skyLower.rgb * 1.18f, skyUpper.rgb, pow(saturate(rz), 0.68f));
+				skyDome = lerp(skyDome, skyReflCol.rgb, 0.28f);
+				// Reflected cumulus clouds across hood, roof & windshield
+				if (rz > 0.02f && cloudLower.w > 0.5f) {
+					float2 cUv = R.xy / (rz + 0.22f) * 1.15f + float2(depthTime.z * 0.004f, depthTime.z * 0.0015f);
+					float cn = Fbm3(cUv);
+					float cc = smoothstep(0.46f, 0.78f, cn) * smoothstep(0.02f, 0.18f, rz);
+					skyDome = lerp(skyDome, cloudUpper.rgb * 1.30f, cc * 0.72f);
+				}
+				// Crisp bright horizon ribbon over dark urban skyline silhouette -> classic glossy car reflection wrap!
+				float horizBand = exp(-pow((rz - 0.045f) * 16.0f, 2.0f)) * dayWeight;
+				skyDome += lerp(skyLower.rgb, sunColor.rgb, 0.30f) * (horizBand * 0.52f);
+				float az = atan2(R.y, R.x);
+				float bH = 0.032f + 0.042f * saturate(0.5f + 0.5f * sin(az * 7.0f + 0.8f) * cos(az * 13.0f - 0.4f));
+				float skySil = smoothstep(-0.02f, 0.008f, rz) * (1.0f - smoothstep(bH * 0.5f, bH + 0.025f, rz));
+				float3 bldgCol = lerp(float3(0.055f, 0.060f, 0.070f), float3(0.42f, 0.28f, 0.14f), lightMeta.w);
+				skyDome = lerp(skyDome, bldgCol, skySil * 0.72f);
+				float3 groundBounceCar = lerp(float3(0.14f, 0.132f, 0.120f), float3(0.032f, 0.034f, 0.038f), saturate(-rz * 2.6f)) * dayWeight +
+				                         float3(0.015f, 0.017f, 0.022f);
+				float3 envRefl = lerp(groundBounceCar, skyDome, smoothstep(-0.05f, 0.035f, rz));
+				float fresCoat = (0.16f + 0.62f * pow(1.0f - ndotv, 3.2f)) * glossMask * underGuard * extScale;
+				lit = lit * (1.0f - fresCoat * 0.48f) + envRefl * fresCoat;
+			}
 
 			if (camPosW.w < 0.5f) {
-				// 3) Smooth Dual-Lobe UE4 MSM_ClearCoat sun specular (ZERO harsh white plastic edge lines on low-poly bevels!)
-				float coatRough = clamp(0.16f + saturate(viewZ * 0.0035f) * 0.24f, 0.16f, 0.44f);
-				float baseRough = clamp(0.38f + saturate(viewZ * 0.0030f) * 0.22f, 0.38f, 0.64f);
-				float carSpec = (EvalGgxSpec(N, V, sunDirW.xyz, coatRough) * 0.85f +
-				                 EvalGgxSpec(N, V, sunDirW.xyz, baseRough) * 0.28f) * csmVis * glossMask * rubberGuard * rainDamp;
-				lit += sunColor.rgb * min(carSpec * lerp(0.88f, 0.32f, lightMeta.w), 1.40f);
+				// 3) Crisp Dual-Lobe UE4 MSM_ClearCoat sun specular:
+				//    - Tight glossy clearcoat lacquer glint (coatRough 0.055..0.24)
+				//    - Paint-tinted metallic basecoat sheen (baseRough 0.28..0.50)
+				float coatRough = clamp(0.055f + saturate(viewZ * 0.0025f) * 0.16f, 0.055f, 0.24f);
+				float baseRough = clamp(0.28f + saturate(viewZ * 0.0025f) * 0.18f, 0.28f, 0.50f);
+				float coatSpec = EvalGgxSpec(N, V, sunDirW.xyz, coatRough);
+				float baseSpec = EvalGgxSpec(N, V, sunDirW.xyz, baseRough);
+				float3 paintTint = lerp(float3(1.0f, 1.0f, 1.0f), saturate(colorLin * 3.8f + 0.12f), 0.58f);
+				float specVis = csmVis * glossMask * underGuard * rainDamp * lerp(1.0f, 0.34f, lightMeta.w);
+				lit += sunColor.rgb * min(coatSpec * 0.92f, 2.20f) * specVis;
+				lit += sunColor.rgb * paintTint * min(baseSpec * 0.34f, 0.65f) * specVis;
 			}
 		}
 	} else if (matTag == 2u) {

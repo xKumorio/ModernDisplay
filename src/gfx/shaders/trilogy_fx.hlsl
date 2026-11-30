@@ -530,12 +530,12 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		lit = lerp(lit, waterCol, wBlend);
 		ssrMask = wSsr * wBlend;
 	} else {
-		// Vehicle ClearCoat SSR mask (pixel-exact glossy paint/chrome/glass — rubber/wheel-wells guarded!)
+		// Vehicle ClearCoat & Glass SSR mask (full glossy reflection on ALL paint colors including jet-black cars + windshields!)
 		if (featureFlags2.x > 0.5f && matTag == 1u) {
-			float origLumaCar = Luma(colorLin);
-			float carGuard = smoothstep(-0.20f, 0.22f, N.z) * smoothstep(0.003f, 0.018f, origLumaCar + saturate(N.z) * 0.02f);
-			float fresCoat = 0.04f + 0.72f * pow(1.0f - saturate(dot(N, V)), 4.2f);
-			ssrMask = saturate(fresCoat * 0.64f * (0.48f + 0.52f * saturate(N.z + 0.25f))) * carGuard * tagCov * fgCov;
+			float ndvCar = saturate(dot(N, V));
+			float underGuard = smoothstep(-0.55f, -0.10f, N.z);
+			float fresCoat = 0.20f + 0.58f * pow(1.0f - ndvCar, 3.0f);
+			ssrMask = saturate(fresCoat * underGuard) * tagCov * fgCov;
 		}
 
 		// 2) Authentic Trilogy Wet Roads (MI_WetRoads_Base) & Ground Raindrop Ripples (M_RainDLSS)

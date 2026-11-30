@@ -576,9 +576,9 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 			texCol = SampleStageTex(s, tcs[s], psFlags.w);
 		}
 
-		// When Trilogy Car PBR is active, gently attenuate GTA:SA's muddy 2004 128px vehicleenvmap128
-		// (Stage 1 MULTIPLYADD) so true per-pixel HDR ClearCoat + SSR replaces it without double-stacking!
-		float4 stageTf = (carPbrClean && s == 1u && cOp == 25u) ? float4(texFactor.rgb * 0.22f, texFactor.a) : texFactor;
+		// When Trilogy Car PBR is active, suppress GTA:SA's muddy 2004 128px vehicleenvmap128
+		// (Stage 1 MULTIPLYADD) so true per-pixel HDR ClearCoat + Cloud/Horizon Env + SSR replaces it cleanly!
+		float4 stageTf = (carPbrClean && s == 1u && cOp == 25u) ? float4(texFactor.rgb * 0.14f, texFactor.a) : texFactor;
 
 		float3 outRgb = cur.rgb;
 		if (!hasTex && needTexColor) {
@@ -611,9 +611,9 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 	}
 
 	if (psFlags.x & (1u << 8u)) {
-		// Suppress GTA:SA's blurry low-power Gouraud plastic specular blob on Trilogy ClearCoat cars
+		// Completely remove GTA:SA's blurry low-power Gouraud plastic specular blob on Trilogy ClearCoat cars
 		// (while keeping Light 1's bright ambient/diffuse 100% intact in diffIn!).
-		float specScale = carPbrClean ? 0.14f : 1.0f;
+		float specScale = carPbrClean ? 0.0f : 1.0f;
 		cur.rgb = saturate(cur.rgb + specIn.rgb * specScale);
 	}
 	if (psFlags.x & (1u << 9u)) {

@@ -264,34 +264,81 @@ void cs_ssr_temporal(uint3 dtid : SV_DispatchThreadID)
 	g_outSsr[dtid.xy] = lerp(hist, cur, 0.28f);
 }
 
-// Analytical Horizon-Aware UE4 Sky & City Skyline Reflection Capture (replaces flat sky fallback on SSR miss!)
+float SsrHash21(float2 p)
+{
+	p = frac(p * float2(123.34f, 456.21f));
+	p += dot(p, p + 45.32f);
+	return frac(p.x * p.y);
+}
+
+float SsrNoise2(float2 p)
+{
+	float2 i = floor(p);
+	float2 f = frac(p);
+	f = f * f * (3.0f - 2.0f * f);
+	float a = SsrHash21(i);
+	float b = SsrHash21(i + float2(1.0f, 0.0f));
+	float c = SsrHash21(i + float2(0.0f, 1.0f));
+	float d = SsrHash21(i + float2(1.0f, 1.0f));
+	return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+float SsrCloudFbm(float2 p)
+{
+	float v = 0.0f;
+	v += 0.62f * SsrNoise2(p);
+	v += 0.38f * SsrNoise2(p * 2.13f + float2(3.7f, 1.9f));
+	return v;
+}
+
+// High-Contrast Automotive Studio/City Reflection Capture (UE4 RT_DynamicReflectionCube equivalent):
+// Reflected drifting clouds + bright California horizon ribbon + crisp urban skyline + warm street bounce!
 float3 EvalCityEnvCapture(float3 R)
 {
 	float rz = R.z;
 	float elev = saturate(rz);
-	float3 skyDome = lerp(skyLower.rgb, skyUpper.rgb, pow(elev, 0.72f));
-	skyDome = lerp(skyDome, skyReflCol.rgb, 0.32f);
-
-	// Subtle directional sun/moon reflection glow in clear skies
 	float dryF = 1.0f - saturate(sunDirRain.w * 0.85f);
-	float sunLobe = pow(saturate(dot(R, sunDirRain.xyz)), 10.0f) * smoothstep(-0.02f, 0.14f, rz) * dryF;
-	skyDome += lerp(skyLower.rgb, float3(1.0f, 0.90f, 0.76f), 0.65f) * (sunLobe * lerp(0.32f, 0.10f, skyUpper.w));
+	float nightCity = saturate(skyUpper.w * 0.78f + skyLower.w * 0.62f);
+	float dayF = 1.0f - nightCity * 0.82f;
 
-	// Urban skyline horizon band: luminous sunlit horizon haze by day, warm sodium/neon city bounce by night!
+	float3 skyDome = lerp(skyLower.rgb * 1.18f, skyUpper.rgb, pow(elev, 0.68f));
+	skyDome = lerp(skyDome, skyReflCol.rgb, 0.28f);
+
+	// Reflected cumulus clouds drifting across hoods, roofs & windshields!
+	if (rz > 0.015f) {
+		float t = ssrParams.w * 0.0045f;
+		float2 domeUv = R.xy / (rz + 0.20f);
+		float cn = SsrCloudFbm(domeUv * 1.15f + float2(t, t * 0.38f));
+		float cloudCov = smoothstep(0.45f, 0.78f, cn) * smoothstep(0.015f, 0.16f, rz) * (0.45f + 0.55f * dryF);
+		float3 cloudCol = lerp(skyLower.rgb * 1.35f + float3(0.18f, 0.19f, 0.21f), float3(0.95f, 0.94f, 0.92f), 0.55f) * dayF +
+		                  skyUpper.rgb * 0.45f;
+		skyDome = lerp(skyDome, cloudCol, cloudCov * 0.76f);
+	}
+
+	// Crisp sun reflection disc + bright atmospheric aureole in clear skies
+	float rDotS = saturate(dot(R, sunDirRain.xyz));
+	float sunLobe = (pow(rDotS, 42.0f) * 1.35f + pow(rDotS, 8.0f) * 0.32f) * smoothstep(-0.02f, 0.12f, rz) * dryF;
+	skyDome += lerp(skyLower.rgb, float3(1.0f, 0.92f, 0.80f), 0.72f) * (sunLobe * lerp(0.55f, 0.14f, skyUpper.w));
+
+	// Luminous bright horizon scatter ribbon right above the urban skyline (classic glossy car highlight line!)
+	float horizRibbon = exp(-pow((rz - 0.055f) * 15.0f, 2.0f)) * dayF;
+	skyDome += lerp(skyLower.rgb, float3(0.95f, 0.92f, 0.86f), 0.35f) * (horizRibbon * 0.48f);
+
+	// High-contrast urban skyline horizon silhouette (wraps crisply across curved fenders & doors!)
 	float az = atan2(R.y, R.x);
-	float bldgHeight = 0.045f + 0.055f * saturate(0.5f + 0.5f * sin(az * 7.0f + 0.8f) * cos(az * 13.0f - 0.4f));
-	float skylineMask = smoothstep(-0.03f, 0.015f, rz) * (1.0f - smoothstep(bldgHeight * 0.55f, bldgHeight + 0.04f, rz));
-	float nightCity = saturate(skyUpper.w * 0.75f + skyLower.w * 0.65f);
-	float3 daySilhouette = lerp(skyLower.rgb * 0.62f, float3(0.20f, 0.21f, 0.23f), 0.38f);
-	float winSparkle = 0.55f + 0.45f * sin(az * 37.0f) * sin(az * 19.0f + 1.7f);
-	float3 nightCityCol = float3(0.52f, 0.33f, 0.18f) * (0.45f + 0.55f * winSparkle) * (0.45f + 0.55f * nightCity);
+	float bldgHeight = 0.032f + 0.044f * saturate(0.5f + 0.5f * sin(az * 7.0f + 0.8f) * cos(az * 13.0f - 0.4f));
+	float skylineMask = smoothstep(-0.022f, 0.008f, rz) * (1.0f - smoothstep(bldgHeight * 0.50f, bldgHeight + 0.025f, rz));
+	float3 daySilhouette = lerp(skyLower.rgb * 0.26f, float3(0.055f, 0.060f, 0.070f), 0.65f);
+	float winSparkle = 0.45f + 0.55f * sin(az * 37.0f) * sin(az * 19.0f + 1.7f);
+	float3 nightCityCol = float3(0.68f, 0.42f, 0.20f) * (0.40f + 0.60f * winSparkle) * (0.45f + 0.55f * nightCity);
 	float3 horizonCol = lerp(daySilhouette, nightCityCol, nightCity);
-	skyDome = lerp(skyDome, horizonCol, skylineMask * 0.42f);
+	skyDome = lerp(skyDome, horizonCol, skylineMask * 0.76f);
 
-	// Lower hemisphere sunlit urban ground bounce (keeps vertical car doors glossy & bright instead of black!)
-	float dayBounce = 1.0f - nightCity * 0.82f;
-	float3 groundCol = lerp(skyLower.rgb * 0.36f, float3(0.11f, 0.105f, 0.098f) * dayBounce + float3(0.018f, 0.020f, 0.026f), saturate(-rz * 2.2f));
-	return lerp(groundCol, skyDome, smoothstep(-0.10f, 0.06f, rz));
+	// Lower hemisphere sunlit street/curb bounce (brighter near horizon, darker straight underneath!)
+	float3 groundNear = float3(0.165f, 0.152f, 0.135f) * dayF + float3(0.022f, 0.024f, 0.030f);
+	float3 groundDeep = float3(0.032f, 0.033f, 0.038f) * dayF + float3(0.008f, 0.009f, 0.012f);
+	float3 groundCol = lerp(groundNear, groundDeep, saturate(-rz * 2.4f));
+	return lerp(groundCol, skyDome, smoothstep(-0.045f, 0.030f, rz));
 }
 
 // Pass 3: Depth + Material-Aware Bilateral Upsample + Physical ClearCoat / Water SSR Composite
@@ -355,9 +402,9 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		float3 hitCol = (conf > 0.005f) ? (ssr.rgb / conf) : envCol;
 		float3 finalRefl = lerp(envCol, hitCol, conf);
 		if (centerTag == 1u) {
-			// Physical Dielectric ClearCoat layer: preserves base paint color while adding glossy reflections!
-			float coatAmt = saturate(mask * lerp(0.28f, 0.72f, conf));
-			hdr.rgb = hdr.rgb * (1.0f - coatAmt * 0.42f) + finalRefl * coatAmt;
+			// Physical Automotive ClearCoat layer: deep obsidian/vibrant base paint + crisp glossy reflections!
+			float coatAmt = saturate(mask * lerp(0.68f, 0.95f, conf));
+			hdr.rgb = hdr.rgb * (1.0f - coatAmt * 0.50f) + finalRefl * coatAmt;
 		} else {
 			float blend = saturate(mask * lerp(0.32f, 0.88f, conf));
 			hdr.rgb = lerp(hdr.rgb, finalRefl, blend);
