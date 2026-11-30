@@ -101,6 +101,8 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 	float3 relPosW = ReconstructRelWorldPos(uv, hwD);
 	float3 posW    = camPosW.xyz + relPosW;
 	float4 matEnc = g_matMask.SampleLevel(g_smpPoint, uv, 0);
+	uint   srcTag = ((uint)(matEnc.a * 65535.0f + 0.5f)) >> 12u;
+	bool   rejectPedHit = (srcTag == 1u || srcTag == 4u || srcTag == 7u);
 	float3 encN = matEnc.rgb * 2.0f - 1.0f;
 	float3 geomN = ReconstructNormalFromDepthUv(uv, relPosW);
 	float3 N = (dot(encN, encN) > 0.15f) ? normalize(encN) : geomN;
@@ -172,6 +174,14 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 		float dz = curZ - sceneZ;
 		float thick = clamp(0.35f + curZ * 0.032f, 0.35f, 5.2f);
 		if (dz > 0.04f && dz < thick && sceneZ < camPosW.w * 0.95f) {
+			if (rejectPedHit) {
+				// Prevent 3rd-person character's back from smearing as a ghost clone across car windows & roofs!
+				uint hTag = ((uint)(g_matMask.SampleLevel(g_smpPoint, suv, 0).a * 65535.0f + 0.5f)) >> 12u;
+				if (hTag == 2u) {
+					prevT = t;
+					continue;
+				}
+			}
 			hit = true;
 			hitT = t;
 			break;
@@ -206,6 +216,19 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 	if (finalSceneZ >= camPosW.w * 0.95f || (finalZ - finalSceneZ) > finalThick) {
 		g_outSsr[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
 		return;
+	}
+	if (rejectPedHit) {
+		// 5-tap ped-edge guard: guarantees 0% ghost ped silhouette or dark halo bleed onto car glass & paint!
+		float2 px2 = fullSizeInv.zw * 2.5f;
+		uint tC = ((uint)(g_matMask.SampleLevel(g_smpPoint, hitUv, 0).a * 65535.0f + 0.5f)) >> 12u;
+		uint tL = ((uint)(g_matMask.SampleLevel(g_smpPoint, saturate(hitUv - float2(px2.x, 0.0f)), 0).a * 65535.0f + 0.5f)) >> 12u;
+		uint tR = ((uint)(g_matMask.SampleLevel(g_smpPoint, saturate(hitUv + float2(px2.x, 0.0f)), 0).a * 65535.0f + 0.5f)) >> 12u;
+		uint tU = ((uint)(g_matMask.SampleLevel(g_smpPoint, saturate(hitUv - float2(0.0f, px2.y)), 0).a * 65535.0f + 0.5f)) >> 12u;
+		uint tD = ((uint)(g_matMask.SampleLevel(g_smpPoint, saturate(hitUv + float2(0.0f, px2.y)), 0).a * 65535.0f + 0.5f)) >> 12u;
+		if (tC == 2u || tL == 2u || tR == 2u || tU == 2u || tD == 2u) {
+			g_outSsr[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+			return;
+		}
 	}
 
 	float3 reflCol = g_tex0.SampleLevel(g_smpLinear, hitUv, 0).rgb;

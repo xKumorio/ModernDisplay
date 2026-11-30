@@ -753,10 +753,10 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		}
 	} else if (matTag == 8u) {
 		// Exact Emissive Neon, Lit Windows, Traffic Signals, Casino Signs & Vehicle Light Lenses:
-		// True HDR Emissive radiance strictly on luminous pixels so ONLY real lights trigger HDR Bloom!
+		// Subtle in bright daylight (never radioactive underglow!), lush HDR bloom at night!
 		float peak = max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b));
-		float emitMask = smoothstep(0.42f, 0.82f, peak) * tagCov;
-		float emitGain = lerp(0.95f, 3.20f, lightMeta.w);
+		float emitMask = smoothstep(0.48f, 0.86f, peak) * tagCov;
+		float emitGain = lerp(0.28f, 2.65f, lightMeta.w);
 		lit += colorLin * (emitMask * emitGain);
 	} else if (matTag == 9u) {
 		// Exact Foliage & Palm Leaves (CBaseModelInfo tree/palm + RwTexture leaves/bushes):

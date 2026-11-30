@@ -4699,9 +4699,9 @@ static void ClassifyRwTextureName(const char *rawName, uint8_t &outMatClass, boo
 	}
 
 	// 1) Emissive Neon, Lit Windows, Traffic Lights, Casino Signs & Headlight/Taillight lenses (tag 8)
-	if (HasSubstrCi(rawName, "neon") || HasSubstrCi(rawName, "lit") || HasSubstrCi(rawName, "lamp") ||
-	    HasSubstrCi(rawName, "bulb") || HasSubstrCi(rawName, "glow") || HasSubstrCi(rawName, "traffic") ||
-	    HasSubstrCi(rawName, "vegaslight") || HasSubstrCi(rawName, "casinolight") ||
+	if (HasSubstrCi(rawName, "neon") || HasSubstrCi(rawName, "_lit") || HasSubstrCi(rawName, "lit_") ||
+	    HasSubstrCi(rawName, "lamp") || HasSubstrCi(rawName, "bulb") || HasSubstrCi(rawName, "glow") ||
+	    HasSubstrCi(rawName, "traffic") || HasSubstrCi(rawName, "vegaslight") || HasSubstrCi(rawName, "casinolight") ||
 	    HasSubstrCi(rawName, "signlight") || HasSubstrCi(rawName, "winlight") || HasSubstrCi(rawName, "nightwin") ||
 	    HasSubstrCi(rawName, "vehiclelights")) {
 		outMatClass = 8u;
