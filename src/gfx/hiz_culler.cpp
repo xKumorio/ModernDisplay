@@ -902,8 +902,8 @@ static void *__cdecl hkAtomicDefaultRenderCallBack(void *atomic)
 	return g_origAtomicRender(atomic);
 }
 
-static bool InstallHook5Byte(DWORD addr, const BYTE expect[5], void *detour, void **origOut,
-                             BYTE **trampOut, const char *name)
+static bool InstallHookNBytes(DWORD addr, const BYTE *expect, size_t nBytes, void *detour, void **origOut,
+                              BYTE **trampOut, const char *name)
 {
 	BYTE *fn = reinterpret_cast<BYTE *>(uintptr_t(addr));
 	if (fn[0] == 0xE9) {
@@ -922,29 +922,39 @@ static bool InstallHook5Byte(DWORD addr, const BYTE expect[5], void *detour, voi
 		}
 		return false;
 	}
-	if (memcmp(fn, expect, 5) != 0) {
+	if (memcmp(fn, expect, nBytes) != 0) {
 		Log("HiZ: %s prologue mismatch (%02X %02X %02X %02X %02X) - skipped",
 		    name, fn[0], fn[1], fn[2], fn[3], fn[4]);
 		return false;
 	}
 	BYTE *tramp = reinterpret_cast<BYTE *>(VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
 	if (!tramp) return false;
-	memcpy(tramp, expect, 5);
-	tramp[5] = 0xE9;
-	int32_t backRel = (int32_t)((fn + 5) - (tramp + 10));
-	memcpy(tramp + 6, &backRel, 4);
-	FlushInstructionCache(GetCurrentProcess(), tramp, 10);
+	memcpy(tramp, expect, nBytes);
+	tramp[nBytes] = 0xE9;
+	int32_t backRel = (int32_t)((fn + nBytes) - (tramp + nBytes + 5));
+	memcpy(tramp + nBytes + 1, &backRel, 4);
+	FlushInstructionCache(GetCurrentProcess(), tramp, 32);
 
-	BYTE jmp[5] = { 0xE9 };
-	int32_t hookRel = (int32_t)((BYTE *)detour - (fn + 5));
-	memcpy(jmp + 1, &hookRel, 4);
+	BYTE patch[16];
+	patch[0] = 0xE9;
+	int32_t jmpRel = (int32_t)((BYTE *)detour - (fn + 5));
+	memcpy(patch + 1, &jmpRel, 4);
+	for (size_t i = 5; i < nBytes; ++i) patch[i] = 0x90;
+
+	if (!PatchBytes(fn, patch, nBytes)) {
+		VirtualFree(tramp, 0, MEM_RELEASE);
+		return false;
+	}
 	*trampOut = tramp;
 	*origOut = tramp;
-	if (PatchBytes(fn, jmp, sizeof(jmp))) {
-		Log("HiZ: hooked %s at 0x%08lX (autonomous)", name, addr);
-		return true;
-	}
-	return false;
+	Log("HiZ: hooked %s at 0x%08lX (autonomous)", name, addr);
+	return true;
+}
+
+static bool InstallHook5Byte(DWORD addr, const BYTE expect[5], void *detour, void **origOut,
+                             BYTE **trampOut, const char *name)
+{
+	return InstallHookNBytes(addr, expect, 5, detour, origOut, trampOut, name);
 }
 
 } // namespace
@@ -995,19 +1005,19 @@ void HiZInstallHook()
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
 			g_fxHooked = false;
 		}
-		// Hook CVehicle::Render (0x6D0E20: `mov eax, [0x00C97B24]`, 5 bytes) for 100% pixel-exact vehicle body tagging
-		static const BYTE kExpectVehRender[5] = { 0xA1, 0x24, 0x7B, 0xC9, 0x00 };
-		g_vehHooked = InstallHook5Byte(0x006D0E20, kExpectVehRender, (void *)hkVehicleRender,
-		                               reinterpret_cast<void **>(&g_origVehicleRender), &g_vehTrampoline,
-		                               "CVehicle::Render");
-		// Hook CWaterLevel::RenderWater (0x6EF650: `sub esp, 5Ch; push ebx; push ebp`, 5 bytes) for pixel-exact water tagging (matTag=3)
-		static const BYTE kExpectWaterRender[5] = { 0x83, 0xEC, 0x5C, 0x53, 0x55 };
-		g_waterHooked = InstallHook5Byte(0x006EF650, kExpectWaterRender, (void *)hkRenderWater,
-		                                 reinterpret_cast<void **>(&g_origRenderWater), &g_waterTrampoline,
-		                                 "CWaterLevel::RenderWater");
-		Log("HiZ: miPtrs=%p, atomicCull=%d, fxCull=%d, vehTag=%d, waterTag=%d", (const void *)g_modelInfoPtrs,
-		    g_atomicHooked ? 1 : 0, g_fxHooked ? 1 : 0, g_vehHooked ? 1 : 0, g_waterHooked ? 1 : 0);
+		Log("HiZ: miPtrs=%p, atomicCull=%d, fxCull=%d", (const void *)g_modelInfoPtrs,
+		    g_atomicHooked ? 1 : 0, g_fxHooked ? 1 : 0);
 	}
+	// Install CVehicle::Render & CWaterLevel::RenderWater tagging hooks unconditionally (independent of RenderOneNonRoad)
+	static const BYTE kExpectVehRender[9] = { 0x56, 0x8B, 0xF1, 0xD9, 0x86, 0xB0, 0x04, 0x00, 0x00 };
+	g_vehHooked = InstallHookNBytes(0x006D0E60, kExpectVehRender, sizeof(kExpectVehRender), (void *)hkVehicleRender,
+	                                reinterpret_cast<void **>(&g_origVehicleRender), &g_vehTrampoline,
+	                                "CVehicle::Render");
+	static const BYTE kExpectWaterRender[5] = { 0x83, 0xEC, 0x5C, 0x53, 0x55 };
+	g_waterHooked = InstallHook5Byte(0x006EF650, kExpectWaterRender, (void *)hkRenderWater,
+	                                 reinterpret_cast<void **>(&g_origRenderWater), &g_waterTrampoline,
+	                                 "CWaterLevel::RenderWater");
+	Log("HiZ: vehTag=%d, waterTag=%d", g_vehHooked ? 1 : 0, g_waterHooked ? 1 : 0);
 }
 
 void HiZPublishBase(const float *srcRows, UINT rowPitchBytes, const HiZFrameMeta &meta)

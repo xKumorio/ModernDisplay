@@ -277,23 +277,24 @@ float3 EvalCityEnvCapture(float3 R)
 	float sunLobe = pow(saturate(dot(R, sunDirRain.xyz)), 10.0f) * smoothstep(-0.02f, 0.14f, rz) * dryF;
 	skyDome += lerp(skyLower.rgb, float3(1.0f, 0.90f, 0.76f), 0.65f) * (sunLobe * lerp(0.32f, 0.10f, skyUpper.w));
 
-	// Urban skyline horizon band: dark building silhouettes by day, warm sodium/neon city bounce by night!
+	// Urban skyline horizon band: luminous sunlit horizon haze by day, warm sodium/neon city bounce by night!
 	float az = atan2(R.y, R.x);
 	float bldgHeight = 0.045f + 0.055f * saturate(0.5f + 0.5f * sin(az * 7.0f + 0.8f) * cos(az * 13.0f - 0.4f));
 	float skylineMask = smoothstep(-0.03f, 0.015f, rz) * (1.0f - smoothstep(bldgHeight * 0.55f, bldgHeight + 0.04f, rz));
 	float nightCity = saturate(skyUpper.w * 0.75f + skyLower.w * 0.65f);
-	float3 daySilhouette = lerp(skyLower.rgb * 0.34f, float3(0.08f, 0.09f, 0.11f), 0.55f);
+	float3 daySilhouette = lerp(skyLower.rgb * 0.62f, float3(0.20f, 0.21f, 0.23f), 0.38f);
 	float winSparkle = 0.55f + 0.45f * sin(az * 37.0f) * sin(az * 19.0f + 1.7f);
 	float3 nightCityCol = float3(0.52f, 0.33f, 0.18f) * (0.45f + 0.55f * winSparkle) * (0.45f + 0.55f * nightCity);
 	float3 horizonCol = lerp(daySilhouette, nightCityCol, nightCity);
-	skyDome = lerp(skyDome, horizonCol, skylineMask * 0.68f);
+	skyDome = lerp(skyDome, horizonCol, skylineMask * 0.42f);
 
-	// Lower hemisphere urban ground bounce (prevents bright sky leaking underneath chrome fenders & overhangs!)
-	float3 groundCol = lerp(skyLower.rgb * 0.22f, float3(0.028f, 0.030f, 0.036f), saturate(-rz * 2.8f));
-	return lerp(groundCol, skyDome, smoothstep(-0.08f, 0.04f, rz));
+	// Lower hemisphere sunlit urban ground bounce (keeps vertical car doors glossy & bright instead of black!)
+	float dayBounce = 1.0f - nightCity * 0.82f;
+	float3 groundCol = lerp(skyLower.rgb * 0.36f, float3(0.11f, 0.105f, 0.098f) * dayBounce + float3(0.018f, 0.020f, 0.026f), saturate(-rz * 2.2f));
+	return lerp(groundCol, skyDome, smoothstep(-0.10f, 0.06f, rz));
 }
 
-// Pass 3: Depth-Aware Bilateral Upsample + Un-premultiply Temporal SSR + Horizon-Aware City Env Capture
+// Pass 3: Depth + Material-Aware Bilateral Upsample + Physical ClearCoat / Water SSR Composite
 [numthreads(8, 8, 1)]
 void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 {
@@ -305,8 +306,10 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 	float4 hdr = g_tex0.Load(int3(dtid.xy, 0));
 	float mask = hdr.a;
 	if (mask > 0.02f) {
-		// Depth-aware 4-tap bilateral upsample kills 2x2 blocky silhouette bleed across cars & curbs!
 		float centerZ = g_linDepth.Load(int3(dtid.xy, 0));
+		float4 centerMat = g_matMask.Load(int3(dtid.xy, 0));
+		uint centerTag = ((uint)(centerMat.a * 255.0f + 0.5f)) >> 6u;
+
 		float2 halfCoord = uv * halfSizeInv.xy - 0.5f;
 		int2 baseH = int2(floor(halfCoord));
 		float2 fracH = frac(halfCoord);
@@ -314,7 +317,7 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 
 		float4 ssrSum = float4(0.0f, 0.0f, 0.0f, 0.0f);
 		float  wSum   = 0.0f;
-		float  invSigma = 1.0f / max(centerZ * 0.06f, 0.25f);
+		float  invSigma = 1.0f / max(centerZ * 0.05f, 0.20f);
 		[unroll]
 		for (int dy = 0; dy <= 1; ++dy) {
 			[unroll]
@@ -324,7 +327,11 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 				float hz = g_linDepth.SampleLevel(g_smpPoint, huv, 1);
 				float bw = (dx == 0 ? (1.0f - fracH.x) : fracH.x) * (dy == 0 ? (1.0f - fracH.y) : fracH.y);
 				float dw = exp(-abs(hz - centerZ) * invSigma);
-				float wt = bw * dw + 1e-4f;
+				// Material-aware guard: prevents car reflections from bleeding across onto tires/peds/curbs!
+				int2 fullSample = clamp(hp * 2, int2(0, 0), int2((int)w - 1, (int)h - 1));
+				uint sTag = ((uint)(g_matMask.Load(int3(fullSample, 0)).a * 255.0f + 0.5f)) >> 6u;
+				float mw = (sTag == centerTag) ? 1.0f : 0.08f;
+				float wt = bw * dw * mw + 1e-4f;
 				ssrSum += g_tex1.Load(int3(hp, 0)) * wt;
 				wSum   += wt;
 			}
@@ -336,8 +343,7 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 			if (conf < 0.99f) {
 				float hwD = g_hwDepth.Load(int3(dtid.xy, 0));
 				float3 posW = ReconstructWorldPos(uv, hwD);
-				float4 matEnc = g_matMask.Load(int3(dtid.xy, 0));
-				float3 encN = matEnc.rgb * 2.0f - 1.0f;
+				float3 encN = centerMat.rgb * 2.0f - 1.0f;
 				float3 N = (dot(encN, encN) > 0.15f) ? normalize(encN) : ReconstructNormalFromDepthUv(uv, posW);
 				float3 V = normalize(camPosW.xyz - posW);
 				if (dot(N, V) < -0.25f) N = -N;
@@ -348,8 +354,14 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		}
 		float3 hitCol = (conf > 0.005f) ? (ssr.rgb / conf) : envCol;
 		float3 finalRefl = lerp(envCol, hitCol, conf);
-		float blend = saturate(mask * lerp(0.32f, 0.88f, conf));
-		hdr.rgb = lerp(hdr.rgb, finalRefl, blend);
+		if (centerTag == 1u) {
+			// Physical Dielectric ClearCoat layer: preserves base paint color while adding glossy reflections!
+			float coatAmt = saturate(mask * lerp(0.28f, 0.72f, conf));
+			hdr.rgb = hdr.rgb * (1.0f - coatAmt * 0.42f) + finalRefl * coatAmt;
+		} else {
+			float blend = saturate(mask * lerp(0.32f, 0.88f, conf));
+			hdr.rgb = lerp(hdr.rgb, finalRefl, blend);
+		}
 	}
 	g_outSsr[dtid.xy] = float4(hdr.rgb, 1.0f);
 }

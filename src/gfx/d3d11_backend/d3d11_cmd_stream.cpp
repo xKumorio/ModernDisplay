@@ -1888,15 +1888,26 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 		// Building glass (MI_ATOMIC_CODEGLASS/ARTISTGLASS) sets bit 3 (0x08) to keep tag 1 glossy reflection.
 		const uint8_t baseTag = m_matTag & 3u;
 		uint8_t effTag = baseTag;
+		bool cleanCarFfp = false;
 		if (m_vs != nullptr) {
 			effTag = 2u;
 		} else if (baseTag == 1u && (m_matTag & 8u) == 0u) {
-			const bool isGlossyCar = (m_rs[D3DRS_SPECULARENABLE] != 0) ||
-			                         (m_tss[1][D3DTSS_COLOROP] > D3DTOP_DISABLE) ||
-			                         (m_rs[D3DRS_LIGHTING] != 0 && m_mat.Power > 1.0f);
-			if (!isGlossyCar) effTag = 0u;
+			const DWORD tf = m_rs[D3DRS_TEXTUREFACTOR];
+			const uint32_t tfMax = (std::max)({ (tf >> 16) & 0xFFu, (tf >> 8) & 0xFFu, tf & 0xFFu });
+			const bool hasSpec = (m_rs[D3DRS_SPECULARENABLE] != 0) && (m_mat.Power > 1.0f) &&
+			                     (m_mat.Specular.r > 0.02f || m_mat.Specular.g > 0.02f || m_mat.Specular.b > 0.02f);
+			const DWORD stg1Op = m_tss[1][D3DTSS_COLOROP];
+			const bool hasEnv1 = (stg1Op == D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u) && (tfMax >= 14u);
+			const bool hasEnv2 = (stg1Op > D3DTOP_DISABLE) && (stg1Op != D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u);
+			const bool isGlossyCar = hasSpec || hasEnv1 || hasEnv2;
+			if (!isGlossyCar) {
+				effTag = 0u;
+			} else if (g_cfg.trilogyEnabled && g_cfg.carPbr) {
+				cleanCarFfp = true;
+			}
 		}
 		f |= (1u << 23) | ((uint32_t)(effTag & 0xFu) << 24);
+		if (cleanCarFfp) f |= (1u << 13);
 	}
 	if (m_rs[D3DRS_SPECULARENABLE]) f |= (1u << 8);
 	if (m_rs[D3DRS_FOGENABLE]) {
@@ -4565,7 +4576,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				case D3DRS_SPECULARENABLE:
 					m_dirtyFfpDraw = true; m_dirtyFfpPs = true; m_dirtyVsMeta = true; m_dirtyPsMeta = true; break;
 				case D3DRS_LIGHTING:
-					m_dirtyFfpFrame = true; m_dirtyFfpDraw = true; break;
+					m_dirtyFfpFrame = true; m_dirtyFfpDraw = true; m_dirtyFfpPs = true; break;
 				default:
 					m_dirtyFfpDraw = true; break;
 				}
@@ -4627,10 +4638,13 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 			break;
 		}
 		case CmdOp::SetMaterial: {
-			const bool oldGloss = (m_mat.Power > 1.0f);
+			const bool oldGloss = (m_mat.Power > 1.0f) &&
+			                      (m_mat.Specular.r > 0.02f || m_mat.Specular.g > 0.02f || m_mat.Specular.b > 0.02f);
 			m_mat = reinterpret_cast<const PaySetMaterial *>(body)->mat;
 			m_dirtyFfpDraw = true;
-			if ((m_matTag & 3u) == 1u && (m_matTag & 8u) == 0u && (m_mat.Power > 1.0f) != oldGloss) m_dirtyFfpPs = true;
+			const bool newGloss = (m_mat.Power > 1.0f) &&
+			                      (m_mat.Specular.r > 0.02f || m_mat.Specular.g > 0.02f || m_mat.Specular.b > 0.02f);
+			if ((m_matTag & 3u) == 1u && (m_matTag & 8u) == 0u && newGloss != oldGloss) m_dirtyFfpPs = true;
 			break;
 		}
 		case CmdOp::SetLight: {
@@ -5213,6 +5227,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 			const auto &p = *reinterpret_cast<const PaySetMaterialTag *>(body);
 			if (m_matTag != p.tag) {
 				if ((m_matTag & 4u) != (p.tag & 4u)) m_dirtyFfpDraw = true;
+				if (((m_matTag & 3u) == 3u) != ((p.tag & 3u) == 3u)) m_dirtyBlend = true;
 				m_matTag = p.tag;
 				m_dirtyFfpPs = true;
 			}

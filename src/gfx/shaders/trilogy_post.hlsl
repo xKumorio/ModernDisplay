@@ -288,8 +288,9 @@ void cs_bloom_up(uint3 dtid : SV_DispatchThreadID)
 // ============================================================================
 // Pass 3: Calibrated ACES Filmic RRT+ODT Tonemapper (Stephen Hill fit) + RCAS + Dither
 // ============================================================================
-// Exact sRGB -> AP1 RRT+ODT ACES Filmic fit: true white asymptote 1.0, accurate 0.18 mid-grey,
-// clean shadow toe (ZERO 56% dark crush!) & authentic highlight desaturation (ZERO neon grass/yellow!).
+// Shadow-Preserving UE4 ACES AP1 Filmic Curve:
+// - f(0)=0, f'(0)~=1.06 -> ZERO black crush on GTA:SA's display-referred shadowed cars/peds/roads!
+// - Authentic ACES AP1 highlight desaturation & smooth HDR shoulder to 1.0 (ZERO neon clipping!)
 float3 EvalUe4Aces(float3 x)
 {
 	static const float3x3 ACESInputMat = float3x3(
@@ -303,10 +304,9 @@ float3 EvalUe4Aces(float3 x)
 		-0.00327f, -0.07276f,  1.07602f
 	);
 
-	// 1.20 pre-exposure matches sRGB 0.18 mid-grey cleanly through the RRT+ODT curve
-	float3 v = mul(ACESInputMat, max(x, 0.0f) * 1.20f);
-	float3 a = v * (v + 0.0245786f) - 0.000090537f;
-	float3 b = v * (0.983729f * v + 0.4329510f) + 0.238081f;
+	float3 v = mul(ACESInputMat, max(x, 0.0f));
+	float3 a = v * (1.06f + v * 0.68f);
+	float3 b = 1.0f + v * 1.24f + v * v * 0.68f;
 	float3 mapped = a / max(b, 1e-5f);
 	return saturate(mul(ACESOutputMat, mapped));
 }
@@ -416,8 +416,8 @@ float4 ps_edge_aa(FullscreenIn inp) : SV_TARGET0
 	float rangeMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
 	float range = rangeMax - rangeMin;
 
-	// Skip non-edge interior texture pixels (preserves 100% of road/brick/sign sharpness!)
-	if (range < max(0.042f, rangeMax * 0.105f)) {
+	// Skip non-edge interior texture pixels while catching dark car/ped/shadow silhouettes!
+	if (range < max(0.022f, rangeMax * 0.068f)) {
 		return float4(rgbyM.rgb, 1.0f);
 	}
 
@@ -460,9 +460,10 @@ float4 ps_edge_aa(FullscreenIn inp) : SV_TARGET0
 	bool reached1 = abs(end1) >= gradScaled;
 	bool reached2 = abs(end2) >= gradScaled;
 
-	static const float kSteps[7] = { 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 4.0f, 8.0f };
+	// FXAA 3.11 Quality 39 (12-step long-edge search up to ~48px -> eliminates shallow roofline/curb/fence stairsteps!)
+	static const float kSteps[12] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 2.0f, 4.0f, 8.0f };
 	[unroll]
-	for (int i = 0; i < 7; ++i) {
+	for (int i = 0; i < 12; ++i) {
 		if (!reached1) {
 			uv1 -= off * kSteps[i];
 			end1 = g_srcTex.SampleLevel(g_smpLinear, uv1, 0).a - lumaLocalAvg;
@@ -487,11 +488,11 @@ float4 ps_edge_aa(FullscreenIn inp) : SV_TARGET0
 	bool correctVar = ((isDir1 ? end1 : end2) < 0.0f) != isMltAvg;
 	float finalOff = correctVar ? pixelOffset : 0.0f;
 
-	// Conservative subpixel AA (0.48 max -> eliminates thin-wire/fence shimmer WITHOUT softening textures!)
+	// Clean subpixel AA (0.68 max -> smooths chain-link fences, grilles, palm fronds & thin trim!)
 	float lumaAvg = (1.0f / 12.0f) * (2.0f * (lumaNS + lumaWE) + lumaNWSW + lumaNENE);
 	float sub1 = clamp(abs(lumaAvg - lumaM) / max(range, 1e-4f), 0.0f, 1.0f);
 	float sub2 = (-2.0f * sub1 + 3.0f) * sub1 * sub1;
-	float subOff = sub2 * sub2 * 0.48f;
+	float subOff = sub2 * sub2 * 0.68f;
 	finalOff = max(finalOff, subOff);
 
 	float2 finalUv = uv;

@@ -538,6 +538,7 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 	float4 tmpReg = float4(0.0f, 0.0f, 0.0f, 0.0f);
 	uint   nStg   = psFlags.z;
 	uint   boundM = (psFlags.x >> 16u) & 0xFu;
+	bool   carPbrClean = (psFlags.x & (1u << 13u)) != 0u;
 
 	float4 tcs[4] = { inp.tex0, inp.tex1, inp.tex2, inp.tex3 };
 	bool alphaActive = true;
@@ -575,29 +576,33 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 			texCol = SampleStageTex(s, tcs[s], psFlags.w);
 		}
 
+		// When Trilogy Car PBR is active, gently attenuate GTA:SA's muddy 2004 128px vehicleenvmap128
+		// (Stage 1 MULTIPLYADD) so true per-pixel HDR ClearCoat + SSR replaces it without double-stacking!
+		float4 stageTf = (carPbrClean && s == 1u && cOp == 25u) ? float4(texFactor.rgb * 0.22f, texFactor.a) : texFactor;
+
 		float3 outRgb = cur.rgb;
 		if (!hasTex && needTexColor) {
 			// Per D3D9 spec: unbound texture stage referencing D3DTA_TEXTURE passes CURRENT through
 			// without injecting white (prevents blown-out vehicle envmap/specmap ADD/MODULATE2X stages!).
 			outRgb = cur.rgb;
 		} else {
-			float4 ca1 = FetchArg(cA1, cur, diffIn, specIn, texCol, texFactor, stageConst[s], tmpReg);
-			float4 ca2 = FetchArg(cA2, cur, diffIn, specIn, texCol, texFactor, stageConst[s], tmpReg);
-			float4 ca0 = FetchArg(cA0, cur, diffIn, specIn, texCol, texFactor, stageConst[s], tmpReg);
-			outRgb = EvalColorOp(cOp, ca1, ca2, ca0, diffIn, texCol, texFactor, cur);
+			float4 ca1 = FetchArg(cA1, cur, diffIn, specIn, texCol, stageTf, stageConst[s], tmpReg);
+			float4 ca2 = FetchArg(cA2, cur, diffIn, specIn, texCol, stageTf, stageConst[s], tmpReg);
+			float4 ca0 = FetchArg(cA0, cur, diffIn, specIn, texCol, stageTf, stageConst[s], tmpReg);
+			outRgb = EvalColorOp(cOp, ca1, ca2, ca0, diffIn, texCol, stageTf, cur);
 		}
 		float outA = cur.a;
 		if (alphaActive) {
 			if (!hasTex && needTexAlpha) {
 				outA = cur.a;
 			} else {
-				float4 aa1 = FetchArg(aA1, cur, diffIn, specIn, texCol, texFactor, stageConst[s], tmpReg);
-				float4 aa2 = FetchArg(aA2, cur, diffIn, specIn, texCol, texFactor, stageConst[s], tmpReg);
-				float4 aa0 = FetchArg(aA0, cur, diffIn, specIn, texCol, texFactor, stageConst[s], tmpReg);
+				float4 aa1 = FetchArg(aA1, cur, diffIn, specIn, texCol, stageTf, stageConst[s], tmpReg);
+				float4 aa2 = FetchArg(aA2, cur, diffIn, specIn, texCol, stageTf, stageConst[s], tmpReg);
+				float4 aa0 = FetchArg(aA0, cur, diffIn, specIn, texCol, stageTf, stageConst[s], tmpReg);
 				if (aOp == 24u)
 					outA = saturate(dot(aa1.rgb * 2.0f - 1.0f, aa2.rgb * 2.0f - 1.0f));
 				else
-					outA = EvalAlphaOp(aOp, aa1.a, aa2.a, aa0.a, diffIn.a, texCol.a, texFactor.a, cur.a);
+					outA = EvalAlphaOp(aOp, aa1.a, aa2.a, aa0.a, diffIn.a, texCol.a, stageTf.a, cur.a);
 			}
 		}
 
@@ -606,7 +611,10 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 	}
 
 	if (psFlags.x & (1u << 8u)) {
-		cur.rgb = saturate(cur.rgb + specIn.rgb);
+		// Suppress GTA:SA's blurry low-power Gouraud plastic specular blob on Trilogy ClearCoat cars
+		// (while keeping Light 1's bright ambient/diffuse 100% intact in diffIn!).
+		float specScale = carPbrClean ? 0.14f : 1.0f;
+		cur.rgb = saturate(cur.rgb + specIn.rgb * specScale);
 	}
 	if (psFlags.x & (1u << 9u)) {
 		uint tblFogMode = (psFlags.x >> 10u) & 3u;

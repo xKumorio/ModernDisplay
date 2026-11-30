@@ -878,10 +878,9 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		curHdrSrv = m_hdrSrv[0];
 	}
 
-	// ---- Pass 4: UE4 TAA (taaQuality > 0) OR Zero-Jitter Edge-Selective Anti-Shimmer on top of 4x MSAA ----
+	// ---- Pass 4: Optional UE4 TAA (ONLY when taa=1; zero camera-only ghosting when taa=0 + 4x MSAA + FXAA Q39!) ----
 	const bool runFullTaa = (g_cfg.taaQuality > 0 && !g_cfg.aoDebug);
-	const bool runEdgeAntiShimmer = (!runFullTaa && !g_cfg.aoDebug && hasInvVP);
-	const bool runTaa = (runFullTaa || runEdgeAntiShimmer);
+	const bool runTaa = runFullTaa;
 	const bool canTaaReproj = canReproj && m_taaWasEnabled;
 	m_taaWasEnabled = runTaa;
 	const bool runBloom = (g_cfg.bloomIntensity > 0.005f && !g_cfg.aoDebug);
@@ -892,7 +891,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	pcb.jitterParams[0] = execRes.jitterActive ? execRes.jitterX : 0.0f;
 	pcb.jitterParams[1] = execRes.jitterActive ? execRes.jitterY : 0.0f;
 	pcb.jitterParams[2] = canTaaReproj ? 1.0f : 0.0f;
-	pcb.jitterParams[3] = runFullTaa ? 1.0f : (runEdgeAntiShimmer ? 2.0f : 0.0f);
+	pcb.jitterParams[3] = runFullTaa ? 1.0f : 0.0f;
 	pcb.taaParams[0]    = 0.14f;
 	pcb.taaParams[1]    = g_cfg.taaSharpen;
 	pcb.taaParams[2]    = (float)(m_frameIdx & 255u);
@@ -907,11 +906,11 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	pcb.acesParams[1]   = 0.58f;
 	pcb.acesParams[2]   = 0.35f;
 	pcb.acesParams[3]   = 0.002f;
-	// Calibrated fixed exposure & neutral contrast/sat for true Stephen Hill ACES RRT+ODT (zero dark crush / neon!)
-	const float baseExp = cam.inInterior ? 0.96f : LerpF(1.02f, 1.06f, nightClock);
+	// Calibrated fixed exposure & neutral contrast for shadow-preserving ACES AP1 filmic curve!
+	const float baseExp = cam.inInterior ? 0.98f : LerpF(1.04f, 1.08f, nightClock);
 	pcb.gradeParams[0]  = g_cfg.exposure * baseExp;
-	pcb.gradeParams[1]  = g_cfg.saturation * ClampF(postS[1] * 0.94f, 0.94f, 1.06f);
-	pcb.gradeParams[2]  = LerpF(1.02f, 1.05f, nightClock);
+	pcb.gradeParams[1]  = g_cfg.saturation * ClampF(postS[1] * 0.95f, 0.95f, 1.07f);
+	pcb.gradeParams[2]  = 1.00f;
 	pcb.gradeParams[3]  = g_cfg.tonemapEnabled ? 1.0f : 0.0f;
 	// Trilogy 6250K warm-neutral white balance
 	pcb.whiteBal[0]     = 1.016f;
