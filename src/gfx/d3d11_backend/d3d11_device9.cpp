@@ -884,9 +884,19 @@ bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 	dsSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 	dsSrvDesc.Texture2D.MipLevels = 1;
 
+	// 16-bit UNORM G-Buffer normal + material mask (0.0017 deg angular precision -> 256x finer than 8-bit,
+	// completely eliminates R8G8B8A8 quantization triangles on curved car windshields, roofs & hoods!)
+	DXGI_FORMAT matMaskFmt = DXGI_FORMAT_R16G16B16A16_UNORM;
+	UINT mmSupport = 0;
+	if (FAILED(dev->CheckFormatSupport(matMaskFmt, &mmSupport)) ||
+	    (mmSupport & (D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) !=
+	        (D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) {
+		matMaskFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+	}
+
 	D3D11_TEXTURE2D_DESC mmDesc = {};
 	mmDesc.Width = w; mmDesc.Height = h; mmDesc.MipLevels = 1; mmDesc.ArraySize = 1;
-	mmDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	mmDesc.Format = matMaskFmt;
 	mmDesc.SampleDesc.Count = 1;
 	mmDesc.Usage = D3D11_USAGE_DEFAULT;
 	mmDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -916,12 +926,17 @@ bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 	UINT reqMsaa = (g_cfg.trilogyEnabled && g_cfg.msaaSamples >= 2) ? (UINT)g_cfg.msaaSamples : 1u;
 	if (reqMsaa > 1u) {
 		UINT qCol = 0, qDep = 0, qMat = 0;
+		DXGI_FORMAT msaaMatFmt = matMaskFmt;
+		if (FAILED(dev->CheckMultisampleQualityLevels(msaaMatFmt, reqMsaa, &qMat)) || qMat == 0) {
+			msaaMatFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+			dev->CheckMultisampleQualityLevels(msaaMatFmt, reqMsaa, &qMat);
+		}
 		if (SUCCEEDED(dev->CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, reqMsaa, &qCol)) && qCol > 0 &&
 		    SUCCEEDED(dev->CheckMultisampleQualityLevels(DXGI_FORMAT_R24G8_TYPELESS, reqMsaa, &qDep)) && qDep > 0 &&
-		    SUCCEEDED(dev->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, reqMsaa, &qMat)) && qMat > 0) {
+		    qMat > 0) {
 			D3D11_TEXTURE2D_DESC mc = cDesc; mc.SampleDesc.Count = reqMsaa; mc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 			D3D11_TEXTURE2D_DESC md = dDesc; md.SampleDesc.Count = reqMsaa;
-			D3D11_TEXTURE2D_DESC mm = mmDesc; mm.SampleDesc.Count = reqMsaa;
+			D3D11_TEXTURE2D_DESC mm = mmDesc; mm.Format = msaaMatFmt; mm.SampleDesc.Count = reqMsaa;
 
 			D3D11_SHADER_RESOURCE_VIEW_DESC mcsrv = {};
 			mcsrv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -936,7 +951,7 @@ bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 			mdsrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
 
 			D3D11_SHADER_RESOURCE_VIEW_DESC mmsrv = {};
-			mmsrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			mmsrv.Format = msaaMatFmt;
 			mmsrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
 
 			bool msaaOk = true;

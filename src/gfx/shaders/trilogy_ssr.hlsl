@@ -150,24 +150,26 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 	uv1   = uv0 + deltaUv * tMaxScreen;
 	invW1 = lerp(invW0, invW1, tMaxScreen);
 
-	// Static IGN when TAA=0 (skyReflCol.w == 0) eliminates half-res reflection boiling!
+	// Static IGN when TAA=0 (skyReflCol.w == 0) with quadratic-biased 28-step march:
+	// 2x finer step resolution near car roofs/hoods/windshields eliminates stippled hit/miss edges!
 	float jitter = IGN(float2(dtid.xy) + float2(13.1f, 29.7f) * frac(skyReflCol.w * 0.11f));
-	static const int kSteps = 20;
+	static const int kSteps = 28;
 	bool hit = false;
 	float hitT = 0.0f;
 	float prevT = 0.0f;
 
 	[loop]
 	for (int i = 1; i <= kSteps; ++i) {
-		float t = ((float)i - 0.5f + (jitter - 0.5f) * 0.7f) / (float)kSteps;
+		float u = saturate(((float)i - 0.5f + (jitter - 0.5f) * 0.36f) / (float)kSteps);
+		float t = lerp(u, u * u, 0.50f);
 		float invW = lerp(invW0, invW1, t);
 		float curZ = 1.0f / max(invW, 1e-5f);
 		float2 suv = lerp(uv0, uv1, t);
 
-		float sceneZ = g_linDepth.SampleLevel(g_smpPoint, suv, 1);
+		float sceneZ = g_linDepth.SampleLevel(g_smpPoint, suv, (i <= 8) ? 0 : 1);
 		float dz = curZ - sceneZ;
-		float thick = clamp(0.45f + curZ * 0.035f, 0.45f, 5.5f);
-		if (dz > 0.05f && dz < thick && sceneZ < camPosW.w * 0.95f) {
+		float thick = clamp(0.35f + curZ * 0.032f, 0.35f, 5.2f);
+		if (dz > 0.04f && dz < thick && sceneZ < camPosW.w * 0.95f) {
 			hit = true;
 			hitT = t;
 			break;
@@ -180,18 +182,18 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 		return;
 	}
 
-	// 3-iteration binary search refinement with thickness & sky re-validation!
-	float lo = max(prevT, 0.01f), hi = hitT;
+	// 4-iteration binary search refinement with thickness & sky re-validation!
+	float lo = max(prevT, 0.005f), hi = hitT;
 	[unroll]
-	for (int b = 0; b < 3; ++b) {
+	for (int b = 0; b < 4; ++b) {
 		float mid = 0.5f * (lo + hi);
 		float invW = lerp(invW0, invW1, mid);
 		float curZ = 1.0f / max(invW, 1e-5f);
 		float2 suv = lerp(uv0, uv1, mid);
 		float sceneZ = g_linDepth.SampleLevel(g_smpPoint, suv, 0);
 		float dz = curZ - sceneZ;
-		float thick = clamp(0.45f + curZ * 0.035f, 0.45f, 5.5f);
-		if (dz > 0.04f && dz < thick && sceneZ < camPosW.w * 0.95f) hi = mid;
+		float thick = clamp(0.35f + curZ * 0.032f, 0.35f, 5.2f);
+		if (dz > 0.03f && dz < thick && sceneZ < camPosW.w * 0.95f) hi = mid;
 		else lo = mid;
 	}
 
@@ -388,29 +390,52 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		uint centerTag = ((uint)(centerMat.a * 255.0f + 0.5f)) >> 5u;
 
 		float2 halfCoord = uv * halfSizeInv.xy - 0.5f;
-		int2 baseH = int2(floor(halfCoord));
-		float2 fracH = frac(halfCoord);
 		int2 maxH = int2((int)halfSizeInv.x - 1, (int)halfSizeInv.y - 1);
 
 		float4 ssrSum = float4(0.0f, 0.0f, 0.0f, 0.0f);
 		float  wSum   = 0.0f;
 		float  invSigma = 1.0f / max(centerZ * 0.05f, 0.20f);
-		[unroll]
-		for (int dy = 0; dy <= 1; ++dy) {
+		if (centerTag == 1u || centerTag == 4u) {
+			// 3x3 Gaussian Depth + Material-Aware Bilateral Upsample on automotive paint & glass:
+			// melts away half-res SSR stippling & staircase silhouettes while preserving razor-sharp panel edges!
+			int2 centerH = int2(floor(halfCoord + 0.5f));
 			[unroll]
-			for (int dx = 0; dx <= 1; ++dx) {
-				int2 hp = clamp(baseH + int2(dx, dy), int2(0, 0), maxH);
-				float2 huv = (float2(hp) + 0.5f) * halfSizeInv.zw;
-				float hz = g_linDepth.SampleLevel(g_smpPoint, huv, 1);
-				float bw = (dx == 0 ? (1.0f - fracH.x) : fracH.x) * (dy == 0 ? (1.0f - fracH.y) : fracH.y);
-				float dw = exp(-abs(hz - centerZ) * invSigma);
-				// Material-aware guard: prevents car reflections from bleeding across onto tires/peds/curbs!
-				int2 fullSample = clamp(hp * 2, int2(0, 0), int2((int)w - 1, (int)h - 1));
-				uint sTag = ((uint)(g_matMask.Load(int3(fullSample, 0)).a * 255.0f + 0.5f)) >> 5u;
-				float mw = (sTag == centerTag) ? 1.0f : 0.08f;
-				float wt = bw * dw * mw + 1e-4f;
-				ssrSum += g_tex1.Load(int3(hp, 0)) * wt;
-				wSum   += wt;
+			for (int dy = -1; dy <= 1; ++dy) {
+				[unroll]
+				for (int dx = -1; dx <= 1; ++dx) {
+					int2 hp = clamp(centerH + int2(dx, dy), int2(0, 0), maxH);
+					float2 huv = (float2(hp) + 0.5f) * halfSizeInv.zw;
+					float2 dOff = float2(hp) - halfCoord;
+					float gw = exp(-dot(dOff, dOff) * 0.62f);
+					float hz = g_linDepth.SampleLevel(g_smpPoint, huv, 1);
+					float dw = exp(-abs(hz - centerZ) * invSigma);
+					int2 fullSample = clamp(hp * 2, int2(0, 0), int2((int)w - 1, (int)h - 1));
+					uint sTag = ((uint)(g_matMask.Load(int3(fullSample, 0)).a * 255.0f + 0.5f)) >> 5u;
+					float mw = (sTag == centerTag) ? 1.0f : 0.04f;
+					float wt = gw * dw * mw + 1e-5f;
+					ssrSum += g_tex1.Load(int3(hp, 0)) * wt;
+					wSum   += wt;
+				}
+			}
+		} else {
+			int2 baseH = int2(floor(halfCoord));
+			float2 fracH = frac(halfCoord);
+			[unroll]
+			for (int dy = 0; dy <= 1; ++dy) {
+				[unroll]
+				for (int dx = 0; dx <= 1; ++dx) {
+					int2 hp = clamp(baseH + int2(dx, dy), int2(0, 0), maxH);
+					float2 huv = (float2(hp) + 0.5f) * halfSizeInv.zw;
+					float hz = g_linDepth.SampleLevel(g_smpPoint, huv, 1);
+					float bw = (dx == 0 ? (1.0f - fracH.x) : fracH.x) * (dy == 0 ? (1.0f - fracH.y) : fracH.y);
+					float dw = exp(-abs(hz - centerZ) * invSigma);
+					int2 fullSample = clamp(hp * 2, int2(0, 0), int2((int)w - 1, (int)h - 1));
+					uint sTag = ((uint)(g_matMask.Load(int3(fullSample, 0)).a * 255.0f + 0.5f)) >> 5u;
+					float mw = (sTag == centerTag) ? 1.0f : 0.08f;
+					float wt = bw * dw * mw + 1e-4f;
+					ssrSum += g_tex1.Load(int3(hp, 0)) * wt;
+					wSum   += wt;
+				}
 			}
 		}
 		float4 ssr = ssrSum / max(wSum, 1e-4f);
