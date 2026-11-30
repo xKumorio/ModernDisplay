@@ -229,21 +229,23 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 	return result;
 }
 
-// Smooth 3D world-space projected Contact Shadows (smoothstep thickness -> zero 1x sparkle!)
-float EvalContactShadow(float3 posW, float viewZ, float3 lightDirW, float2 pix)
+// Smooth 3D world-space projected Contact Shadows (normal-offset + spatial IGN -> zero grazing wall bands!)
+float EvalContactShadow(float3 posW, float3 normW, float viewZ, float3 lightDirW, float2 pix)
 {
 	float result = 1.0f;
 	[branch]
 	if (shadowParams.w > 0.5f && viewZ <= 32.0f && viewZ >= 0.8f) {
-		float jitter = (lightMeta.z > 0.5f) ? IGN(pix + float2(19.0f, 37.0f) * frac(depthTime.w * 0.13f)) : 0.5f;
+		float2 ignCoord = (lightMeta.z > 0.5f) ? (pix + float2(19.0f, 37.0f) * frac(depthTime.w * 0.13f)) : pix;
+		float jitter = IGN(ignCoord);
 		float rayLen = lerp(0.36f, 0.68f, saturate(viewZ / 32.0f));
 		float thickness = clamp(0.12f + viewZ * 0.007f, 0.12f, 0.40f);
+		float3 startW = posW + normW * (0.032f + viewZ * 0.0012f);
 
 		float occ = 0.0f;
 		[loop]
 		for (int i = 1; i <= 6; ++i) {
 			float fracT = ((float)i - 0.5f + (jitter - 0.5f) * 0.35f) / 6.0f;
-			float3 sampleW = posW + lightDirW * (rayLen * fracT);
+			float3 sampleW = startW + lightDirW * (rayLen * fracT);
 			float4 clipP = mul(float4(sampleW, 1.0f), mViewProj);
 			if (clipP.w > 0.05f) {
 				float2 suv = float2((clipP.x / clipP.w) * 0.5f + 0.5f, 0.5f - (clipP.y / clipP.w) * 0.5f);
@@ -251,7 +253,7 @@ float EvalContactShadow(float3 posW, float viewZ, float3 lightDirW, float2 pix)
 					float rayZ = LinearizeHwDepth(clipP.z / clipP.w);
 					float sceneZ = g_linDepth.SampleLevel(g_smpPoint, suv, 0);
 					float dz = rayZ - sceneZ;
-					float hitW = smoothstep(0.03f, 0.08f, dz) * (1.0f - smoothstep(thickness * 0.65f, thickness, dz));
+					float hitW = smoothstep(0.045f, 0.10f, dz) * (1.0f - smoothstep(thickness * 0.65f, thickness, dz));
 					occ = max(occ, hitW * (1.0f - (float)i / 7.5f));
 				}
 			}
@@ -483,8 +485,8 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	[branch]
 	if (camPosW.w < 0.5f && shadowParams.x > 0.5f && matTag != 3u) {
 		csmVis = EvalCsmShadow(posW, N, viewZ, ndotlGeom, float2(pix), matTag);
-		if (shadowParams.w > 0.5f && matTag == 0u) {
-			csmVis = min(csmVis, EvalContactShadow(posW, viewZ, sunDirW.xyz, float2(pix)));
+		if (shadowParams.w > 0.5f && matTag == 0u && ndotlGeom > 0.14f) {
+			csmVis = min(csmVis, EvalContactShadow(posW, N, viewZ, sunDirW.xyz, float2(pix)));
 		}
 		// Subtle drifting California cumulus cloud shadows across sunny daytime roads & facades
 		if (cloudLower.w > 0.5f && lightMeta.w < 0.55f && weatherParams.x < 0.45f && sunDirW.z > 0.14f) {

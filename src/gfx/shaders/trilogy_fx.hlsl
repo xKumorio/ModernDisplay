@@ -164,8 +164,8 @@ float EvalGgxSpec(float3 N, float3 V, float3 L, float rough)
 float3 EvalWorldMicroRelief(int2 pix, float3 posW, float3 N, float3 V, float viewZ, float3 rawSrgb, out float outRoughDelta)
 {
 	outRoughDelta = 0.0f;
-	float distFade = 1.0f - smoothstep(10.0f, 30.0f, viewZ);
-	float angleFade = smoothstep(0.18f, 0.55f, saturate(dot(N, V)));
+	float distFade = 1.0f - smoothstep(8.0f, 24.0f, viewZ);
+	float angleFade = smoothstep(0.28f, 0.65f, saturate(dot(N, V)));
 	float maxC = max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b));
 	float minC = min(rawSrgb.r, min(rawSrgb.g, rawSrgb.b));
 	float sat = (maxC > 1e-4f) ? ((maxC - minC) / maxC) : 0.0f;
@@ -212,7 +212,7 @@ float3 EvalWorldMicroRelief(int2 pix, float3 posW, float3 N, float3 V, float vie
 	tX *= rsqrt(lx2);
 	tY *= rsqrt(ly2);
 
-	float strength = 1.65f * weight;
+	float strength = 0.55f * weight;
 	return normalize(N - tX * (gx * strength) - tY * (gy * strength));
 }
 
