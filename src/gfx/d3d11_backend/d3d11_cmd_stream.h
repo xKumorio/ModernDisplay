@@ -1008,6 +1008,9 @@ private:
 	bool m_dirtyCustomPsB = true;
 	bool m_dirtyVsMeta    = true;
 	bool m_dirtyPsMeta    = true;
+	bool m_dirtyInvVP     = true;
+	bool m_hasCachedInvVP = false;
+	float m_cachedInvVP[16] = {};
 
 	CbSlice  m_curFfpFrameSlice;
 	CbSlice  m_curFfpDrawSlice;

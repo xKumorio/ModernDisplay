@@ -28,7 +28,7 @@ struct CachedEntry {
 std::unordered_map<uint64_t, CachedEntry> g_shaderCache;
 
 constexpr uint32_t kDiskCacheMagic   = 0x4353444Du; // 'MDSC'
-constexpr uint32_t kDiskCacheVersion = 1u;
+constexpr uint32_t kDiskCacheVersion = 2u;
 
 struct DiskCacheHeader {
 	uint32_t magic;
@@ -796,7 +796,7 @@ bool GenerateHlslFromD3D9(const std::vector<ParsedInst> &insts, TranspileState &
 	h += "cbuffer D3D9ConstsB : register(b2) { uint4 cb[4]; };\n";
 
 	if (!st.isPS) {
-		h += "cbuffer D3D9VsMeta : register(b12) { uint4 vsMeta; float4 vsFogParams; float4 vsHalfPixel; };\n\n";
+		h += "cbuffer D3D9VsMeta : register(b12) { uint4 vsMeta; float4 vsFogParams; float4 vsHalfPixel; row_major float4x4 vsInvViewProj; };\n\n";
 		h += "struct VsIn {\n";
 		for (uint8_t r = 0; r < 16; ++r) {
 			if (!st.vInputSeen[r]) continue;
@@ -1237,6 +1237,28 @@ bool GenerateHlslFromD3D9(const std::vector<ParsedInst> &insts, TranspileState &
 		if (st.majorVer < 3) {
 			h += "    o.col0 = saturate(o.col0);\n"
 			     "    o.col1 = saturate(o.col1);\n";
+		}
+		// RenderWare D3D9 skinning VS (d3d9vertexshader.c) leaves the normalized local-space skinned normal in r5.xyz.
+		// Recover World = transpose(c[0..3]) * vsInvViewProj and export true smooth per-vertex world normal in o.tex7!
+		bool hasSkinNormal = false;
+		{
+			bool hasPos = false, hasIdx = false, hasNorm = false;
+			for (const auto &decl : metaOut.vsInputs) {
+				if (decl.usage == D3DDECLUSAGE_POSITION && decl.vReg == 0) hasPos = true;
+				if (decl.usage == D3DDECLUSAGE_BLENDINDICES && decl.vReg == 2) hasIdx = true;
+				if (decl.usage == D3DDECLUSAGE_NORMAL && decl.vReg == 3) hasNorm = true;
+			}
+			hasSkinNormal = (hasPos && hasIdx && hasNorm);
+		}
+		if (hasSkinNormal) {
+			h += "    if (vsMeta.w != 0u) {\n"
+			     "        float3 _wRow0 = mul(float4(c[0].x, c[1].x, c[2].x, c[3].x), vsInvViewProj).xyz;\n"
+			     "        float3 _wRow1 = mul(float4(c[0].y, c[1].y, c[2].y, c[3].y), vsInvViewProj).xyz;\n"
+			     "        float3 _wRow2 = mul(float4(c[0].z, c[1].z, c[2].z, c[3].z), vsInvViewProj).xyz;\n"
+			     "        float3 _nw = r5.x * _wRow0 + r5.y * _wRow1 + r5.z * _wRow2;\n"
+			     "        float _nl2 = dot(_nw, _nw);\n"
+			     "        if (_nl2 > 1e-8f) o.tex7 = float4(_nw * rsqrt(_nl2), 1.0f);\n"
+			     "    }\n";
 		}
 		h += "    o.pos.xy += vsHalfPixel.xy * o.pos.w;\n";
 		h += "    return o;\n}\n";

@@ -29,6 +29,8 @@
 
 namespace d11 {
 
+static bool Invert4x4DoubleCsm(const double in[16], double out[16]);
+
 namespace {
 
 template <typename T>
@@ -105,6 +107,7 @@ struct VsMetaCBData {
 	uint32_t vsMeta[4];
 	float    vsFogParams[4];
 	float    vsHalfPixel[4];
+	float    vsInvViewProj[16];
 };
 
 struct PsMetaCBData {
@@ -1002,7 +1005,7 @@ void D3D11Executor::ResetContextCache()
 	m_dirtyFfpFrame = m_dirtyFfpDraw = m_dirtyFfpTex = m_dirtyFfpPs = true;
 	m_dirtyCustomVsF = m_dirtyCustomPsF = true;
 	m_dirtyCustomVsI = m_dirtyCustomVsB = m_dirtyCustomPsI = m_dirtyCustomPsB = true;
-	m_dirtyVsMeta = m_dirtyPsMeta = true;
+	m_dirtyVsMeta = m_dirtyPsMeta = m_dirtyInvVP = true;
 }
 
 bool D3D11Executor::GrowRingVB(UINT needBytes)
@@ -1083,7 +1086,7 @@ void D3D11Executor::BeginChunk()
 	m_dirtyFfpFrame = m_dirtyFfpDraw = m_dirtyFfpTex = m_dirtyFfpPs = true;
 	m_dirtyCustomVsF = m_dirtyCustomPsF = true;
 	m_dirtyCustomVsI = m_dirtyCustomVsB = m_dirtyCustomPsI = m_dirtyCustomPsB = true;
-	m_dirtyVsMeta = m_dirtyPsMeta = true;
+	m_dirtyVsMeta = m_dirtyPsMeta = m_dirtyInvVP = true;
 }
 
 D3D11Executor::CbSlice D3D11Executor::AllocCbSlice(const void *data, uint32_t dataBytes)
@@ -1868,7 +1871,17 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 	uint32_t f = alphaFunc | (boundMask << 16);
 	if (!m_sawSnapshot) {
 		// In GTA:SA, custom VS + FFP PS is exclusively skinned meshes (peds/actors, even when drawn inside CVehicle::Render).
-		const uint8_t effTag = (m_vs != nullptr) ? 2u : m_matTag;
+		// Inside CVehicle::Render (m_matTag == 1), CustomCarEnvMapPipeline sets SPECULARENABLE or Stage 1 EnvMap ONLY on
+		// glossy body paint/chrome/glass — leaving rubber tires, wheel wells & matte grilles as tag 0 (matte)!
+		uint8_t effTag = m_matTag;
+		if (m_vs != nullptr) {
+			effTag = 2u;
+		} else if (m_matTag == 1u) {
+			const bool isGlossyCar = (m_rs[D3DRS_SPECULARENABLE] != 0) ||
+			                         (m_tss[1][D3DTSS_COLOROP] > D3DTOP_DISABLE) ||
+			                         (m_rs[D3DRS_LIGHTING] != 0 && m_mat.Power > 1.0f);
+			if (!isGlossyCar) effTag = 0u;
+		}
 		f |= (1u << 23) | ((uint32_t)(effTag & 0xFu) << 24);
 	}
 	if (m_rs[D3DRS_SPECULARENABLE]) f |= (1u << 8);
@@ -1927,12 +1940,23 @@ void D3D11Executor::EnsureCustomVsCbSlices()
 	}
 	if (m_dirtyVsMeta || !m_curVsMetaSlice.Valid()) {
 		m_dirtyVsMeta = false;
+		if (m_dirtyInvVP) {
+			m_dirtyInvVP = false;
+			float vpF[16];
+			MatMul4x4_DoubleToFloat(m_matView, m_matProj, vpF);
+			double vpD[16], invD[16];
+			for (int k = 0; k < 16; ++k) vpD[k] = (double)vpF[k];
+			m_hasCachedInvVP = Invert4x4DoubleCsm(vpD, invD);
+			if (m_hasCachedInvVP) {
+				for (int k = 0; k < 16; ++k) m_cachedInvVP[k] = (float)invD[k];
+			}
+		}
 		VsMetaCBData cb = {};
 		cb.vsMeta[0] = (m_vdecl && m_vs) ? m_vdecl->ComputeUbyte4Mask(m_vs->Compiled().vsInputs) : 0u;
 		cb.vsMeta[1] = (m_vdecl && m_vs) ? m_vdecl->ComputeShortMask(m_vs->Compiled().vsInputs) : 0u;
 		DWORD fogMode = m_rs[D3DRS_FOGTABLEMODE] ? m_rs[D3DRS_FOGTABLEMODE] : m_rs[D3DRS_FOGVERTEXMODE];
 		cb.vsMeta[2] = m_rs[D3DRS_FOGENABLE] ? (fogMode & 3u) : 0u;
-		cb.vsMeta[3] = 0u;
+		cb.vsMeta[3] = (!m_sawSnapshot && m_hasCachedInvVP) ? 1u : 0u;
 		float fStart = DwordToFloat(m_rs[D3DRS_FOGSTART]);
 		float fEnd   = DwordToFloat(m_rs[D3DRS_FOGEND]);
 		cb.vsFogParams[0] = fStart;
@@ -1944,6 +1968,9 @@ void D3D11Executor::EnsureCustomVsCbSlices()
 		if (ShouldApplyJitter()) {
 			cb.vsHalfPixel[0] += m_execJitterNdcX;
 			cb.vsHalfPixel[1] += m_execJitterNdcY;
+		}
+		if (m_hasCachedInvVP) {
+			memcpy(cb.vsInvViewProj, m_cachedInvVP, sizeof(cb.vsInvViewProj));
 		}
 		m_curVsMetaSlice = AllocCbSliceDedup(&cb, sizeof(cb));
 	}
@@ -4505,10 +4532,14 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				memcpy(m_matView, p.m, 64);
 				m_dirtyFfpFrame = true;
 				m_dirtyFfpDraw = true;
+				m_dirtyVsMeta = true;
+				m_dirtyInvVP = true;
 			} else if (p.slot == 1) {
 				memcpy(m_matProj, p.m, 64);
 				m_dirtyFfpFrame = true;
 				m_dirtyFfpDraw = true;
+				m_dirtyVsMeta = true;
+				m_dirtyInvVP = true;
 			} else if (p.slot >= 2 && p.slot <= 5) {
 				memcpy(m_matTex[p.slot - 2], p.m, 64);
 				m_dirtyFfpTex = true;
@@ -4519,10 +4550,13 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 			}
 			break;
 		}
-		case CmdOp::SetMaterial:
+		case CmdOp::SetMaterial: {
+			const bool oldGloss = (m_mat.Power > 1.0f);
 			m_mat = reinterpret_cast<const PaySetMaterial *>(body)->mat;
 			m_dirtyFfpDraw = true;
+			if (m_matTag == 1u && (m_mat.Power > 1.0f) != oldGloss) m_dirtyFfpPs = true;
 			break;
+		}
 		case CmdOp::SetLight: {
 			const auto &p = *reinterpret_cast<const PaySetLight *>(body);
 			if (p.idx < 32) {

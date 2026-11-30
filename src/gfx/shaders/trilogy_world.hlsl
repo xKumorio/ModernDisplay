@@ -477,29 +477,37 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	// 5-7) Material-specific PBR (weighted by exact 4x MSAA tagCov -> ZERO 1x jagged car/ped outlines!)
 	[branch]
 	if (matTag == 1u) {
+		// Pixel-exact glossy car paint / chrome / glass (CustomCarEnvMapPipeline; rubber tires are tag 0 matte!)
 		if (featureFlags2.x > 0.5f) {
-			float glossMask = saturate(smoothstep(0.006f, 0.035f, origLuma) * 0.85f + smoothstep(0.32f, 0.72f, N.z) * 0.90f) * tagCov;
-			float fresCoat = (0.04f + 0.22f * pow(1.0f - ndotv, 4.5f)) * glossMask;
+			float glossMask = tagCov;
+			float fresCoat = (0.045f + 0.28f * pow(1.0f - ndotv, 4.2f)) * glossMask;
 			float3 reflDir = reflect(-V, N);
-			float3 skyEnv = lerp(lerp(skyLower.rgb, skyUpper.rgb, saturate(reflDir.z * 1.4f + 0.1f)), skyReflCol.rgb, 0.45f);
+			float3 skyEnv = lerp(lerp(skyLower.rgb, skyUpper.rgb, saturate(reflDir.z * 1.45f + 0.12f)), skyReflCol.rgb, 0.45f);
 			float envL = Luma(skyEnv);
-			skyEnv = lerp(float3(envL, envL, envL), skyEnv, 0.62f);
-			float extScale = (camPosW.w < 0.5f) ? 1.0f : 0.22f;
-			lit += skyEnv * (fresCoat * 0.58f * extScale);
+			skyEnv = lerp(float3(envL, envL, envL), skyEnv, 0.65f);
+			float extScale = (camPosW.w < 0.5f) ? 1.0f : 0.25f;
+			lit += skyEnv * (fresCoat * 0.68f * extScale);
 			if (camPosW.w < 0.5f) {
-				float carRough = clamp(0.24f + saturate(viewZ * 0.0045f) * 0.28f, 0.24f, 0.60f);
-				float carSpec = EvalGgxSpec(N, V, sunDirW.xyz, carRough) * csmVis * glossMask * rainDamp;
-				lit += sunColor.rgb * min(carSpec * lerp(0.82f, 0.28f, lightMeta.w), 1.65f);
+				// Dual-lobe UE4 ClearCoat: sharp lacquer peak + broad metallic body sheen (Tokuyoshi distance-clamped!)
+				float coatRough = clamp(0.18f + saturate(viewZ * 0.0040f) * 0.26f, 0.18f, 0.52f);
+				float baseRough = clamp(0.42f + saturate(viewZ * 0.0035f) * 0.22f, 0.42f, 0.70f);
+				float carSpec = (EvalGgxSpec(N, V, sunDirW.xyz, coatRough) * 0.78f +
+				                 EvalGgxSpec(N, V, sunDirW.xyz, baseRough) * 0.32f) * csmVis * glossMask * rainDamp;
+				lit += sunColor.rgb * min(carSpec * lerp(0.95f, 0.34f, lightMeta.w), 1.85f);
 			}
 		}
 	} else if (matTag == 2u) {
+		// Native UE4-style character shading powered by TRUE per-vertex skinned world-space normals!
 		if (featureFlags2.z > 0.5f && camPosW.w < 0.5f) {
-			float skinMask = smoothstep(0.08f, 0.28f, rawSrgb.r - rawSrgb.b) * smoothstep(0.04f, 0.65f, origLuma) * tagCov;
-			float wrapNdotL = saturate((dot(N, sunDirW.xyz) + 0.35f) / 1.35f);
+			float skinMask = smoothstep(0.07f, 0.26f, rawSrgb.r - rawSrgb.b) * smoothstep(0.03f, 0.65f, origLuma) * tagCov;
+			float wrapNdotL = saturate((dot(N, sunDirW.xyz) + 0.40f) / 1.40f);
 			float sssBand = saturate(wrapNdotL - ndotl) * csmVis * rainDamp * skinMask;
-			lit += colorLin * float3(0.38f, 0.15f, 0.08f) * (sssBand * 0.26f * (1.0f - lightMeta.w * 0.7f));
-			float peach = pow(1.0f - ndotv, 3.2f) * (0.25f + 0.75f * wrapNdotL) * tagCov;
-			lit += skylightCol.rgb * colorLin * (peach * 0.07f);
+			lit += colorLin * float3(0.42f, 0.16f, 0.08f) * (sssBand * 0.34f * (1.0f - lightMeta.w * 0.65f));
+			// Soft sculpted UE4 Fresnel cloth/skin rim (zero noise thanks to true smooth vertex normals!)
+			float rimStrength = (encLen2 > 0.15f) ? 0.13f : 0.06f;
+			float peach = pow(1.0f - ndotv, 3.5f) * (0.30f + 0.70f * wrapNdotL) * tagCov;
+			float3 rimCol = lerp(skylightCol.rgb, sunColor.rgb, saturate(ndotl * csmVis * rainDamp * 0.45f));
+			lit += rimCol * colorLin * (peach * rimStrength);
 		}
 	} else if (matTag == 0u) {
 		if (featureFlags2.z > 0.5f && camPosW.w < 0.5f && lightMeta.w < 0.65f) {
