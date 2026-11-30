@@ -41,14 +41,14 @@ float LinearizeHwDepth(float hwDepth)
 	return clamp(-projInfo.y / denom, projInfo.z, projInfo.w);
 }
 
-float3 ReconstructWorldPos(float2 uv, float hwDepth)
+float3 ReconstructRelWorldPos(float2 uv, float hwDepth)
 {
 	float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
 	float4 wp = mul(float4(ndc, hwDepth, 1.0f), mInvViewProj);
 	return wp.xyz / max(abs(wp.w), 1e-6f);
 }
 
-float3 ReconstructNormalFromDepthUv(float2 uv, float3 posW)
+float3 ReconstructNormalFromDepthUv(float2 uv, float3 relPosW)
 {
 	float2 dxUv = float2(fullSizeInv.z, 0.0f);
 	float2 dyUv = float2(0.0f, fullSizeInv.w);
@@ -58,18 +58,18 @@ float3 ReconstructNormalFromDepthUv(float2 uv, float3 posW)
 	float dU = g_linDepth.SampleLevel(g_smpPoint, saturate(uv - dyUv), 0);
 	float dD = g_linDepth.SampleLevel(g_smpPoint, saturate(uv + dyUv), 0);
 
-	float3 posL = ReconstructWorldPos(saturate(uv - dxUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv - dxUv), 0));
-	float3 posR = ReconstructWorldPos(saturate(uv + dxUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv + dxUv), 0));
-	float3 posU = ReconstructWorldPos(saturate(uv - dyUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv - dyUv), 0));
-	float3 posD = ReconstructWorldPos(saturate(uv + dyUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv + dyUv), 0));
+	float3 posL = ReconstructRelWorldPos(saturate(uv - dxUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv - dxUv), 0));
+	float3 posR = ReconstructRelWorldPos(saturate(uv + dxUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv + dxUv), 0));
+	float3 posU = ReconstructRelWorldPos(saturate(uv - dyUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv - dyUv), 0));
+	float3 posD = ReconstructRelWorldPos(saturate(uv + dyUv), g_hwDepth.SampleLevel(g_smpPoint, saturate(uv + dyUv), 0));
 
-	float3 dX = (abs(dR - dC) < abs(dC - dL)) ? (posR - posW) : (posW - posL);
-	float3 dY = (abs(dD - dC) < abs(dC - dU)) ? (posD - posW) : (posW - posU);
+	float3 dX = (abs(dR - dC) < abs(dC - dL)) ? (posR - relPosW) : (relPosW - posL);
+	float3 dY = (abs(dD - dC) < abs(dC - dU)) ? (posD - relPosW) : (relPosW - posU);
 	float3 n = cross(dY, dX);
 	float nl = dot(n, n);
 	if (nl < 1e-10f) return float3(0.0f, 0.0f, 1.0f);
 	n *= rsqrt(nl);
-	if (dot(n, camPosW.xyz - posW) < 0.0f) n = -n;
+	if (dot(n, -relPosW) < 0.0f) n = -n;
 	return n;
 }
 
@@ -96,12 +96,13 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 		return;
 	}
 
-	float3 posW = ReconstructWorldPos(uv, hwD);
+	float3 relPosW = ReconstructRelWorldPos(uv, hwD);
+	float3 posW    = camPosW.xyz + relPosW;
 	float4 matEnc = g_matMask.SampleLevel(g_smpPoint, uv, 0);
 	float3 encN = matEnc.rgb * 2.0f - 1.0f;
-	float3 geomN = ReconstructNormalFromDepthUv(uv, posW);
+	float3 geomN = ReconstructNormalFromDepthUv(uv, relPosW);
 	float3 N = (dot(encN, encN) > 0.15f) ? normalize(encN) : geomN;
-	float3 V = normalize(camPosW.xyz - posW);
+	float3 V = normalize(-relPosW);
 	if (dot(N, V) < -0.25f) N = geomN;
 
 	// Subtle animated raindrop wobble on close wet puddles so SSR reflections visibly ripple!
@@ -291,52 +292,53 @@ float SsrCloudFbm(float2 p)
 	return v;
 }
 
-// High-Contrast Automotive Studio/City Reflection Capture (UE4 RT_DynamicReflectionCube equivalent):
-// Reflected drifting clouds + bright California horizon ribbon + crisp urban skyline + warm street bounce!
+// Physically Grounded City/Sky Reflection Capture (matched strictly to live sky luminance & night/weather!):
+// ZERO hardcoded white clouds or bright blue chrome reflections at night or in dark custom weathers!
 float3 EvalCityEnvCapture(float3 R)
 {
 	float rz = R.z;
 	float elev = saturate(rz);
 	float dryF = 1.0f - saturate(sunDirRain.w * 0.85f);
-	float nightCity = saturate(skyUpper.w * 0.78f + skyLower.w * 0.62f);
-	float dayF = 1.0f - nightCity * 0.82f;
+	float nightCity = saturate(skyUpper.w * 0.85f + skyLower.w * 0.55f);
+	float skyLuma = dot(skyUpper.rgb + skyLower.rgb, float3(0.2126f, 0.7152f, 0.0722f)) * 0.5f;
+	// Scale all studio/cloud/horizon accents strictly by ACTUAL sky luminance so dark nights stay dark & sleek!
+	float dayF = saturate(skyLuma * 2.8f) * (1.0f - nightCity * 0.88f);
 
-	float3 skyDome = lerp(skyLower.rgb * 1.18f, skyUpper.rgb, pow(elev, 0.68f));
-	skyDome = lerp(skyDome, skyReflCol.rgb, 0.28f);
+	float3 skyDome = lerp(skyLower.rgb, skyUpper.rgb, pow(elev, 0.72f));
+	skyDome = lerp(skyDome, skyReflCol.rgb, 0.25f);
 
-	// Reflected cumulus clouds drifting across hoods, roofs & windshields!
-	if (rz > 0.015f) {
+	// Reflected cumulus clouds strictly proportional to live daytime sky brightness
+	if (rz > 0.015f && dayF > 0.04f) {
 		float t = ssrParams.w * 0.0045f;
 		float2 domeUv = R.xy / (rz + 0.20f);
 		float cn = SsrCloudFbm(domeUv * 1.15f + float2(t, t * 0.38f));
-		float cloudCov = smoothstep(0.45f, 0.78f, cn) * smoothstep(0.015f, 0.16f, rz) * (0.45f + 0.55f * dryF);
-		float3 cloudCol = lerp(skyLower.rgb * 1.35f + float3(0.18f, 0.19f, 0.21f), float3(0.95f, 0.94f, 0.92f), 0.55f) * dayF +
-		                  skyUpper.rgb * 0.45f;
-		skyDome = lerp(skyDome, cloudCol, cloudCov * 0.76f);
+		float cloudCov = smoothstep(0.48f, 0.80f, cn) * smoothstep(0.015f, 0.16f, rz) * (0.45f + 0.55f * dryF) * dayF;
+		float3 cloudCol = lerp(skyLower.rgb * 1.25f, float3(0.86f, 0.85f, 0.82f) * max(skyLuma * 2.2f, 0.18f), 0.45f);
+		skyDome = lerp(skyDome, cloudCol, cloudCov * 0.58f);
 	}
 
-	// Crisp sun reflection disc + bright atmospheric aureole in clear skies
+	// Crisp sun reflection disc ONLY when sunlit and daytime
 	float rDotS = saturate(dot(R, sunDirRain.xyz));
-	float sunLobe = (pow(rDotS, 42.0f) * 1.35f + pow(rDotS, 8.0f) * 0.32f) * smoothstep(-0.02f, 0.12f, rz) * dryF;
-	skyDome += lerp(skyLower.rgb, float3(1.0f, 0.92f, 0.80f), 0.72f) * (sunLobe * lerp(0.55f, 0.14f, skyUpper.w));
+	float sunLobe = (pow(rDotS, 48.0f) * 1.15f + pow(rDotS, 10.0f) * 0.22f) * smoothstep(-0.02f, 0.12f, rz) * dryF * dayF;
+	skyDome += lerp(skyLower.rgb, float3(1.0f, 0.92f, 0.80f), 0.65f) * (sunLobe * 0.45f);
 
-	// Luminous bright horizon scatter ribbon right above the urban skyline (classic glossy car highlight line!)
-	float horizRibbon = exp(-pow((rz - 0.055f) * 15.0f, 2.0f)) * dayF;
-	skyDome += lerp(skyLower.rgb, float3(0.95f, 0.92f, 0.86f), 0.35f) * (horizRibbon * 0.48f);
+	// Subtle horizon scatter ribbon scaled strictly by live sky brightness (ZERO white band at night!)
+	float horizRibbon = exp(-pow((rz - 0.050f) * 16.0f, 2.0f)) * dayF;
+	skyDome += lerp(skyLower.rgb, float3(0.92f, 0.89f, 0.84f) * skyLuma * 1.6f, 0.30f) * (horizRibbon * 0.26f);
 
-	// High-contrast urban skyline horizon silhouette (wraps crisply across curved fenders & doors!)
+	// High-contrast urban skyline horizon silhouette (wraps cleanly across curved fenders & doors!)
 	float az = atan2(R.y, R.x);
 	float bldgHeight = 0.032f + 0.044f * saturate(0.5f + 0.5f * sin(az * 7.0f + 0.8f) * cos(az * 13.0f - 0.4f));
 	float skylineMask = smoothstep(-0.022f, 0.008f, rz) * (1.0f - smoothstep(bldgHeight * 0.50f, bldgHeight + 0.025f, rz));
-	float3 daySilhouette = lerp(skyLower.rgb * 0.26f, float3(0.055f, 0.060f, 0.070f), 0.65f);
+	float3 daySilhouette = lerp(skyLower.rgb * 0.24f, float3(0.040f, 0.044f, 0.052f), 0.65f) * (0.25f + 0.75f * dayF);
 	float winSparkle = 0.45f + 0.55f * sin(az * 37.0f) * sin(az * 19.0f + 1.7f);
-	float3 nightCityCol = float3(0.68f, 0.42f, 0.20f) * (0.40f + 0.60f * winSparkle) * (0.45f + 0.55f * nightCity);
+	float3 nightCityCol = float3(0.32f, 0.20f, 0.09f) * (0.35f + 0.65f * winSparkle) * (0.30f + 0.70f * nightCity);
 	float3 horizonCol = lerp(daySilhouette, nightCityCol, nightCity);
-	skyDome = lerp(skyDome, horizonCol, skylineMask * 0.76f);
+	skyDome = lerp(skyDome, horizonCol, skylineMask * 0.78f);
 
-	// Lower hemisphere sunlit street/curb bounce (brighter near horizon, darker straight underneath!)
-	float3 groundNear = float3(0.165f, 0.152f, 0.135f) * dayF + float3(0.022f, 0.024f, 0.030f);
-	float3 groundDeep = float3(0.032f, 0.033f, 0.038f) * dayF + float3(0.008f, 0.009f, 0.012f);
+	// Lower hemisphere street/curb bounce scaled strictly by live sky brightness
+	float3 groundNear = float3(0.115f, 0.108f, 0.096f) * dayF + float3(0.010f, 0.011f, 0.014f);
+	float3 groundDeep = float3(0.022f, 0.023f, 0.026f) * dayF + float3(0.004f, 0.005f, 0.007f);
 	float3 groundCol = lerp(groundNear, groundDeep, saturate(-rz * 2.4f));
 	return lerp(groundCol, skyDome, smoothstep(-0.045f, 0.030f, rz));
 }
@@ -389,10 +391,10 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		if (ssrParams.y < 0.5f) {
 			if (conf < 0.99f) {
 				float hwD = g_hwDepth.Load(int3(dtid.xy, 0));
-				float3 posW = ReconstructWorldPos(uv, hwD);
+				float3 relPosW = ReconstructRelWorldPos(uv, hwD);
 				float3 encN = centerMat.rgb * 2.0f - 1.0f;
-				float3 N = (dot(encN, encN) > 0.15f) ? normalize(encN) : ReconstructNormalFromDepthUv(uv, posW);
-				float3 V = normalize(camPosW.xyz - posW);
+				float3 N = (dot(encN, encN) > 0.15f) ? normalize(encN) : ReconstructNormalFromDepthUv(uv, relPosW);
+				float3 V = normalize(-relPosW);
 				if (dot(N, V) < -0.25f) N = -N;
 				envCol = EvalCityEnvCapture(reflect(-V, N));
 			} else {
@@ -402,9 +404,9 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		float3 hitCol = (conf > 0.005f) ? (ssr.rgb / conf) : envCol;
 		float3 finalRefl = lerp(envCol, hitCol, conf);
 		if (centerTag == 1u) {
-			// Physical Automotive ClearCoat layer: deep obsidian/vibrant base paint + crisp glossy reflections!
-			float coatAmt = saturate(mask * lerp(0.68f, 0.95f, conf));
-			hdr.rgb = hdr.rgb * (1.0f - coatAmt * 0.50f) + finalRefl * coatAmt;
+			// True energy-conserving automotive ClearCoat layer: deep saturated paint + crisp glossy reflections!
+			float coatAmt = saturate(mask * lerp(0.55f, 0.85f, conf));
+			hdr.rgb = lerp(hdr.rgb, finalRefl, coatAmt);
 		} else {
 			float blend = saturate(mask * lerp(0.32f, 0.88f, conf));
 			hdr.rgb = lerp(hdr.rgb, finalRefl, blend);

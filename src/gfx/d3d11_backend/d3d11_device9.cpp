@@ -4572,6 +4572,46 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 				out.viewProj[r * 4 + c] = (float)s;
 			}
 		out.hasViewProj = true;
+
+		// Build exact camera-relative inv(V_rot * P) in double precision (V_rot has zero translation!).
+		// Eliminates 11-bit float32 catastrophic cancellation in ReconstructWorldPos at large GTA:SA world coordinates
+		// (e.g. Las Colinas x=2473, Casino x=2000), which caused diagonal stripes on every sloped wall/stairs/ramp!
+		double vRot[16] = {
+			(double)v[0], (double)v[1], (double)v[2], 0.0,
+			(double)v[4], (double)v[5], (double)v[6], 0.0,
+			(double)v[8], (double)v[9], (double)v[10], 0.0,
+			0.0,          0.0,          0.0,           1.0
+		};
+		double vpRel[16];
+		for (int r = 0; r < 4; ++r)
+			for (int c = 0; c < 4; ++c) {
+				double s = 0.0;
+				for (int k = 0; k < 4; ++k) s += vRot[r * 4 + k] * (double)p[k * 4 + c];
+				vpRel[r * 4 + c] = s;
+			}
+		double inv[16];
+		inv[0]  =  vpRel[5]*vpRel[10]*vpRel[15] - vpRel[5]*vpRel[11]*vpRel[14] - vpRel[9]*vpRel[6]*vpRel[15] + vpRel[9]*vpRel[7]*vpRel[14] + vpRel[13]*vpRel[6]*vpRel[11] - vpRel[13]*vpRel[7]*vpRel[10];
+		inv[4]  = -vpRel[4]*vpRel[10]*vpRel[15] + vpRel[4]*vpRel[11]*vpRel[14] + vpRel[8]*vpRel[6]*vpRel[15] - vpRel[8]*vpRel[7]*vpRel[14] - vpRel[12]*vpRel[6]*vpRel[11] + vpRel[12]*vpRel[7]*vpRel[10];
+		inv[8]  =  vpRel[4]*vpRel[9]*vpRel[15]  - vpRel[4]*vpRel[11]*vpRel[13] - vpRel[8]*vpRel[5]*vpRel[15] + vpRel[8]*vpRel[7]*vpRel[13] + vpRel[12]*vpRel[5]*vpRel[11] - vpRel[12]*vpRel[7]*vpRel[9];
+		inv[12] = -vpRel[4]*vpRel[9]*vpRel[14]  + vpRel[4]*vpRel[10]*vpRel[13] + vpRel[8]*vpRel[5]*vpRel[14] - vpRel[8]*vpRel[6]*vpRel[13] - vpRel[12]*vpRel[5]*vpRel[10] + vpRel[12]*vpRel[6]*vpRel[9];
+		inv[1]  = -vpRel[1]*vpRel[10]*vpRel[15] + vpRel[1]*vpRel[11]*vpRel[14] + vpRel[9]*vpRel[2]*vpRel[15] - vpRel[9]*vpRel[3]*vpRel[14] - vpRel[13]*vpRel[2]*vpRel[11] + vpRel[13]*vpRel[3]*vpRel[10];
+		inv[5]  =  vpRel[0]*vpRel[10]*vpRel[15] - vpRel[0]*vpRel[11]*vpRel[14] - vpRel[8]*vpRel[2]*vpRel[15] + vpRel[8]*vpRel[3]*vpRel[14] + vpRel[12]*vpRel[2]*vpRel[11] - vpRel[12]*vpRel[3]*vpRel[10];
+		inv[9]  = -vpRel[0]*vpRel[9]*vpRel[15]  + vpRel[0]*vpRel[11]*vpRel[13] + vpRel[8]*vpRel[1]*vpRel[15] - vpRel[8]*vpRel[3]*vpRel[13] - vpRel[12]*vpRel[1]*vpRel[11] + vpRel[12]*vpRel[3]*vpRel[9];
+		inv[13] =  vpRel[0]*vpRel[9]*vpRel[14]  - vpRel[0]*vpRel[10]*vpRel[13] - vpRel[8]*vpRel[1]*vpRel[14] + vpRel[8]*vpRel[2]*vpRel[13] + vpRel[12]*vpRel[1]*vpRel[10] - vpRel[12]*vpRel[2]*vpRel[9];
+		inv[2]  =  vpRel[1]*vpRel[6]*vpRel[15]  - vpRel[1]*vpRel[7]*vpRel[14]  - vpRel[5]*vpRel[2]*vpRel[15] + vpRel[5]*vpRel[3]*vpRel[14] + vpRel[13]*vpRel[2]*vpRel[7]  - vpRel[13]*vpRel[3]*vpRel[6];
+		inv[6]  = -vpRel[0]*vpRel[6]*vpRel[15]  + vpRel[0]*vpRel[7]*vpRel[14]  + vpRel[4]*vpRel[2]*vpRel[15] - vpRel[4]*vpRel[3]*vpRel[14] - vpRel[12]*vpRel[2]*vpRel[7]  + vpRel[12]*vpRel[3]*vpRel[6];
+		inv[10] =  vpRel[0]*vpRel[5]*vpRel[15]  - vpRel[0]*vpRel[7]*vpRel[13]  - vpRel[4]*vpRel[1]*vpRel[15] + vpRel[4]*vpRel[3]*vpRel[13] + vpRel[12]*vpRel[1]*vpRel[7]  - vpRel[12]*vpRel[3]*vpRel[5];
+		inv[14] = -vpRel[0]*vpRel[5]*vpRel[14]  + vpRel[0]*vpRel[6]*vpRel[13]  + vpRel[4]*vpRel[1]*vpRel[14] - vpRel[4]*vpRel[2]*vpRel[13] - vpRel[12]*vpRel[1]*vpRel[6]  + vpRel[12]*vpRel[2]*vpRel[5];
+		inv[3]  = -vpRel[1]*vpRel[6]*vpRel[11]  + vpRel[1]*vpRel[7]*vpRel[10]  + vpRel[5]*vpRel[2]*vpRel[11] - vpRel[5]*vpRel[3]*vpRel[10] - vpRel[9]*vpRel[2]*vpRel[7]   + vpRel[9]*vpRel[3]*vpRel[6];
+		inv[7]  =  vpRel[0]*vpRel[6]*vpRel[11]  - vpRel[0]*vpRel[7]*vpRel[10]  - vpRel[4]*vpRel[2]*vpRel[11] + vpRel[4]*vpRel[3]*vpRel[10] + vpRel[8]*vpRel[2]*vpRel[7]   - vpRel[8]*vpRel[3]*vpRel[6];
+		inv[11] = -vpRel[0]*vpRel[5]*vpRel[11]  + vpRel[0]*vpRel[7]*vpRel[9]   + vpRel[4]*vpRel[1]*vpRel[11] - vpRel[4]*vpRel[3]*vpRel[9]  - vpRel[8]*vpRel[1]*vpRel[7]   + vpRel[8]*vpRel[3]*vpRel[5];
+		inv[15] =  vpRel[0]*vpRel[5]*vpRel[10]  - vpRel[0]*vpRel[6]*vpRel[9]   - vpRel[4]*vpRel[1]*vpRel[10] + vpRel[4]*vpRel[2]*vpRel[9]  + vpRel[8]*vpRel[1]*vpRel[6]   - vpRel[8]*vpRel[2]*vpRel[5];
+		double det = vpRel[0]*inv[0] + vpRel[1]*inv[4] + vpRel[2]*inv[8] + vpRel[3]*inv[12];
+		if (fabs(det) > 1e-12) {
+			double invDet = 1.0 / det;
+			for (int i = 0; i < 16; ++i) out.invViewProjRel[i] = (float)(inv[i] * invDet);
+			out.hasInvViewProjRel = true;
+		}
 	}
 	out.timeSec = (float)((double)GetTickCount64() * 0.001);
 
@@ -4605,9 +4645,21 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 		out.clockHours    = (float)(hr % 24u) + (float)(mn % 60u) / 60.0f;
 		const int oldW    = (int)(*(const int16_t *)0x00C81320);
 		const int newW    = (int)(*(const int16_t *)0x00C8131C);
-		out.oldWeather    = (oldW >= 0 && oldW < 23) ? oldW : 0;
+		out.customWeather = (oldW < 0 || oldW >= 23);
+		out.oldWeather    = (oldW >= 0 && oldW < 23) ? oldW : 15; // Neutral overcast instead of bright blue ExtraSunnyLA
 		out.newWeather    = (newW >= 0 && newW < 23) ? newW : out.oldWeather;
 		out.weatherInterp = safeF01(*(const float *)0x00C8130C);
+		// Live GTA:SA CTimeCycle::m_CurrentColours skyTop (0x00B7C4C4) & skyBot (0x00B7C4CA) for SA-MP custom weathers (>= 23)
+		{
+			const uint16_t *st = reinterpret_cast<const uint16_t *>(0x00B7C4C4u);
+			const uint16_t *sb = reinterpret_cast<const uint16_t *>(0x00B7C4CAu);
+			out.skyTop[0] = safeF01((float)st[0] / 255.0f);
+			out.skyTop[1] = safeF01((float)st[1] / 255.0f);
+			out.skyTop[2] = safeF01((float)st[2] / 255.0f);
+			out.skyBot[0] = safeF01((float)sb[0] / 255.0f);
+			out.skyBot[1] = safeF01((float)sb[1] / 255.0f);
+			out.skyBot[2] = safeF01((float)sb[2] / 255.0f);
+		}
 		out.rain          = safeF01(*(const float *)0x00C81324);
 		out.wetRoads      = safeF01(*(const float *)0x00C81308);
 		out.wind          = safeF01(*(const float *)0x00C812F0); // CWeather::Wind

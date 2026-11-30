@@ -92,16 +92,16 @@ float Fbm3(float2 p)
 	return v / 0.875f;
 }
 
-float3 ReconstructWorldPos(float2 uv, float hwDepth)
+// Camera-relative world offset reconstruction via inv(V_rot * P) (ZERO float32 cancellation at x=2500m!)
+float3 ReconstructRelWorldPos(float2 uv, float hwDepth)
 {
 	float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-	float4 worldP = mul(float4(ndc, hwDepth, 1.0f), mInvViewProj);
-	return worldP.xyz / max(abs(worldP.w), 1e-6f);
+	float4 relP = mul(float4(ndc, hwDepth, 1.0f), mInvViewProj);
+	return relP.xyz / max(abs(relP.w), 1e-6f);
 }
 
-// Smooth depth-weighted plane normal (averages ±1px and ±2px tangents with discontinuity rejection)
-// Eliminates D24_UNORM 1px quantization noise & hard (0,0,1) flips on curved close-up skinned peds!
-float3 ReconstructNormalFromDepth(int2 pix, float3 posW)
+// Smooth depth-weighted plane normal in camera-relative coordinates (ZERO float32 cancellation stripes!)
+float3 ReconstructNormalFromDepth(int2 pix, float3 relPosW)
 {
 	int2 maxP = int2(sizeInv.xy) - 1;
 	float dC = g_linDepth.Load(int3(pix, 0));
@@ -125,22 +125,22 @@ float3 ReconstructNormalFromDepth(int2 pix, float3 posW)
 	float wU2 = exp(-abs(g_linDepth.Load(int3(pU2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
 	float wD2 = exp(-abs(g_linDepth.Load(int3(pD2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
 
-	float3 posL1 = ReconstructWorldPos((float2(pL1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL1, 0)));
-	float3 posR1 = ReconstructWorldPos((float2(pR1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR1, 0)));
-	float3 posU1 = ReconstructWorldPos((float2(pU1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU1, 0)));
-	float3 posD1 = ReconstructWorldPos((float2(pD1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD1, 0)));
-	float3 posL2 = ReconstructWorldPos((float2(pL2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL2, 0)));
-	float3 posR2 = ReconstructWorldPos((float2(pR2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR2, 0)));
-	float3 posU2 = ReconstructWorldPos((float2(pU2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU2, 0)));
-	float3 posD2 = ReconstructWorldPos((float2(pD2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD2, 0)));
+	float3 posL1 = ReconstructRelWorldPos((float2(pL1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL1, 0)));
+	float3 posR1 = ReconstructRelWorldPos((float2(pR1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR1, 0)));
+	float3 posU1 = ReconstructRelWorldPos((float2(pU1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU1, 0)));
+	float3 posD1 = ReconstructRelWorldPos((float2(pD1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD1, 0)));
+	float3 posL2 = ReconstructRelWorldPos((float2(pL2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL2, 0)));
+	float3 posR2 = ReconstructRelWorldPos((float2(pR2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR2, 0)));
+	float3 posU2 = ReconstructRelWorldPos((float2(pU2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU2, 0)));
+	float3 posD2 = ReconstructRelWorldPos((float2(pD2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD2, 0)));
 
-	float3 dX = (posR1 - posW) * wR1 + (posW - posL1) * wL1 + (posR2 - posW) * (wR2 * 0.5f) + (posW - posL2) * (wL2 * 0.5f);
-	float3 dY = (posD1 - posW) * wD1 + (posW - posU1) * wU1 + (posD2 - posW) * (wD2 * 0.5f) + (posW - posU2) * (wU2 * 0.5f);
+	float3 dX = (posR1 - relPosW) * wR1 + (relPosW - posL1) * wL1 + (posR2 - relPosW) * (wR2 * 0.5f) + (relPosW - posL2) * (wL2 * 0.5f);
+	float3 dY = (posD1 - relPosW) * wD1 + (relPosW - posU1) * wU1 + (posD2 - relPosW) * (wD2 * 0.5f) + (relPosW - posU2) * (wU2 * 0.5f);
 	float3 n = cross(dY, dX);
 	float nl = dot(n, n);
-	if (nl < 1e-10f) return normalize(camPosW.xyz - posW);
+	if (nl < 1e-10f) return normalize(-relPosW);
 	n *= rsqrt(nl);
-	if (dot(n, camPosW.xyz - posW) < 0.0f) n = -n;
+	if (dot(n, -relPosW) < 0.0f) n = -n;
 	return n;
 }
 
@@ -333,10 +333,10 @@ float3 EvalWorldMicroRelief(int2 pix, float3 posW, float3 N, float3 V, float vie
 	float lap = lC - 0.25f * (lL + lR + lU + lD);
 	outRoughDelta = clamp(-lap * 1.15f, -0.09f, 0.12f) * weight;
 
-	float3 pRight = ReconstructWorldPos((float2(pR) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR, 0)));
-	float3 pLeft  = ReconstructWorldPos((float2(pL) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL, 0)));
-	float3 pDown  = ReconstructWorldPos((float2(pD) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD, 0)));
-	float3 pUp    = ReconstructWorldPos((float2(pU) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU, 0)));
+	float3 pRight = ReconstructRelWorldPos((float2(pR) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR, 0)));
+	float3 pLeft  = ReconstructRelWorldPos((float2(pL) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL, 0)));
+	float3 pDown  = ReconstructRelWorldPos((float2(pD) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD, 0)));
+	float3 pUp    = ReconstructRelWorldPos((float2(pU) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU, 0)));
 
 	float3 tX = (wR > 0.5f && wL > 0.5f) ? (pRight - pLeft) : ((wR > 0.5f) ? (pRight - posW) : (posW - pLeft));
 	float3 tY = (wD > 0.5f && wU > 0.5f) ? (pDown  - pUp)   : ((wD > 0.5f) ? (pDown  - posW) : (posW - pUp));
@@ -459,8 +459,7 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		return;
 	}
 
-	float3 skyPosW = ReconstructWorldPos(uv, 0.5f);
-	float3 skyRay  = normalize(skyPosW - camPosW.xyz);
+	float3 skyRay = normalize(ReconstructRelWorldPos(uv, 0.5f));
 
 	[branch]
 	if (skyCov >= 0.995f) {
@@ -469,11 +468,11 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		return;
 	}
 
-	float3 posW   = ReconstructWorldPos(uv, hwDepth);
-	float3 camToP = posW - camPosW.xyz;
-	float  distW  = length(camToP);
-	float3 rayDir = camToP / max(distW, 1e-4f);
-	float3 V      = -rayDir;
+	float3 relPosW = ReconstructRelWorldPos(uv, hwDepth);
+	float3 posW    = camPosW.xyz + relPosW;
+	float  distW   = length(relPosW);
+	float3 rayDir  = relPosW / max(distW, 1e-4f);
+	float3 V       = -rayDir;
 
 	float4 matEnc = g_matMask.Load(int3(pix, 0));
 	uint packedMat = (uint)(matEnc.a * 255.0f + 0.5f);
@@ -483,7 +482,7 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 
 	float3 encN = matEnc.rgb * 2.0f - 1.0f;
 	float encLen2 = dot(encN, encN);
-	float3 geomN = ReconstructNormalFromDepth(pix, posW);
+	float3 geomN = ReconstructNormalFromDepth(pix, relPosW);
 	float3 N = (encLen2 > 0.15f) ? (encN * rsqrt(encLen2)) : geomN;
 	if (dot(N, V) < -0.25f) N = geomN;
 
@@ -538,7 +537,7 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 
 	// 4) Classic Lighting Direct Sun Warmth, Golden-Hour Glow, Subtle 3D Micro-Relief & SkyLight Hemisphere
 	float microRoughDelta = 0.0f;
-	float3 Nshade = (matTag == 0u) ? EvalWorldMicroRelief(pix, posW, N, V, viewZ, rawSrgb, emissiveProtect, microRoughDelta) : N;
+	float3 Nshade = (matTag == 0u) ? EvalWorldMicroRelief(pix, relPosW, N, V, viewZ, rawSrgb, emissiveProtect, microRoughDelta) : N;
 	float ndotlShade = saturate(dot(Nshade, sunDirW.xyz));
 	float atm = (camPosW.w < 0.5f && matTag != 3u) ? skylightCol.w : 0.0f;
 	float goldenHour = smoothstep(0.46f, 0.14f, sunDirW.z) * smoothstep(0.02f, 0.10f, sunDirW.z) * (1.0f - lightMeta.w) * rainDamp;
@@ -593,32 +592,34 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 				lit += colorLin * hemiTint * (0.36f * shadeLift * glossMask);
 			}
 
-			// 2) Fallback high-contrast automotive environment reflection ONLY when SSR pass is disabled
+			// 2) Fallback physical automotive environment reflection ONLY when SSR pass is disabled
 			if (ssrFlags.x <= 0.5f) {
 				float3 R = reflect(-V, N);
 				float rz = R.z;
-				float3 skyDome = lerp(skyLower.rgb * 1.18f, skyUpper.rgb, pow(saturate(rz), 0.68f));
+				float skyLuma = Luma(skyUpper.rgb + skyLower.rgb) * 0.5f;
+				float envScale = saturate(skyLuma * 2.6f) * dayWeight;
+				float3 skyDome = lerp(skyLower.rgb, skyUpper.rgb, pow(saturate(rz), 0.72f));
 				skyDome = lerp(skyDome, skyReflCol.rgb, 0.28f);
-				// Reflected cumulus clouds across hood, roof & windshield
-				if (rz > 0.02f && cloudLower.w > 0.5f) {
+				// Reflected cumulus clouds scaled by actual sky brightness (never bright white at night!)
+				if (rz > 0.02f && cloudLower.w > 0.5f && envScale > 0.05f) {
 					float2 cUv = R.xy / (rz + 0.22f) * 1.15f + float2(depthTime.z * 0.004f, depthTime.z * 0.0015f);
 					float cn = Fbm3(cUv);
-					float cc = smoothstep(0.46f, 0.78f, cn) * smoothstep(0.02f, 0.18f, rz);
-					skyDome = lerp(skyDome, cloudUpper.rgb * 1.30f, cc * 0.72f);
+					float cc = smoothstep(0.48f, 0.80f, cn) * smoothstep(0.02f, 0.18f, rz);
+					skyDome = lerp(skyDome, cloudUpper.rgb * (0.75f + 0.35f * envScale), cc * 0.55f * envScale);
 				}
-				// Crisp bright horizon ribbon over dark urban skyline silhouette -> classic glossy car reflection wrap!
-				float horizBand = exp(-pow((rz - 0.045f) * 16.0f, 2.0f)) * dayWeight;
-				skyDome += lerp(skyLower.rgb, sunColor.rgb, 0.30f) * (horizBand * 0.52f);
+				float horizBand = exp(-pow((rz - 0.045f) * 16.0f, 2.0f)) * envScale;
+				skyDome += lerp(skyLower.rgb, sunColor.rgb, 0.25f) * (horizBand * 0.28f);
 				float az = atan2(R.y, R.x);
 				float bH = 0.032f + 0.042f * saturate(0.5f + 0.5f * sin(az * 7.0f + 0.8f) * cos(az * 13.0f - 0.4f));
 				float skySil = smoothstep(-0.02f, 0.008f, rz) * (1.0f - smoothstep(bH * 0.5f, bH + 0.025f, rz));
-				float3 bldgCol = lerp(float3(0.055f, 0.060f, 0.070f), float3(0.42f, 0.28f, 0.14f), lightMeta.w);
-				skyDome = lerp(skyDome, bldgCol, skySil * 0.72f);
-				float3 groundBounceCar = lerp(float3(0.14f, 0.132f, 0.120f), float3(0.032f, 0.034f, 0.038f), saturate(-rz * 2.6f)) * dayWeight +
-				                         float3(0.015f, 0.017f, 0.022f);
+				float3 bldgCol = lerp(float3(0.040f, 0.044f, 0.052f) * (0.35f + 0.65f * envScale), float3(0.24f, 0.15f, 0.07f), lightMeta.w);
+				skyDome = lerp(skyDome, bldgCol, skySil * 0.74f);
+				float3 groundBounceCar = lerp(float3(0.11f, 0.105f, 0.095f), float3(0.022f, 0.024f, 0.028f), saturate(-rz * 2.6f)) * envScale +
+				                         float3(0.008f, 0.009f, 0.012f);
 				float3 envRefl = lerp(groundBounceCar, skyDome, smoothstep(-0.05f, 0.035f, rz));
-				float fresCoat = (0.16f + 0.62f * pow(1.0f - ndotv, 3.2f)) * glossMask * underGuard * extScale;
-				lit = lit * (1.0f - fresCoat * 0.48f) + envRefl * fresCoat;
+				// True dielectric ClearCoat Schlick Fresnel (F0=0.045 -> rich paint head-on, sleek gloss at grazing!)
+				float fresCoat = (0.045f + 0.46f * pow(1.0f - ndotv, 4.5f)) * glossMask * underGuard * extScale;
+				lit = lerp(lit, envRefl, fresCoat);
 			}
 
 			if (camPosW.w < 0.5f) {
@@ -630,9 +631,9 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 				float coatSpec = EvalGgxSpec(N, V, sunDirW.xyz, coatRough);
 				float baseSpec = EvalGgxSpec(N, V, sunDirW.xyz, baseRough);
 				float3 paintTint = lerp(float3(1.0f, 1.0f, 1.0f), saturate(colorLin * 3.8f + 0.12f), 0.58f);
-				float specVis = csmVis * glossMask * underGuard * rainDamp * lerp(1.0f, 0.34f, lightMeta.w);
-				lit += sunColor.rgb * min(coatSpec * 0.92f, 2.20f) * specVis;
-				lit += sunColor.rgb * paintTint * min(baseSpec * 0.34f, 0.65f) * specVis;
+				float specVis = csmVis * glossMask * underGuard * rainDamp * lerp(1.0f, 0.28f, lightMeta.w);
+				lit += sunColor.rgb * min(coatSpec * 0.65f, 1.45f) * specVis;
+				lit += sunColor.rgb * paintTint * min(baseSpec * 0.26f, 0.50f) * specVis;
 			}
 		}
 	} else if (matTag == 2u) {

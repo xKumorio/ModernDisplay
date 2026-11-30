@@ -493,6 +493,25 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	float invCurVP[16] = {};
 	float reprojMat[16] = {};
 	bool hasInvVP = cam.hasViewProj && InvertMat4(cam.viewProj, invCurVP);
+	// Camera-relative inverse projection-rotation inv(V_rot * P) -> ZERO float32 cancellation stripes at large coords!
+	float invCurVPRel[16] = {};
+	if (cam.hasInvViewProjRel) {
+		memcpy(invCurVPRel, cam.invViewProjRel, 64);
+	} else if (hasInvVP) {
+		// Fallback: right-multiply invCurVP by T(-camPos) in double
+		double tNeg[16] = {
+			1, 0, 0, 0,
+			0, 1, 0, 0,
+			0, 0, 1, 0,
+			-(double)cam.camPos[0], -(double)cam.camPos[1], -(double)cam.camPos[2], 1
+		};
+		for (int r = 0; r < 4; ++r)
+			for (int c = 0; c < 4; ++c) {
+				double s = 0.0;
+				for (int k = 0; k < 4; ++k) s += (double)invCurVP[r * 4 + k] * tNeg[k * 4 + c];
+				invCurVPRel[r * 4 + c] = (float)s;
+			}
+	}
 	if (hasInvVP && m_hasPrevVP) {
 		float dx = cam.camPos[0] - m_prevCamPos[0];
 		float dy = cam.camPos[1] - m_prevCamPos[1];
@@ -598,6 +617,21 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	sanitizeSkyColor(fogCol,   0.54f);
 	sanitizeSkyColor(skyRefl,  0.48f);
 	sanitizeSkyColor(skylight, 0.45f);
+
+	// SA-MP custom weathers (>= 23, e.g. /sw 30, /sw 33, /sw 45): respect live CTimeCycle sky/fog colors
+	// instead of forcing bright daytime blue ExtraSunnyLA reflections onto dark/orange/foggy custom weathers!
+	if (cam.customWeather) {
+		auto s2l = [](float c) -> float { return powf(ClampF(c, 0.0f, 1.0f), 2.2f); };
+		for (int i = 0; i < 3; ++i) {
+			const float lt = s2l(cam.skyTop[i]);
+			const float lb = s2l(cam.skyBot[i]);
+			skyUp[i]    = lt;
+			skyLow[i]   = lb;
+			fogCol[i]   = lb * 0.85f;
+			skyRefl[i]  = LerpF(lb, lt, 0.35f);
+			skylight[i] = LerpF(skylight[i], LerpF(lt, lb, 0.5f) + 0.04f, 0.72f);
+		}
+	}
 
 	// Authentic Trilogy VGD BP_SA_Overrides.RainySettings (*_Rainy_SF_VGD, RepressSkyAmt=0.65):
 	// Cool overcast storm slate sky/fog/skylight/clouds instead of legacy GSG mint-green / red-brown curves!
@@ -755,7 +789,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	wcb.ssrFlags[1]      = cam.inInterior ? 0.58f : 0.85f;
 	wcb.ssrFlags[2]      = cam.sheltered ? 1.0f : 0.0f; // GTA:SA CCullZones::CamNoRain() -> bUseRainCulling!
 	wcb.ssrFlags[3]      = cam.clockHours;
-	memcpy(wcb.mInvViewProj, invCurVP, 64);
+	memcpy(wcb.mInvViewProj, invCurVPRel, 64);
 	memcpy(wcb.mViewProj,    cam.viewProj, 64);
 	for (int c = 0; c < 3; ++c) memcpy(wcb.mCsmVP[c], execRes.csmLightVP[c], 64);
 	int nLights = (cam.numLights > FrameCameraParams::kMaxLights) ? FrameCameraParams::kMaxLights : cam.numLights;
@@ -835,7 +869,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		scb.projInfo[2]    = cam.nearZ;
 		scb.projInfo[3]    = cam.farZ;
 		memcpy(scb.mViewProj,    cam.viewProj, 64);
-		memcpy(scb.mInvViewProj, invCurVP,     64);
+		memcpy(scb.mInvViewProj, invCurVPRel,  64);
 		memcpy(scb.mReproj,      reprojMat,    64);
 		WriteCB(ctx, m_cbSsr, scb);
 		ctx->CSSetConstantBuffers(0, 1, &m_cbSsr);

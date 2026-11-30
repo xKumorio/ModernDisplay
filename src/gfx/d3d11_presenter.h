@@ -34,29 +34,32 @@ struct FrameCameraParams {
 	float projScaleY    = 1.428f;
 	float projA         = 0.0f;
 	float projB         = 0.0f;
-	float viewMat[16]   = {};
-	float viewProj[16]  = {};
-	float camPos[3]     = {};
-	float sunDir[3]     = { 0.3f, 0.5f, 0.8f };
-	float skyTop[3]     = { 0.35f, 0.55f, 0.85f };
-	float skyBot[3]     = { 0.65f, 0.78f, 0.92f };
-	float clockHours    = 12.0f;
-	int   oldWeather    = 0;
-	int   newWeather    = 0;
-	float weatherInterp = 0.0f;
-	float rain          = 0.0f;
-	float wetRoads      = 0.0f;
-	float wind          = 0.0f;
-	float heatHaze      = 0.0f;
-	float fogStart      = 10.0f;
-	float waterLevel    = 0.0f;
-	float underWater    = 0.0f;
-	float timeSec       = 0.0f;
-	int   numLights     = 0;
+	float viewMat[16]        = {};
+	float viewProj[16]       = {};
+	float invViewProjRel[16] = {}; // Camera-relative inv(V_rot * P) in double -> ZERO float32 cancellation stripes!
+	float camPos[3]          = {};
+	float sunDir[3]          = { 0.3f, 0.5f, 0.8f };
+	float skyTop[3]          = { 0.35f, 0.55f, 0.85f };
+	float skyBot[3]          = { 0.65f, 0.78f, 0.92f };
+	float clockHours         = 12.0f;
+	int   oldWeather         = 0;
+	int   newWeather         = 0;
+	float weatherInterp      = 0.0f;
+	float rain               = 0.0f;
+	float wetRoads           = 0.0f;
+	float wind               = 0.0f;
+	float heatHaze           = 0.0f;
+	float fogStart           = 10.0f;
+	float waterLevel         = 0.0f;
+	float underWater         = 0.0f;
+	float timeSec            = 0.0f;
+	int   numLights          = 0;
 	GtaPointLight lights[kMaxLights] = {};
-	bool  hasViewProj   = false;
-	bool  inInterior    = false;
-	bool  sheltered     = false; // GTA:SA CCullZones::CamNoRain() (roofs, bridges, tunnels, overpasses)
+	bool  hasViewProj        = false;
+	bool  hasInvViewProjRel  = false;
+	bool  customWeather      = false; // True when SA-MP weather ID >= 23 (use live CColourSet sky/fog)
+	bool  inInterior         = false;
+	bool  sheltered          = false; // GTA:SA CCullZones::CamNoRain() (roofs, bridges, tunnels, overpasses)
 };
 
 struct PrePresentResult {

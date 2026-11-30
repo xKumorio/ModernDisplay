@@ -1896,12 +1896,16 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 		} else if (baseTag == 1u && (m_matTag & 8u) == 0u) {
 			const DWORD tf = m_rs[D3DRS_TEXTUREFACTOR];
 			const uint32_t tfMax = (std::max)({ (tf >> 16) & 0xFFu, (tf >> 8) & 0xFFu, tf & 0xFFu });
-			const bool hasSpec = (m_rs[D3DRS_SPECULARENABLE] != 0) && (m_mat.Power > 1.0f) &&
-			                     (m_mat.Specular.r > 0.02f || m_mat.Specular.g > 0.02f || m_mat.Specular.b > 0.02f);
+			const float specMax = (std::max)({ m_mat.Specular.r, m_mat.Specular.g, m_mat.Specular.b });
+			// Strict glossy vehicle classification:
+			// - Real glossy car paint/chrome/glass uses Stage 1 EnvMap (D3DTOP_MULTIPLYADD, tfMax >= 24) or dual-tex chrome
+			// - Or true high-power metallic/chrome specular (Power >= 24, Specular >= 0.35)
+			// Keeps rubber tires (including custom wheel mods with low-power specular), seats & wheel wells matte (tag 0)!
+			const bool hasSpec = (m_rs[D3DRS_SPECULARENABLE] != 0) && (m_mat.Power >= 24.0f) && (specMax >= 0.35f);
 			const DWORD stg1Op = m_tss[1][D3DTSS_COLOROP];
-			const bool hasEnv1 = (stg1Op == D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u) && (tfMax >= 14u);
+			const bool hasEnv1 = (stg1Op == D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u) && (tfMax >= 24u);
 			const bool hasEnv2 = (stg1Op > D3DTOP_DISABLE) && (stg1Op != D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u);
-			const bool isGlossyCar = hasSpec || hasEnv1 || hasEnv2;
+			const bool isGlossyCar = hasEnv1 || hasEnv2 || hasSpec;
 			if (!isGlossyCar) {
 				effTag = 0u;
 			} else if (g_cfg.trilogyEnabled && g_cfg.carPbr) {

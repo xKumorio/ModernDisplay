@@ -90,15 +90,16 @@ float Fbm3(float2 p)
 	return v / 0.875f;
 }
 
-float3 ReconstructWorldPos(float2 uv, float hwDepth)
+// Camera-relative world offset reconstruction via inv(V_rot * P) (ZERO float32 cancellation at x=2500m!)
+float3 ReconstructRelWorldPos(float2 uv, float hwDepth)
 {
 	float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-	float4 worldP = mul(float4(ndc, hwDepth, 1.0f), mInvViewProj);
-	return worldP.xyz / max(abs(worldP.w), 1e-6f);
+	float4 relP = mul(float4(ndc, hwDepth, 1.0f), mInvViewProj);
+	return relP.xyz / max(abs(relP.w), 1e-6f);
 }
 
-// Smooth depth-weighted plane normal (matches trilogy_world.hlsl — zero 1px quantization noise on peds!)
-float3 ReconstructNormalFromDepth(int2 pix, float3 posW)
+// Smooth depth-weighted plane normal in camera-relative coordinates (ZERO float32 cancellation stripes!)
+float3 ReconstructNormalFromDepth(int2 pix, float3 relPosW)
 {
 	int2 maxP = int2(sizeInv.xy) - 1;
 	float dC = g_linDepth.Load(int3(pix, 0));
@@ -122,22 +123,22 @@ float3 ReconstructNormalFromDepth(int2 pix, float3 posW)
 	float wU2 = exp(-abs(g_linDepth.Load(int3(pU2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
 	float wD2 = exp(-abs(g_linDepth.Load(int3(pD2, 0)) - dC) * invZTol * 0.70f) * 0.65f;
 
-	float3 posL1 = ReconstructWorldPos((float2(pL1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL1, 0)));
-	float3 posR1 = ReconstructWorldPos((float2(pR1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR1, 0)));
-	float3 posU1 = ReconstructWorldPos((float2(pU1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU1, 0)));
-	float3 posD1 = ReconstructWorldPos((float2(pD1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD1, 0)));
-	float3 posL2 = ReconstructWorldPos((float2(pL2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL2, 0)));
-	float3 posR2 = ReconstructWorldPos((float2(pR2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR2, 0)));
-	float3 posU2 = ReconstructWorldPos((float2(pU2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU2, 0)));
-	float3 posD2 = ReconstructWorldPos((float2(pD2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD2, 0)));
+	float3 posL1 = ReconstructRelWorldPos((float2(pL1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL1, 0)));
+	float3 posR1 = ReconstructRelWorldPos((float2(pR1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR1, 0)));
+	float3 posU1 = ReconstructRelWorldPos((float2(pU1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU1, 0)));
+	float3 posD1 = ReconstructRelWorldPos((float2(pD1) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD1, 0)));
+	float3 posL2 = ReconstructRelWorldPos((float2(pL2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL2, 0)));
+	float3 posR2 = ReconstructRelWorldPos((float2(pR2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR2, 0)));
+	float3 posU2 = ReconstructRelWorldPos((float2(pU2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU2, 0)));
+	float3 posD2 = ReconstructRelWorldPos((float2(pD2) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD2, 0)));
 
-	float3 dX = (posR1 - posW) * wR1 + (posW - posL1) * wL1 + (posR2 - posW) * (wR2 * 0.5f) + (posW - posL2) * (wL2 * 0.5f);
-	float3 dY = (posD1 - posW) * wD1 + (posW - posU1) * wU1 + (posD2 - posW) * (wD2 * 0.5f) + (posW - posU2) * (wU2 * 0.5f);
+	float3 dX = (posR1 - relPosW) * wR1 + (relPosW - posL1) * wL1 + (posR2 - relPosW) * (wR2 * 0.5f) + (relPosW - posL2) * (wL2 * 0.5f);
+	float3 dY = (posD1 - relPosW) * wD1 + (relPosW - posU1) * wU1 + (posD2 - relPosW) * (wD2 * 0.5f) + (relPosW - posU2) * (wU2 * 0.5f);
 	float3 n = cross(dY, dX);
 	float nl = dot(n, n);
-	if (nl < 1e-10f) return normalize(camPosW.xyz - posW);
+	if (nl < 1e-10f) return normalize(-relPosW);
 	n *= rsqrt(nl);
-	if (dot(n, camPosW.xyz - posW) < 0.0f) n = -n;
+	if (dot(n, -relPosW) < 0.0f) n = -n;
 	return n;
 }
 
@@ -197,10 +198,10 @@ float3 EvalWorldMicroRelief(int2 pix, float3 posW, float3 N, float3 V, float vie
 	float lap = lC - 0.25f * (lL + lR + lU + lD);
 	outRoughDelta = clamp(-lap * 1.15f, -0.09f, 0.12f) * weight;
 
-	float3 pRight = ReconstructWorldPos((float2(pR) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR, 0)));
-	float3 pLeft  = ReconstructWorldPos((float2(pL) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL, 0)));
-	float3 pDown  = ReconstructWorldPos((float2(pD) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD, 0)));
-	float3 pUp    = ReconstructWorldPos((float2(pU) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU, 0)));
+	float3 pRight = ReconstructRelWorldPos((float2(pR) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR, 0)));
+	float3 pLeft  = ReconstructRelWorldPos((float2(pL) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL, 0)));
+	float3 pDown  = ReconstructRelWorldPos((float2(pD) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD, 0)));
+	float3 pUp    = ReconstructRelWorldPos((float2(pU) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU, 0)));
 
 	float3 tX = (wR > 0.5f && wL > 0.5f) ? (pRight - pLeft) : ((wR > 0.5f) ? (pRight - posW) : (posW - pLeft));
 	float3 tY = (wD > 0.5f && wU > 0.5f) ? (pDown  - pUp)   : ((wD > 0.5f) ? (pDown  - posW) : (posW - pUp));
@@ -360,8 +361,10 @@ float EvalLightVolumetric(float3 camP, float3 rayDir, float maxDist, float3 lPos
 		float downMask = smoothstep(-0.10f, 0.72f, -v.z / max(r, 0.25f));
 		float radial = exp(-(r * r) / max(lRad * lRad * 0.085f, 3.2f));
 		float occFade = smoothstep(-2.0f, 2.5f, maxDist - tRaw);
+		// Fade out near camera so standing under a streetlamp NEVER bathes the player/cars in milky fog!
+		float nearFade = smoothstep(3.5f, 10.5f, tC);
 		float dFade = 1.0f - smoothstep(75.0f, 140.0f, tC);
-		return radial * (0.28f + 0.72f * downMask) * occFade * dFade * volAtm * 0.135f;
+		return radial * (0.28f + 0.72f * downMask) * occFade * nearFade * dFade * volAtm * 0.042f;
 	}
 	if (lType > 0.5f && lType < 1.5f) {
 		// Vehicle directional headlight volumetric beam in mist/rain/night
@@ -447,17 +450,17 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	if (isSky) skyCov = 1.0f;
 	float fgCov   = 1.0f - skyCov;
 
-	float3 posW   = ReconstructWorldPos(uv, (skyCov >= 0.995f) ? 0.5f : hwDepth);
-	float3 camToP = posW - camPosW.xyz;
-	float  distW  = length(camToP);
-	float3 rayDir = camToP / max(distW, 1e-4f);
-	float3 V      = -rayDir;
+	float3 relPosW = ReconstructRelWorldPos(uv, (skyCov >= 0.995f) ? 0.5f : hwDepth);
+	float3 posW    = camPosW.xyz + relPosW;
+	float  distW   = length(relPosW);
+	float3 rayDir  = relPosW / max(distW, 1e-4f);
+	float3 V       = -rayDir;
 
 	if (skyCov >= 0.995f) {
 		int nLights = (int)(lightMeta.x + 0.5f);
 		if (nLights > 0 && featureFlags2.y > 0.001f) {
 			float nightBoost = lerp(0.50f, 1.05f, lightMeta.w);
-			float volAtm = saturate(weatherParams.x * 0.75f + weatherParams.y * 0.36f + lightMeta.w * 0.30f + uplightCol.w * 0.55f) *
+			float volAtm = saturate(weatherParams.x * 0.55f + uplightCol.w * 0.35f) *
 			               (1.0f - saturate(underW * 2.0f));
 			float3 cAcc = float3(0.0f, 0.0f, 0.0f);
 			[loop]
@@ -501,11 +504,11 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	float tagCov = (weatherParams.z > 0.5f) ? saturate((float)(packedMat & 63u) / 63.0f) : 1.0f;
 	float3 encN   = matEnc.rgb * 2.0f - 1.0f;
 	float  eLen2  = dot(encN, encN);
-	float3 geomN  = ReconstructNormalFromDepth(pix, posW);
+	float3 geomN  = ReconstructNormalFromDepth(pix, relPosW);
 	float3 N      = (eLen2 > 0.15f) ? (encN * rsqrt(eLen2)) : geomN;
 	if (dot(N, V) < -0.25f) N = geomN;
 	float microRoughDelta = 0.0f;
-	float3 Nrelief = (matTag == 0u) ? EvalWorldMicroRelief(pix, posW, N, V, viewZ, rawSrgb, microRoughDelta) : N;
+	float3 Nrelief = (matTag == 0u) ? EvalWorldMicroRelief(pix, relPosW, N, V, viewZ, rawSrgb, microRoughDelta) : N;
 	float3 Nshade = Nrelief;
 
 	float ssrMask = 0.0f;
@@ -530,11 +533,11 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		lit = lerp(lit, waterCol, wBlend);
 		ssrMask = wSsr * wBlend;
 	} else {
-		// Vehicle ClearCoat & Glass SSR mask (full glossy reflection on ALL paint colors including jet-black cars + windshields!)
+		// Vehicle ClearCoat & Glass SSR mask: true dielectric Schlick Fresnel (F0=0.045 head-on -> rich paint, sleek gloss at grazing!)
 		if (featureFlags2.x > 0.5f && matTag == 1u) {
 			float ndvCar = saturate(dot(N, V));
 			float underGuard = smoothstep(-0.55f, -0.10f, N.z);
-			float fresCoat = 0.20f + 0.58f * pow(1.0f - ndvCar, 3.0f);
+			float fresCoat = 0.045f + 0.46f * pow(1.0f - ndvCar, 4.5f);
 			ssrMask = saturate(fresCoat * underGuard) * tagCov * fgCov;
 		}
 
@@ -597,10 +600,11 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	int nLights = (int)(lightMeta.x + 0.5f);
 	[branch]
 	if (nLights > 0 && featureFlags2.y > 0.001f) {
-		float nightBoost = lerp(0.55f, 1.18f, lightMeta.w);
-		float coronaBoost = lerp(0.20f, 1.38f, saturate(lightMeta.w * 1.15f + weatherParams.x * 0.55f));
-		float volAtm = saturate(weatherParams.x * 0.75f + weatherParams.y * 0.36f + lightMeta.w * 0.30f + uplightCol.w * 0.55f) *
-		               (1.0f - saturate(underW * 2.0f)) * ((camPosW.w < 0.5f) ? 1.0f : 0.25f);
+		float nightBoost = lerp(0.50f, 1.05f, lightMeta.w);
+		float coronaBoost = lerp(0.12f, 0.82f, saturate(lightMeta.w * 1.15f + weatherParams.x * 0.45f));
+		// Volumetric streetlamp cones ONLY in actual rain/fog (NEVER milky haze on clear dry nights!)
+		float volAtm = saturate(weatherParams.x * 0.55f + uplightCol.w * 0.35f) *
+		               (1.0f - saturate(underW * 2.0f)) * ((camPosW.w < 0.5f) ? 1.0f : 0.20f);
 		float3 lAcc = float3(0.0f, 0.0f, 0.0f);
 		[loop]
 		for (int i = 0; i < nLights; ++i) {
@@ -631,11 +635,11 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 				if (i < 4 && shadowParams.w > 0.5f && !isWater && ndl > 0.08f && att > 0.03f && d < lRad * 0.85f) {
 					att *= EvalLightContactShadow(posW, Nshade, L, d, viewZ, float2(pix));
 				}
-				float wetSpecBoost = isWater ? 0.90f : (lerp(0.45f, 1.15f, saturate(ssrMask * 1.4f)));
+				float wetSpecBoost = isWater ? 0.90f : (lerp(0.35f, 0.95f, saturate(ssrMask * 1.4f)));
 				float spc = EvalGgxSpec(Nshade, V, L, surfRough) * wetSpecBoost;
 				float scale = isCoronaLight ? coronaBoost : nightBoost;
-				float diffW = isWater ? 0.22f : (isCoronaLight ? 0.42f : 0.55f);
-				lAcc += lCol * (colorLin * ndl * diffW + min(spc, 1.4f) * (isCoronaLight ? 0.52f : 1.0f)) * (att * fgCov * scale);
+				float diffW = isWater ? 0.22f : (isCoronaLight ? 0.30f : 0.50f);
+				lAcc += lCol * (colorLin * ndl * diffW + min(spc, 1.1f) * (isCoronaLight ? 0.32f : 0.85f)) * (att * fgCov * scale);
 			}
 
 			// Closed-form O(1) volumetric streetlamp mist halos & car headlight cones
