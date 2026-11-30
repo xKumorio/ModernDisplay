@@ -139,39 +139,9 @@ void ConfigSave()
 			"; In-game SA-MP command: /md\n"
 			"; Hotkeys: Alt+Enter (window/borderless), Alt+F10 (telemetry HUD)\n"
 			"; ============================================================================\n\n"
-			"[Language]\n"
-			"; 0 = Russian, 1 = English (/md lang <ru|en>)\n"
-			"english=1\n\n"
-			"[Performance]\n"
-			"; Graphics backend (takes effect on next game restart): d3d11 or d3d9\n"
-			"backend=%s\n"
-			"; Low-Latency mode: off | on | boost (/md reflex)\n"
-			"reflex=%s\n"
-			"; Async D3D11 present thread: 1 = on, 0 = off (/md async)\n"
-			"async_present=%d\n"
-			"; VSync: 0 = off, 1 = on (/md vsync)\n"
-			"vsync=%d\n"
-			"; Render at output resolution in borderless mode (/md native)\n"
-			"native_resolution=%d\n"
-			"; Direct render targets when async_present=1\n"
-			"direct_render_targets=%d\n"
-			"; SSE2 D3D9 state cache (/md cache)\n"
-			"state_cache=%d\n"
-			"; Smart D3DPOOL_MANAGED dirty-rect updates (/md managed)\n"
-			"smart_managed=%d\n"
-			"; Compressed DXT mip cache (next restart)\n"
-			"compressed_mip_cache=%d\n"
-			"; Autonomous GPU->CPU Hi-Z occlusion culling (/md hiz)\n"
-			"hiz_cull=%d\n"
-			"; Instant async F8 screenshots (/md shot)\n"
-			"async_screenshot=%d\n"
-			"; Precision FPS cap: 0 = off, auto = Hz-3, or 20..1000 (/md fps)\n"
-			"fps_limit=%s\n"
-			"; Background FPS cap when unfocused: 0 = off or 10..240 (/md bgfps)\n"
-			"bg_fps_limit=%d\n\n"
 			"[Graphics]\n"
-			"; GTA:SA Trilogy Definitive Edition Graphics Pipeline (3D-only, live INI hot-reload on save)\n"
-			"; Master toggle: 0 = pure vanilla D3D11, 1 = Trilogy pipeline enabled\n"
+			"; Master toggle for custom Trilogy Remaster graphics (0 = OFF [default, optimizations stay ON], 1 = ON)\n"
+			"; In-game SA-MP commands: /md on | /md off (live hot-reload on INI save)\n"
 			"trilogy=%d\n"
 			"; VGD 2024 Classic Lighting (23 weathers x 24h): 0 = off, 1 = on\n"
 			"classic_lighting=%d\n"
@@ -225,6 +195,33 @@ void ConfigSave()
 			"dyn_lights=%.2f\n"
 			"foliage_sss=%d\n"
 			"weather_fx=%d\n\n"
+			"[Performance]\n"
+			"; Graphics backend (takes effect on next game restart): d3d11 or d3d9\n"
+			"backend=%s\n"
+			"; Low-Latency mode: off | on | boost (/md reflex)\n"
+			"reflex=%s\n"
+			"; Async D3D11 present thread: 1 = on, 0 = off (/md async)\n"
+			"async_present=%d\n"
+			"; VSync: 0 = off, 1 = on (/md vsync)\n"
+			"vsync=%d\n"
+			"; Render at output resolution in borderless mode (/md native)\n"
+			"native_resolution=%d\n"
+			"; Direct render targets when async_present=1\n"
+			"direct_render_targets=%d\n"
+			"; SSE2 D3D9 state cache (/md cache)\n"
+			"state_cache=%d\n"
+			"; Smart D3DPOOL_MANAGED dirty-rect updates (/md managed)\n"
+			"smart_managed=%d\n"
+			"; Compressed DXT mip cache (next restart)\n"
+			"compressed_mip_cache=%d\n"
+			"; Autonomous GPU->CPU Hi-Z occlusion culling (/md hiz)\n"
+			"hiz_cull=%d\n"
+			"; Instant async F8 screenshots (/md shot)\n"
+			"async_screenshot=%d\n"
+			"; Precision FPS cap: 0 = off, auto = Hz-3, or 20..1000 (/md fps)\n"
+			"fps_limit=%s\n"
+			"; Background FPS cap when unfocused: 0 = off or 10..240 (/md bgfps)\n"
+			"bg_fps_limit=%d\n\n"
 			"[Display]\n"
 			"; Scaling mode: stretch | aspect | integer (/md scale)\n"
 			"scaling=%s\n"
@@ -233,20 +230,10 @@ void ConfigSave()
 			"; Force windowed mode on launch (/md windowed or Alt+Enter)\n"
 			"windowed=%d\n"
 			"; Virtual UI/mouse projection for windowed and 4:3 modes (/md uifix)\n"
-			"window_ui_fix=%d\n",
-			RenderBackendName(g_cfg.backend),
-			ReflexModeName(g_cfg.reflex),
-			g_cfg.asyncPresent ? 1 : 0,
-			g_cfg.vsync ? 1 : 0,
-			g_cfg.nativeResolution ? 1 : 0,
-			g_cfg.directRenderTargets ? 1 : 0,
-			g_cfg.stateCache ? 1 : 0,
-			g_cfg.smartManaged ? 1 : 0,
-			g_cfg.compressedMipCache ? 1 : 0,
-			g_cfg.hizCull ? 1 : 0,
-			g_cfg.asyncScreenshot ? 1 : 0,
-			fpsStr,
-			g_cfg.bgFpsLimit,
+			"window_ui_fix=%d\n\n"
+			"[Language]\n"
+			"; 0 = Russian, 1 = English (/md lang <ru|en>)\n"
+			"english=1\n",
 			g_cfg.trilogyEnabled ? 1 : 0,
 			g_cfg.classicLighting ? 1 : 0,
 			g_cfg.msaaSamples,
@@ -282,6 +269,19 @@ void ConfigSave()
 			g_cfg.dynLights,
 			g_cfg.foliageSss ? 1 : 0,
 			g_cfg.weatherFx ? 1 : 0,
+			RenderBackendName(g_cfg.backend),
+			ReflexModeName(g_cfg.reflex),
+			g_cfg.asyncPresent ? 1 : 0,
+			g_cfg.vsync ? 1 : 0,
+			g_cfg.nativeResolution ? 1 : 0,
+			g_cfg.directRenderTargets ? 1 : 0,
+			g_cfg.stateCache ? 1 : 0,
+			g_cfg.smartManaged ? 1 : 0,
+			g_cfg.compressedMipCache ? 1 : 0,
+			g_cfg.hizCull ? 1 : 0,
+			g_cfg.asyncScreenshot ? 1 : 0,
+			fpsStr,
+			g_cfg.bgFpsLimit,
 			ScalingModeName(g_cfg.scaling),
 			g_cfg.overlay ? 1 : 0,
 			g_cfg.forceWindowed ? 1 : 0,
@@ -289,46 +289,15 @@ void ConfigSave()
 	} else {
 		fprintf(f,
 			"; ============================================================================\n"
-			"; " MD_NAME " v" MD_VERSION " (Trilogy Clean Core) - (c) 2026 " MD_AUTHOR " (" MD_AUTHOR_URL ")\n"
-			"; Нативный D3D11 / DXGI Flip Model + Low-Latency Suite + Frame Pacer\n"
+			"; " MD_NAME " v" MD_VERSION " (Trilogy Remaster) - (c) 2026 " MD_AUTHOR " (" MD_AUTHOR_URL ")\n"
+			"; Нативный D3D11 / DXGI Flip Model + Low-Latency Suite + Графика Trilogy\n"
 			";\n"
-			"; Команда в SA-MP: /md\n"
+			"; Команды в SA-MP: /md on (вкл графику), /md off (выкл графику, оптимизации остаются)\n"
 			"; Хоткеи: Alt+Enter (окно / borderless), Alt+F10 (HUD FPS и задержки)\n"
 			"; ============================================================================\n\n"
-			"[Language]\n"
-			"; 0 = Русский, 1 = English (/md lang <ru|en>)\n"
-			"english=0\n\n"
-			"[Performance]\n"
-			"; Графический бэкенд (при следующем запуске): d3d11 (быстрее) или d3d9\n"
-			"backend=%s\n"
-			"; Снижение задержки ввода (NVIDIA Reflex / ULL-DX11): off | on | boost (/md reflex)\n"
-			"reflex=%s\n"
-			"; Асинхронный поток вывода D3D11: 1 = вкл, 0 = выкл (/md async)\n"
-			"async_present=%d\n"
-			"; Вертикальная синхронизация: 0 = выкл, 1 = вкл (/md vsync)\n"
-			"vsync=%d\n"
-			"; Рендер в родном разрешении вывода в borderless (/md native)\n"
-			"native_resolution=%d\n"
-			"; Общие render targets при async_present=1\n"
-			"direct_render_targets=%d\n"
-			"; SSE2-кэш состояний D3D9 (/md cache)\n"
-			"state_cache=%d\n"
-			"; Умное обновление D3DPOOL_MANAGED текстур (/md managed)\n"
-			"smart_managed=%d\n"
-			"; Кэш сжатых DXT mip-уровней (при следующем запуске)\n"
-			"compressed_mip_cache=%d\n"
-			"; Автономный GPU->CPU Hi-Z Occlusion Culling (/md hiz)\n"
-			"hiz_cull=%d\n"
-			"; Мгновенные F8-скриншоты без фриза (/md shot)\n"
-			"async_screenshot=%d\n"
-			"; Точный лимит FPS: 0 = выкл, auto = Hz-3, или 20..1000 (/md fps)\n"
-			"fps_limit=%s\n"
-			"; Лимит FPS в фоне: 0 = выкл или 10..240 (/md bgfps)\n"
-			"bg_fps_limit=%d\n\n"
 			"[Graphics]\n"
-			"; Графический пайплайн GTA:SA Trilogy Definitive Edition (строго в 3D, 0%% влияния на HUD/чат)\n"
-			"; Все параметры применяются СРАЗУ В ИГРЕ при сохранении INI (hot-reload 250 мс)!\n"
-			"; Главный переключатель: 0 = чистая ваниль D3D11, 1 = графика Trilogy включена\n"
+			"; Главный тумблер всей кастомной графики (0 = выкл по дефолту [только оптимизации], 1 = вкл)\n"
+			"; Переключение прямо в игре: /md on | /md off (или сохрани INI — применится за 0.25 сек)\n"
 			"trilogy=%d\n"
 			"; VGD 2024 Classic Lighting (все 23 погоды x 24ч): 0 = выкл, 1 = вкл\n"
 			"classic_lighting=%d\n"
@@ -382,6 +351,33 @@ void ConfigSave()
 			"dyn_lights=%.2f\n"
 			"foliage_sss=%d\n"
 			"weather_fx=%d\n\n"
+			"[Performance]\n"
+			"; Графический бэкенд (при следующем запуске): d3d11 (быстрее) или d3d9\n"
+			"backend=%s\n"
+			"; Снижение задержки ввода (NVIDIA Reflex / ULL-DX11): off | on | boost (/md reflex)\n"
+			"reflex=%s\n"
+			"; Асинхронный поток вывода D3D11: 1 = вкл, 0 = выкл (/md async)\n"
+			"async_present=%d\n"
+			"; Вертикальная синхронизация: 0 = выкл, 1 = вкл (/md vsync)\n"
+			"vsync=%d\n"
+			"; Рендер в родном разрешении вывода в borderless (/md native)\n"
+			"native_resolution=%d\n"
+			"; Общие render targets при async_present=1\n"
+			"direct_render_targets=%d\n"
+			"; SSE2-кэш состояний D3D9 (/md cache)\n"
+			"state_cache=%d\n"
+			"; Умное обновление D3DPOOL_MANAGED текстур (/md managed)\n"
+			"smart_managed=%d\n"
+			"; Кэш сжатых DXT mip-уровней (при следующем запуске)\n"
+			"compressed_mip_cache=%d\n"
+			"; Автономный GPU->CPU Hi-Z Occlusion Culling (/md hiz)\n"
+			"hiz_cull=%d\n"
+			"; Мгновенные F8-скриншоты без фриза (/md shot)\n"
+			"async_screenshot=%d\n"
+			"; Точный лимит FPS: 0 = выкл, auto = Hz-3, или 20..1000 (/md fps)\n"
+			"fps_limit=%s\n"
+			"; Лимит FPS в фоне: 0 = выкл или 10..240 (/md bgfps)\n"
+			"bg_fps_limit=%d\n\n"
 			"[Display]\n"
 			"; Масштабирование: stretch | aspect | integer (/md scale)\n"
 			"scaling=%s\n"
@@ -390,20 +386,10 @@ void ConfigSave()
 			"; Принудительный оконный режим при старте (/md windowed или Alt+Enter)\n"
 			"windowed=%d\n"
 			"; Виртуальная проекция UI и мыши в окне и 4:3 (/md uifix)\n"
-			"window_ui_fix=%d\n",
-			RenderBackendName(g_cfg.backend),
-			ReflexModeName(g_cfg.reflex),
-			g_cfg.asyncPresent ? 1 : 0,
-			g_cfg.vsync ? 1 : 0,
-			g_cfg.nativeResolution ? 1 : 0,
-			g_cfg.directRenderTargets ? 1 : 0,
-			g_cfg.stateCache ? 1 : 0,
-			g_cfg.smartManaged ? 1 : 0,
-			g_cfg.compressedMipCache ? 1 : 0,
-			g_cfg.hizCull ? 1 : 0,
-			g_cfg.asyncScreenshot ? 1 : 0,
-			fpsStr,
-			g_cfg.bgFpsLimit,
+			"window_ui_fix=%d\n\n"
+			"[Language]\n"
+			"; 0 = Русский, 1 = English (/md lang <ru|en>)\n"
+			"english=0\n",
 			g_cfg.trilogyEnabled ? 1 : 0,
 			g_cfg.classicLighting ? 1 : 0,
 			g_cfg.msaaSamples,
@@ -439,6 +425,19 @@ void ConfigSave()
 			g_cfg.dynLights,
 			g_cfg.foliageSss ? 1 : 0,
 			g_cfg.weatherFx ? 1 : 0,
+			RenderBackendName(g_cfg.backend),
+			ReflexModeName(g_cfg.reflex),
+			g_cfg.asyncPresent ? 1 : 0,
+			g_cfg.vsync ? 1 : 0,
+			g_cfg.nativeResolution ? 1 : 0,
+			g_cfg.directRenderTargets ? 1 : 0,
+			g_cfg.stateCache ? 1 : 0,
+			g_cfg.smartManaged ? 1 : 0,
+			g_cfg.compressedMipCache ? 1 : 0,
+			g_cfg.hizCull ? 1 : 0,
+			g_cfg.asyncScreenshot ? 1 : 0,
+			fpsStr,
+			g_cfg.bgFpsLimit,
 			ScalingModeName(g_cfg.scaling),
 			g_cfg.overlay ? 1 : 0,
 			g_cfg.forceWindowed ? 1 : 0,

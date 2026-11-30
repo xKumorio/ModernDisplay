@@ -276,6 +276,63 @@ float EvalGgxSpec(float3 N, float3 V, float3 L, float rough)
 	return (D * G) / (4.0f * ndotv * ndotl + 1e-4f) * ndotl;
 }
 
+// Procedural 0-MB GPU 3D Micro-Relief (Albedo-Derived Normal + Roughness Modulation)
+// Depth-discontinuity guarded + distance/grazing faded -> tactile brick/asphalt/stone relief with ZERO shimmer!
+float3 EvalWorldMicroRelief(int2 pix, float3 posW, float3 N, float3 V, float viewZ, float3 rawSrgb, float emissiveProtect, out float outRoughDelta)
+{
+	outRoughDelta = 0.0f;
+	float distFade = 1.0f - smoothstep(10.0f, 30.0f, viewZ);
+	float angleFade = smoothstep(0.18f, 0.55f, saturate(dot(N, V)));
+	float maxC = max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b));
+	float minC = min(rawSrgb.r, min(rawSrgb.g, rawSrgb.b));
+	float sat = (maxC > 1e-4f) ? ((maxC - minC) / maxC) : 0.0f;
+	float matGuard = (1.0f - emissiveProtect) * (1.0f - smoothstep(0.42f, 0.72f, sat));
+	float weight = distFade * angleFade * matGuard;
+	if (weight <= 0.01f) return N;
+
+	int2 maxP = int2(sizeInv.xy) - 1;
+	int2 pL = clamp(pix + int2(-1,  0), 0, maxP);
+	int2 pR = clamp(pix + int2( 1,  0), 0, maxP);
+	int2 pU = clamp(pix + int2( 0, -1), 0, maxP);
+	int2 pD = clamp(pix + int2( 0,  1), 0, maxP);
+
+	float zTol = max(viewZ * 0.016f, 0.045f);
+	float wL = (abs(g_linDepth.Load(int3(pL, 0)) - viewZ) < zTol) ? 1.0f : 0.0f;
+	float wR = (abs(g_linDepth.Load(int3(pR, 0)) - viewZ) < zTol) ? 1.0f : 0.0f;
+	float wU = (abs(g_linDepth.Load(int3(pU, 0)) - viewZ) < zTol) ? 1.0f : 0.0f;
+	float wD = (abs(g_linDepth.Load(int3(pD, 0)) - viewZ) < zTol) ? 1.0f : 0.0f;
+	if ((wL + wR) < 0.5f || (wU + wD) < 0.5f) return N;
+
+	float lC = dot(rawSrgb, float3(0.299f, 0.587f, 0.114f));
+	float lL = (wL > 0.5f) ? dot(g_colorTex.Load(int3(pL, 0)).rgb, float3(0.299f, 0.587f, 0.114f)) : lC;
+	float lR = (wR > 0.5f) ? dot(g_colorTex.Load(int3(pR, 0)).rgb, float3(0.299f, 0.587f, 0.114f)) : lC;
+	float lU = (wU > 0.5f) ? dot(g_colorTex.Load(int3(pU, 0)).rgb, float3(0.299f, 0.587f, 0.114f)) : lC;
+	float lD = (wD > 0.5f) ? dot(g_colorTex.Load(int3(pD, 0)).rgb, float3(0.299f, 0.587f, 0.114f)) : lC;
+
+	float gx = clamp((lR - lL) * (wL * wR > 0.5f ? 0.5f : 1.0f), -0.22f, 0.22f);
+	float gy = clamp((lD - lU) * (wU * wD > 0.5f ? 0.5f : 1.0f), -0.22f, 0.22f);
+	float lap = lC - 0.25f * (lL + lR + lU + lD);
+	outRoughDelta = clamp(-lap * 1.15f, -0.09f, 0.12f) * weight;
+
+	float3 pRight = ReconstructWorldPos((float2(pR) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR, 0)));
+	float3 pLeft  = ReconstructWorldPos((float2(pL) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL, 0)));
+	float3 pDown  = ReconstructWorldPos((float2(pD) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD, 0)));
+	float3 pUp    = ReconstructWorldPos((float2(pU) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU, 0)));
+
+	float3 tX = (wR > 0.5f && wL > 0.5f) ? (pRight - pLeft) : ((wR > 0.5f) ? (pRight - posW) : (posW - pLeft));
+	float3 tY = (wD > 0.5f && wU > 0.5f) ? (pDown  - pUp)   : ((wD > 0.5f) ? (pDown  - posW) : (posW - pUp));
+	tX -= N * dot(tX, N);
+	tY -= N * dot(tY, N);
+	float lx2 = dot(tX, tX);
+	float ly2 = dot(tY, tY);
+	if (lx2 < 1e-8f || ly2 < 1e-8f) return N;
+	tX *= rsqrt(lx2);
+	tY *= rsqrt(ly2);
+
+	float strength = 1.65f * weight;
+	return normalize(N - tX * (gx * strength) - tY * (gy * strength));
+}
+
 float3 EvalTrilogySky(float3 viewDir, float3 origSkyLin)
 {
 	float elev = saturate(viewDir.z);
@@ -458,21 +515,24 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float3 shFill = lerp(float3(0.42f, 0.46f, 0.55f), saturate(skylightCol.rgb * 0.72f + float3(0.24f, 0.27f, 0.34f)), 0.50f);
 	lit = lerp(lit, lit * shFill, shadowMask * shAmt * 0.78f);
 
-	// 4) Classic Lighting Direct Sun Warmth, Golden-Hour Glow, Tokuyoshi Specular-AA World Sheen & SkyLight Hemisphere
+	// 4) Classic Lighting Direct Sun Warmth, Golden-Hour Glow, Procedural 3D Micro-Relief & SkyLight Hemisphere
+	float microRoughDelta = 0.0f;
+	float3 Nshade = (matTag == 0u) ? EvalWorldMicroRelief(pix, posW, N, V, viewZ, rawSrgb, emissiveProtect, microRoughDelta) : N;
+	float ndotlShade = saturate(dot(Nshade, sunDirW.xyz));
 	float atm = (camPosW.w < 0.5f && matTag != 3u) ? skylightCol.w : 0.0f;
 	float goldenHour = smoothstep(0.46f, 0.14f, sunDirW.z) * smoothstep(0.02f, 0.10f, sunDirW.z) * (1.0f - lightMeta.w) * rainDamp;
-	float sunDirect = ndotl * csmVis * rainDamp * (lerp(0.46f, 0.14f, lightMeta.w) + goldenHour * 0.22f);
+	float sunDirect = ndotlShade * csmVis * rainDamp * (lerp(0.46f, 0.14f, lightMeta.w) + goldenHour * 0.22f);
 	float highlightGuard = 1.0f - smoothstep(0.45f, 0.92f, origLuma) * 0.55f;
 	lit += lit * sunColor.rgb * (sunDirect * atm * highlightGuard * (1.0f - emissiveProtect * 0.75f));
 
-	// Shimmer-free Tokuyoshi-clamped broad world sheen on sun-lit asphalt/stone/roofs (extra warm graze at Golden Hour!)
+	// Shimmer-free Tokuyoshi-clamped broad world sheen + procedural micro-relief glint on asphalt/stone/brick/roofs
 	if (matTag == 0u && camPosW.w < 0.5f && lightMeta.w < 0.75f && atm > 0.05f) {
 		float dayF = 1.0f - smoothstep(0.35f, 0.75f, lightMeta.w);
-		float surfRough = clamp(lerp(0.60f, 0.80f, saturate(origLuma * 1.4f)) + saturate(viewZ * 0.004f) * 0.16f, 0.60f, 0.95f);
-		float worldSpec = EvalGgxSpec(N, V, sunDirW.xyz, surfRough) * csmVis * rainDamp * dayF;
+		float surfRough = clamp(lerp(0.58f, 0.78f, saturate(origLuma * 1.4f)) + microRoughDelta + saturate(viewZ * 0.004f) * 0.16f, 0.46f, 0.95f);
+		float worldSpec = EvalGgxSpec(Nshade, V, sunDirW.xyz, surfRough) * csmVis * rainDamp * dayF;
 		float fresWorld = 0.02f + 0.12f * pow(1.0f - ndotv, 4.0f);
-		lit += sunColor.rgb * min(worldSpec * (0.22f + goldenHour * 0.24f + fresWorld * 0.80f), 0.65f) * atm * (1.0f - emissiveProtect);
-		lit += skyReflCol.rgb * (fresWorld * saturate(N.z) * 0.11f * aoFinal * atm);
+		lit += sunColor.rgb * min(worldSpec * (0.24f + goldenHour * 0.24f + fresWorld * 0.80f), 0.68f) * atm * (1.0f - emissiveProtect);
+		lit += skyReflCol.rgb * (fresWorld * saturate(Nshade.z) * 0.11f * aoFinal * atm);
 	}
 
 	// Universal Ground Bounce (Trilogy GlobalParams) & SkyLight Lower-Hemisphere Uplighting

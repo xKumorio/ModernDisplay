@@ -41,7 +41,7 @@ struct DisplayConfig {
 	bool          windowUiFix         = true;
 
 	// [Graphics] Trilogy Graphics Pipeline (3D-only, live 250ms INI hot-reload, 0% HUD impact)
-	bool          trilogyEnabled      = true;  // master toggle: 0 = pure vanilla D3D11, 1 = Trilogy ON
+	bool          trilogyEnabled      = false; // master toggle (default OFF): 0 = pure vanilla + optimizations (/md off), 1 = Trilogy ON (/md on)
 	bool          classicLighting     = true;  // 1 = VGD 2024 Classic Lighting (23 weathers x 24h)
 	int           msaaSamples         = 4;     // 0/1 = off, 2 = 2x MSAA, 4 = 4x Hardware MSAA + A2C (razor-sharp, 0 blur!)
 	int           anisoLevel          = 16;    // 1..16x Anisotropic Filtering on 3D textures (eliminates blurry roads!)

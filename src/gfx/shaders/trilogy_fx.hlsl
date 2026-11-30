@@ -160,6 +160,62 @@ float EvalGgxSpec(float3 N, float3 V, float3 L, float rough)
 	return (D * G) / (4.0f * ndotv * ndotl + 1e-4f) * ndotl;
 }
 
+// Procedural 0-MB GPU 3D Micro-Relief for dynamic streetlights, headlights & damp asphalt (zero shimmer!)
+float3 EvalWorldMicroRelief(int2 pix, float3 posW, float3 N, float3 V, float viewZ, float3 rawSrgb, out float outRoughDelta)
+{
+	outRoughDelta = 0.0f;
+	float distFade = 1.0f - smoothstep(10.0f, 30.0f, viewZ);
+	float angleFade = smoothstep(0.18f, 0.55f, saturate(dot(N, V)));
+	float maxC = max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b));
+	float minC = min(rawSrgb.r, min(rawSrgb.g, rawSrgb.b));
+	float sat = (maxC > 1e-4f) ? ((maxC - minC) / maxC) : 0.0f;
+	float emisGuard = 1.0f - smoothstep(0.84f, 0.98f, maxC);
+	float weight = distFade * angleFade * emisGuard * (1.0f - smoothstep(0.42f, 0.72f, sat));
+	if (weight <= 0.01f) return N;
+
+	int2 maxP = int2(sizeInv.xy) - 1;
+	int2 pL = clamp(pix + int2(-1,  0), 0, maxP);
+	int2 pR = clamp(pix + int2( 1,  0), 0, maxP);
+	int2 pU = clamp(pix + int2( 0, -1), 0, maxP);
+	int2 pD = clamp(pix + int2( 0,  1), 0, maxP);
+
+	float zTol = max(viewZ * 0.016f, 0.045f);
+	float wL = (abs(g_linDepth.Load(int3(pL, 0)) - viewZ) < zTol) ? 1.0f : 0.0f;
+	float wR = (abs(g_linDepth.Load(int3(pR, 0)) - viewZ) < zTol) ? 1.0f : 0.0f;
+	float wU = (abs(g_linDepth.Load(int3(pU, 0)) - viewZ) < zTol) ? 1.0f : 0.0f;
+	float wD = (abs(g_linDepth.Load(int3(pD, 0)) - viewZ) < zTol) ? 1.0f : 0.0f;
+	if ((wL + wR) < 0.5f || (wU + wD) < 0.5f) return N;
+
+	float lC = dot(rawSrgb, float3(0.299f, 0.587f, 0.114f));
+	float lL = (wL > 0.5f) ? dot(g_colorTex.Load(int3(pL, 0)).rgb, float3(0.299f, 0.587f, 0.114f)) : lC;
+	float lR = (wR > 0.5f) ? dot(g_colorTex.Load(int3(pR, 0)).rgb, float3(0.299f, 0.587f, 0.114f)) : lC;
+	float lU = (wU > 0.5f) ? dot(g_colorTex.Load(int3(pU, 0)).rgb, float3(0.299f, 0.587f, 0.114f)) : lC;
+	float lD = (wD > 0.5f) ? dot(g_colorTex.Load(int3(pD, 0)).rgb, float3(0.299f, 0.587f, 0.114f)) : lC;
+
+	float gx = clamp((lR - lL) * (wL * wR > 0.5f ? 0.5f : 1.0f), -0.22f, 0.22f);
+	float gy = clamp((lD - lU) * (wU * wD > 0.5f ? 0.5f : 1.0f), -0.22f, 0.22f);
+	float lap = lC - 0.25f * (lL + lR + lU + lD);
+	outRoughDelta = clamp(-lap * 1.15f, -0.09f, 0.12f) * weight;
+
+	float3 pRight = ReconstructWorldPos((float2(pR) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pR, 0)));
+	float3 pLeft  = ReconstructWorldPos((float2(pL) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pL, 0)));
+	float3 pDown  = ReconstructWorldPos((float2(pD) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pD, 0)));
+	float3 pUp    = ReconstructWorldPos((float2(pU) + 0.5f) * sizeInv.zw, g_hwDepth.Load(int3(pU, 0)));
+
+	float3 tX = (wR > 0.5f && wL > 0.5f) ? (pRight - pLeft) : ((wR > 0.5f) ? (pRight - posW) : (posW - pLeft));
+	float3 tY = (wD > 0.5f && wU > 0.5f) ? (pDown  - pUp)   : ((wD > 0.5f) ? (pDown  - posW) : (posW - pUp));
+	tX -= N * dot(tX, N);
+	tY -= N * dot(tY, N);
+	float lx2 = dot(tX, tX);
+	float ly2 = dot(tY, tY);
+	if (lx2 < 1e-8f || ly2 < 1e-8f) return N;
+	tX *= rsqrt(lx2);
+	tY *= rsqrt(ly2);
+
+	float strength = 1.65f * weight;
+	return normalize(N - tX * (gx * strength) - tY * (gy * strength));
+}
+
 // Trilogy M_RainDLSS World-Aligned Ground Raindrop Impact Ripples (0.64m scale, 3x3 cells, smooth Gaussian rings — ZERO shimmer!)
 // Returns xy = normal perturbation, z = visible subtle bright splash ring intensity
 float3 EvalRainRipples(float2 worldXY, float timeSec, float rainAmt, float distW)
@@ -448,10 +504,12 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	float3 geomN  = ReconstructNormalFromDepth(pix, posW);
 	float3 N      = (eLen2 > 0.15f) ? (encN * rsqrt(eLen2)) : geomN;
 	if (dot(N, V) < -0.25f) N = geomN;
-	float3 Nshade = N;
+	float microRoughDelta = 0.0f;
+	float3 Nrelief = (matTag == 0u) ? EvalWorldMicroRelief(pix, posW, N, V, viewZ, rawSrgb, microRoughDelta) : N;
+	float3 Nshade = Nrelief;
 
 	float ssrMask = 0.0f;
-	float surfRough = (matTag == 1u) ? 0.24f : 0.72f;
+	float surfRough = (matTag == 1u) ? 0.24f : clamp(0.72f + microRoughDelta, 0.45f, 0.92f);
 	float rainDamp  = 1.0f - saturate(weatherParams.x * 0.90f);
 	bool  sheltered = (ssrFlags.z > 0.5f);
 
@@ -502,16 +560,17 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 					float wetL = Luma(lit);
 					lit = lerp(lit, float3(wetL, wetL, wetL) * float3(0.86f, 0.94f, 1.06f), roadWet * 0.36f);
 
-					float3 Nwet = N;
+					// Smooth mirror puddles stay glassy flat while damp rough asphalt around them keeps tactile micro-relief!
+					float3 Nwet = normalize(lerp(Nrelief, N, puddleMask * 0.88f));
 					float  splash = 0.0f;
 					if (waterParams.w > 0.5f && weatherParams.x > 0.04f && !sheltered && distW < 26.0f) {
 						float3 rip = EvalRainRipples(posW.xy, depthTime.z, weatherParams.x, distW);
-						Nwet = normalize(float3(N.x + rip.x * puddleMask, N.y + rip.y * puddleMask, N.z));
+						Nwet = normalize(float3(Nwet.x + rip.x * puddleMask, Nwet.y + rip.y * puddleMask, Nwet.z));
 						splash = rip.z * (0.30f + 0.70f * puddleMask);
 					}
 					Nshade = Nwet;
 
-					float wetRough = clamp(lerp(0.38f, 0.14f, puddleMask) + (1.0f - distFade) * 0.25f, 0.14f, 0.65f);
+					float wetRough = clamp(lerp(0.38f, 0.14f, puddleMask) + microRoughDelta * (1.0f - puddleMask * 0.88f) + (1.0f - distFade) * 0.25f, 0.14f, 0.68f);
 					surfRough = lerp(surfRough, wetRough, roadWet);
 					float fresW = 0.04f + 0.96f * pow(1.0f - saturate(dot(Nwet, V)), 5.0f);
 					float3 envRefl = lerp(skyLower.rgb, skyReflCol.rgb, 0.55f);

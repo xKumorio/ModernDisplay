@@ -1254,7 +1254,7 @@ ID3D11BlendState *D3D11Executor::ResolveBlendState()
 	const bool hasSlotMatMask = (m_execSlot >= 0 && m_execSlot < 2) &&
 	                            (ShouldUseMsaaForPhase1() ? (m_slotMsaaMatMaskRtv[m_execSlot] != nullptr)
 	                                                      : (m_slotMatMaskRtv[m_execSlot] != nullptr));
-	const bool trackMatMask = !trackHud && !m_sawSnapshot && hasSlotMatMask &&
+	const bool trackMatMask = g_cfg.trilogyEnabled && !trackHud && !m_sawSnapshot && hasSlotMatMask &&
 	                          m_curRtTex[0] == m_slotColorTex[m_execSlot];
 	const bool additiveBlend = blendEn && (dstB == D3DBLEND_ONE);
 	const bool isRhw = (m_vdecl && m_vdecl->IsRhw());
@@ -4295,7 +4295,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	m_repScissor = m_curScissor;
 	m_repAfter3dColor = nullptr;
 	m_repHudRtv = nullptr;
-	m_repMatMaskRtv   = (m_execSlot >= 0 && m_execSlot < 2 && !m_sawSnapshot) ? m_slotMatMaskRtv[m_execSlot] : nullptr;
+	m_repMatMaskRtv   = (g_cfg.trilogyEnabled && m_execSlot >= 0 && m_execSlot < 2 && !m_sawSnapshot) ? m_slotMatMaskRtv[m_execSlot] : nullptr;
 	m_repMatMaskColor = (m_execSlot >= 0 && m_execSlot < 2 && !m_sawSnapshot) ? m_slotColorTex[m_execSlot]   : nullptr;
 	if (!isContinuation) {
 		if (m_msaaActive && m_slotMsaaMatMaskRtv[m_execSlot]) {

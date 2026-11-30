@@ -146,10 +146,10 @@ void __cdecl CmdModernDisplay(const char *params)
 			t.fps, t.pcLatMs, t.gpuMs, t.osQueueMs, t.iFlip ? "ON" : "OFF",
 			t.lowLatBackend ? t.lowLatBackend : "LowLat",
 			ReflexModeName(g_cfg.reflex), t.gameSleep ? "+Sleep" : "", fpsStr);
-		ChatPrintf("{CCCCCC}Render {FFFFFF}%ux%u {CCCCCC}-> output {FFFFFF}%ux%u @ %uHz {CCCCCC}| Backend {FFFFFF}%s {CCCCCC}| VSync {FFFFFF}%s {CCCCCC}| Focus {FFFFFF}%s",
+		ChatPrintf("{CCCCCC}Render {FFFFFF}%ux%u {CCCCCC}-> output {FFFFFF}%ux%u @ %uHz {CCCCCC}| Backend {FFFFFF}%s {CCCCCC}| Gfx {A8FFB0}%s {CCCCCC}| VSync {FFFFFF}%s",
 		           t.gameW, t.gameH, t.swapW, t.swapH, t.refreshHz, RenderBackendName(g_cfg.backend),
-		           g_cfg.vsync ? "ON" : "OFF", IsPresentationForeground(GetActiveGameWindow()) ? "ON" : "OFF");
-		ChatMsg("{CCCCCC}/md {FFFFFF}fps | bgfps | reflex | async | vsync | native | cache | managed | hiz | shot | scale | hud | windowed | uifix | backend | lang | prof | debug");
+		           g_cfg.trilogyEnabled ? "ON" : "OFF", g_cfg.vsync ? "ON" : "OFF");
+		ChatMsg("{CCCCCC}/md {FFFFFF}on | off | fps | bgfps | reflex | async | vsync | native | cache | managed | hiz | shot | scale | hud | windowed | uifix | backend | lang | prof");
 		return;
 	}
 
@@ -163,7 +163,19 @@ void __cdecl CmdModernDisplay(const char *params)
 		return atoi(s) != 0;
 	};
 
-	if (_stricmp(cmd, "fps") == 0 || _stricmp(cmd, "limit") == 0 || _stricmp(cmd, "cap") == 0) {
+	if (_stricmp(cmd, "on") == 0 || strcmp(cmd, "1") == 0) {
+		g_cfg.trilogyEnabled = true;
+		ConfigNotifyChanged();
+		ConfigSave();
+		ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Кастомная графика: {A8FFB0}ВКЛ {CCCCCC}(Trilogy Remaster)",
+		             "{FF6EC7}<" MD_NAME "> {FFFFFF}Custom graphics: {A8FFB0}ON {CCCCCC}(Trilogy Remaster)"));
+	} else if (_stricmp(cmd, "off") == 0 || strcmp(cmd, "0") == 0) {
+		g_cfg.trilogyEnabled = false;
+		ConfigNotifyChanged();
+		ConfigSave();
+		ChatMsg(MdTr("{FF6EC7}<" MD_NAME "> {FFFFFF}Кастомная графика: {FF9E9E}ВЫКЛ {CCCCCC}(оптимизации остались включены)",
+		             "{FF6EC7}<" MD_NAME "> {FFFFFF}Custom graphics: {FF9E9E}OFF {CCCCCC}(optimizations kept active)"));
+	} else if (_stricmp(cmd, "fps") == 0 || _stricmp(cmd, "limit") == 0 || _stricmp(cmd, "cap") == 0) {
 		if (!arg[0]) {
 			g_cfg.fpsLimit = (g_cfg.fpsLimit == 0) ? -1 : 0;
 		} else if (_stricmp(arg, "auto") == 0 || _stricmp(arg, "vrr") == 0) {
@@ -350,7 +362,7 @@ void __cdecl CmdModernDisplay(const char *params)
 			ChatPrintf("{CCCCCC}%s", c2);
 		}
 	} else {
-		ChatMsg("{FF6EC7}<" MD_NAME "> {CCCCCC}/md fps | bgfps | reflex | async | vsync | native | cache | managed | hiz | shot | scale | hud | windowed | uifix | backend | lang | prof | debug");
+		ChatMsg("{FF6EC7}<" MD_NAME "> {CCCCCC}/md on | off | fps | bgfps | reflex | async | vsync | native | cache | managed | hiz | shot | scale | hud | windowed | uifix | backend | lang | prof");
 	}
 }
 
