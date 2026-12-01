@@ -4729,15 +4729,13 @@ static void ClassifyRwTextureName(const char *rawName, uint8_t &outMatClass, boo
 		return;
 	}
 
-	// 4) Chrome, Steel, Weapons, Metal Fences, Pipes & Bridges (tag 6 -> true metallic PBR + cubemap!)
-	if (HasSubstrCi(rawName, "chrome") || HasSubstrCi(rawName, "metal") || HasSubstrCi(rawName, "steel") ||
-	    HasSubstrCi(rawName, "iron") || HasSubstrCi(rawName, "alum") || HasSubstrCi(rawName, "girder") ||
-	    HasSubstrCi(rawName, "hydrant") || HasSubstrCi(rawName, "pipe") || HasSubstrCi(rawName, "grate") ||
-	    HasSubstrCi(rawName, "deagle") || HasSubstrCi(rawName, "desert_eagle") || HasSubstrCi(rawName, "m4") ||
+	// 4) True Chrome & Firearm Textures (tag 6 -> metallic PBR; painted/brushed architectural metal/steel/iron doors
+	//    stay tag 0 with GPU auto-normal + roughness so elevator doors, frames & walls never turn into shiny tin foil!)
+	if (HasSubstrCi(rawName, "chrome") ||
+	    HasSubstrCi(rawName, "deagle") || HasSubstrCi(rawName, "desert_eagle") ||
 	    HasSubstrCi(rawName, "ak47") || HasSubstrCi(rawName, "shotg") || HasSubstrCi(rawName, "sniper") ||
 	    HasSubstrCi(rawName, "mp5") || HasSubstrCi(rawName, "uzi") || HasSubstrCi(rawName, "tec9") ||
-	    HasSubstrCi(rawName, "colt") || HasSubstrCi(rawName, "gun") || HasSubstrCi(rawName, "weapon") ||
-	    HasSubstrCi(rawName, "knife") || HasSubstrCi(rawName, "katana")) {
+	    HasSubstrCi(rawName, "colt") || HasSubstrCi(rawName, "knife") || HasSubstrCi(rawName, "katana")) {
 		outMatClass = 6u;
 		return;
 	}

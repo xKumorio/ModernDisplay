@@ -714,16 +714,17 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 			lit += rimCol * (colorLin + 0.012f) * (peach * rimStrength * dayWeight);
 		}
 	} else if (matTag == 6u) {
-		// True Metallic & Held Weapon PBR (RenderWeaponCB Deagle/M4/AK + Chrome/Steel/Hydrants/Bridges!):
-		// Gleaming blued steel / chrome with Live 360 HDR Cubemap reflection + crisp GGX metallic specular!
-		if (featureFlags2.x > 0.5f && camPosW.w < 0.5f) {
+		// True Metallic & Held Weapon PBR (RenderWeaponCB Deagle/M4/AK + Chrome):
+		// Never leak outdoor blue sky into sheltered rooms or SA-MP sky-box custom interiors (Z > 450m)!
+		bool isIndoorMetal = (camPosW.w > 0.5f) || (ssrFlags.z > 0.5f) || (camPosW.z > 450.0f);
+		if (featureFlags2.x > 0.5f && !isIndoorMetal) {
 			float roughM = (matRough > 0.01f) ? clamp(matRough * 0.82f, 0.16f, 0.42f) : 0.24f;
 			float3 R = reflect(-V, N);
 			float3 envM = lerp(skyLower.rgb, skyUpper.rgb, pow(saturate(R.z), 0.7f)) * (1.0f - lightMeta.w * 0.72f);
 			if (envCubeMeta.x > 0.5f) {
 				float mipM = lerp(0.8f, 3.2f, saturate((roughM - 0.14f) / 0.30f));
 				float3 liveCube = g_envCube.SampleLevel(g_smpLinear, float3(R.x, R.z, R.y), mipM).rgb;
-				envM = lerp(envM, liveCube, 0.85f);
+				envM = lerp(envM, liveCube, 0.65f);
 			}
 			float3 metalF0 = lerp(float3(0.48f, 0.50f, 0.54f), saturate(colorLin * 2.1f + 0.05f), 0.72f);
 			float3 metalFres = lerp(metalF0, float3(0.92f, 0.94f, 0.96f), pow(1.0f - ndotv, 4.5f));
@@ -733,8 +734,9 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		}
 	} else if (matTag == 7u) {
 		// Architectural Building Glass & Shopfronts (CBaseModelInfo glass + RwTexture windows):
-		// Live 360 HDR Cubemap reflections + crisp sun glint + warm interior golden glow at night!
-		if (featureFlags2.x > 0.5f && camPosW.w < 0.5f) {
+		// Never leak outdoor sky into sheltered rooms or SA-MP sky-box custom interiors (Z > 450m)!
+		bool isIndoorGlass = (camPosW.w > 0.5f) || (ssrFlags.z > 0.5f) || (camPosW.z > 450.0f);
+		if (featureFlags2.x > 0.5f && !isIndoorGlass) {
 			float3 R = reflect(-V, N);
 			float3 envG = lerp(skyLower.rgb, skyUpper.rgb, pow(saturate(R.z), 0.65f)) * (1.0f - lightMeta.w * 0.75f);
 			if (envCubeMeta.x > 0.5f) {
