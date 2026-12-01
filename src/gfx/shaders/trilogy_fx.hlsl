@@ -444,7 +444,7 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 
 	float hwDepth = g_hwDepth.Load(int3(pix, 0));
 	float viewZ   = g_linDepth.Load(int3(pix, 0));
-	bool  isSky   = (hwDepth >= 0.99985f) || (viewZ >= depthTime.y * 0.96f);
+	bool  isSky   = (hwDepth >= 0.99985f) || (viewZ >= depthTime.y * 0.996f);
 	float underW  = camFwdW.w;
 	float4 rawCol = g_colorTex.Load(int3(pix, 0));
 	float skyCov  = (weatherParams.z > 0.5f) ? rawCol.a : (isSky ? 1.0f : 0.0f);
@@ -673,27 +673,74 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		lit += lAcc * featureFlags2.y;
 	}
 
-	// 4) 2-Layer Exponential Height Fog (weighted by fgCov so MSAA sky edges stay 100% sharp!)
+	// 4) Cinema Atmospheric Aerial Perspective + Seamless Far-Clip Horizon Dissolve
+	//    (Matches EvalTrilogySky 1:1 at the horizon and dissolves geometry smoothly to 100%
+	//     along viewZ before farZ so distant buildings are NEVER sliced in half by far clip!)
 	[branch]
 	if (fogColor.w > 0.001f && camPosW.w < 0.5f && underW < 0.99f) {
-		float dFog = max(distW - max(fogParams.z, 18.0f), 0.0f);
+		float farZ = max(depthTime.y, 120.0f);
+		float dFog = max(distW - max(fogParams.z, 22.0f), 0.0f);
+
+		// A) Physically-based mid-range aerial perspective (smooth exponential height-integrated haze)
+		float aerialFog = 0.0f;
 		if (dFog > 0.0f) {
 			float dens = fogParams.x * fogColor.w;
-			float kFall = max(fogParams.y, 0.02f) * 0.014f;
+			float kFall = max(fogParams.y, 0.02f) * 0.0085f;
 			float z0 = max(camPosW.z, 0.0f);
 			float dz = posW.z - camPosW.z;
-			float expArg = clamp(dz * kFall, -8.0f, 8.0f);
+			float expArg = clamp(dz * kFall, -6.0f, 6.0f);
 			float hInt = (abs(expArg) > 1e-4f) ? ((1.0f - exp(-expArg)) / expArg) : 1.0f;
-			float fogAmt = 1.0f - exp(-max(dens * dFog * exp(-z0 * kFall) * hInt, 0.0f));
+			aerialFog = 1.0f - exp(-max(dens * dFog * exp(-z0 * kFall) * hInt, 0.0f));
 			if (uplightCol.w > 0.02f) {
 				float mf = Fbm3(posW.xy * 0.018f + float2(depthTime.z * 0.08f, depthTime.z * 0.03f));
-				fogAmt += mf * uplightCol.w * saturate(dFog / 90.0f) * 0.20f;
+				aerialFog += mf * uplightCol.w * saturate(dFog / 90.0f) * 0.16f;
 			}
-			fogAmt = min(fogAmt, fogParams.w) * (1.0f - underW) * fgCov;
-			float inScatter = pow(saturate(dot(rayDir, sunDirW.xyz)), 6.0f) * lerp(0.35f, 0.12f, lightMeta.w) * rainDamp;
-			float3 fCol = fogColor.rgb + sunColor.rgb * inScatter;
+			aerialFog = min(aerialFog, fogParams.w);
+		}
+
+		// B) Seamless Far-Clip Horizon Dissolve along viewZ (exact hardware clip-plane axis)
+		//    Starts gently at 56% of farZ and reaches 1.000 at 98.5% of farZ (C2 smootherstep).
+		float farStart = farZ * 0.56f;
+		float farEnd   = farZ * 0.985f;
+		float farT     = saturate((viewZ - farStart) / max(farEnd - farStart, 1.0f));
+		float farDissolve = farT * farT * farT * (farT * (farT * 6.0f - 15.0f) + 10.0f);
+		farDissolve *= saturate(fogColor.w * 2.5f);
+
+		float fogAmt = (1.0f - (1.0f - aerialFog) * (1.0f - farDissolve)) * (1.0f - underW) * fgCov;
+		if (fogAmt > 1e-4f) {
+			// Exact analytical sky color along rayDir (1:1 match with EvalTrilogySky at horizon!)
+			float elev = saturate(rayDir.z);
+			float3 skyTarget = lerp(skyUpper.rgb, skyLower.rgb, pow(1.0f - elev, 2.25f));
+			float horizGlow = pow(1.0f - elev, 5.2f) * (1.0f - lightMeta.w * 0.72f) * (1.0f - saturate(weatherParams.x * 0.85f));
+			skyTarget += lerp(skyLower.rgb, sunColor.rgb, 0.28f) * (horizGlow * 0.22f);
+
+			float cityGlow = skyLower.w * skylightCol.w;
+			if (cityGlow > 0.005f) {
+				float glowBand = pow(1.0f - elev, 5.0f) * smoothstep(-0.08f, 0.04f, rayDir.z);
+				skyTarget += float3(1.0f, 0.62f, 0.34f) * (cityGlow * glowBand * 0.34f);
+			}
+
+			float vDotS = saturate(dot(rayDir, sunDirW.xyz));
+			if (sunDirW.w < 0.5f) {
+				float sunAmt = max(sunColor.w, 0.20f) * (1.0f - saturate(weatherParams.x * 0.85f));
+				float mie = pow(vDotS, 6.0f) * 0.28f + pow(vDotS, 32.0f) * 0.35f;
+				skyTarget += sunColor.rgb * (mie * sunAmt * smoothstep(-0.04f, 0.08f, rayDir.z));
+			} else {
+				float moon = pow(vDotS, 24.0f) * 0.16f;
+				skyTarget += sunColor.rgb * (moon * (1.0f - saturate(weatherParams.x * 0.9f)) * smoothstep(0.0f, 0.08f, rayDir.z));
+			}
+
+			// Mid-range haze blends soft weather fogColor into skyTarget; far dissolve locks 100% to skyTarget
+			float inScatter = pow(vDotS, 6.0f) * lerp(0.30f, 0.10f, lightMeta.w) * rainDamp;
+			float3 nearHaze = lerp(fogColor.rgb + sunColor.rgb * inScatter, skyTarget, 0.45f);
+			float3 fCol = lerp(nearHaze, skyTarget, saturate(farDissolve * 1.35f));
+
+			// Subtle aerial-perspective contrast softening before full horizon melt
+			float litLuma = Luma(lit);
+			lit = lerp(lit, float3(litLuma, litLuma, litLuma), saturate(fogAmt * 0.32f));
+
 			lit = lerp(lit, fCol, fogAmt);
-			ssrMask *= (1.0f - fogAmt * 0.8f);
+			ssrMask *= (1.0f - fogAmt * 0.90f);
 		}
 	}
 

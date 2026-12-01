@@ -1709,7 +1709,10 @@ ID3D11PixelShader *D3D11Executor::SelectFfpPixelShader(uint32_t boundMask, uint3
                                                        uint32_t projMask, uint32_t &outSmpMask) const
 {
 	const bool specOn = (m_rs[D3DRS_SPECULARENABLE] != 0);
-	const bool fogOn  = (m_rs[D3DRS_FOGENABLE] != 0);
+	const bool suppressVanillaFog =
+		g_cfg.trilogyEnabled && !m_sawSnapshot && !m_execFrontEnd &&
+		m_execCsmCam && !m_execCsmCam->inInterior && (g_cfg.fogIntensity > 0.01f);
+	const bool fogOn  = (m_rs[D3DRS_FOGENABLE] != 0) && !suppressVanillaFog;
 	const uint32_t alphaFunc = m_rs[D3DRS_ALPHATESTENABLE] ? (m_rs[D3DRS_ALPHAFUNC] & 0xFu) : 0u;
 	const bool alphaTestOn = (alphaFunc != 0u && alphaFunc != D3DCMP_ALWAYS);
 
@@ -1998,7 +2001,10 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 		}
 	}
 	if (m_rs[D3DRS_SPECULARENABLE]) f |= (1u << 8);
-	if (m_rs[D3DRS_FOGENABLE]) {
+	const bool suppressVanillaFog =
+		g_cfg.trilogyEnabled && !m_sawSnapshot && !m_execFrontEnd &&
+		m_execCsmCam && !m_execCsmCam->inInterior && (g_cfg.fogIntensity > 0.01f);
+	if (m_rs[D3DRS_FOGENABLE] && !suppressVanillaFog) {
 		f |= (1u << 9);
 		const DWORD tblFog = m_rs[D3DRS_FOGTABLEMODE] & 3u;
 		if (tblFog != D3DFOG_NONE)

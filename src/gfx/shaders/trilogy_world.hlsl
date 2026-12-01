@@ -449,7 +449,7 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 
 	float hwDepth = g_hwDepth.Load(int3(pix, 0));
 	float viewZ   = g_linDepth.Load(int3(pix, 0));
-	bool  isSky   = (hwDepth >= 0.99985f) || (viewZ >= depthTime.y * 0.992f);
+	bool  isSky   = (hwDepth >= 0.99985f) || (viewZ >= depthTime.y * 0.996f);
 	float skyCov  = (weatherParams.z > 0.5f) ? rawCol.a : (isSky ? 1.0f : 0.0f);
 	if (isSky) skyCov = 1.0f;
 

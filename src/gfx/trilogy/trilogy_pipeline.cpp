@@ -716,9 +716,9 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	sunC[1] = LerpF(sunC[1], 0.52f, nightClock) * stormSunFade;
 	sunC[2] = LerpF(sunC[2], 0.72f, nightClock) * stormSunFade;
 
-	float fogDens  = LerpF(0.0018f + rainC * 0.0026f, 0.0044f, foggyBlend);
-	float fogStart = LerpF(LerpF(44.0f, 26.0f, rainC), 24.0f, foggyBlend);
-	float fogMaxOp = LerpF(0.40f + rainC * 0.20f, 0.62f, foggyBlend);
+	float fogDens  = LerpF(0.0014f + rainC * 0.0024f, 0.0042f, foggyBlend);
+	float fogStart = LerpF(LerpF(48.0f, 26.0f, rainC), 22.0f, foggyBlend);
+	float fogMaxOp = LerpF(0.44f + rainC * 0.22f, 0.72f, foggyBlend);
 
 	// Stars strictly gated by dark night sky & clear weather (never leak onto sunset or rain clouds!)
 	const float skyUpLuma = skyUp[0] * 0.2126f + skyUp[1] * 0.7152f + skyUp[2] * 0.0722f;
