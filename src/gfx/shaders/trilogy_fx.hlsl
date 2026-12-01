@@ -542,10 +542,10 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 			float ndvCar = saturate(dot(N, V));
 			float underGuard = (matTag == 4u || matTag == 7u) ? smoothstep(-0.35f, 0.05f, N.z) : smoothstep(-0.55f, -0.10f, N.z);
 			float fresCoat = (matTag == 4u)
-				? (0.045f + 0.55f * pow(1.0f - ndvCar, 4.5f))
+				? (0.04f + 0.52f * pow(1.0f - ndvCar, 5.0f))
 				: ((matTag == 7u)
-					? (0.06f + 0.64f * pow(1.0f - ndvCar, 4.2f))
-					: (0.055f + 0.68f * pow(1.0f - ndvCar, 4.2f)));
+					? (0.05f + 0.58f * pow(1.0f - ndvCar, 4.5f))
+					: (0.04f + 0.56f * pow(1.0f - ndvCar, 5.0f)));
 			ssrMask = saturate(fresCoat * underGuard) * tagCov * fgCov;
 		}
 

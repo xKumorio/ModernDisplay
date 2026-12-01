@@ -1964,7 +1964,7 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 			const bool hasEnv1 = (stg1Op == D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u) && (tfMax >= 8u);
 			const bool hasEnv2 = (stg1Op > D3DTOP_DISABLE) && (stg1Op != D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u);
 			const bool isGlossyCar = hasEnv1 || hasEnv2 || hasSpec;
-			const bool isCarGlass = blendEn && !additiveBlend && zWrite && (m_mat.Diffuse.a < 0.99f);
+			const bool isCarGlass = blendEn && !additiveBlend && ((zWrite && m_mat.Diffuse.a < 0.98f) || texCls == 7u);
 			if (isCarGlass) {
 				effTag = 4u;
 				if (g_cfg.trilogyEnabled && g_cfg.carPbr) cleanCarFfp = true;
@@ -4622,7 +4622,7 @@ void D3D11Executor::RenderEnvCubemapFace(ID3D11DeviceContext *ctx, ID3D11DeviceC
 		memcpy(fcb.mViewProj, vpMat, 64);
 		memcpy(fcb.mInvViewProj, invVpRelF, 64);
 		fcb.probePosMinDist[0] = px; fcb.probePosMinDist[1] = py; fcb.probePosMinDist[2] = pz;
-		fcb.probePosMinDist[3] = 2.65f * 2.65f; // skip own car body/interior within 2.65m of probe!
+		fcb.probePosMinDist[3] = 6.5f * 6.5f; // skip own car/truck/helicopter fuselage within 6.5m of probe!
 		fcb.sunDirNight[0] = cam.sunDirWorld[0]; fcb.sunDirNight[1] = cam.sunDirWorld[1];
 		fcb.sunDirNight[2] = cam.sunDirWorld[2]; fcb.sunDirNight[3] = nightBlend;
 		fcb.skyTopCol[0] = topCal[0]; fcb.skyTopCol[1] = topCal[1]; fcb.skyTopCol[2] = topCal[2]; fcb.skyTopCol[3] = cam.timeSec;

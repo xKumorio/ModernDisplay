@@ -594,10 +594,10 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 			float underGuard = smoothstep(-0.55f, -0.10f, N.z);
 			float extScale = (camPosW.w < 0.5f) ? 1.0f : 0.25f;
 
-			// 1) Subtle proportional UE4 SkyLight hemisphere fill on shaded colored panels (black cars stay obsidian!)
+			// 1) Keep deep obsidian black & crisp panel contrast (avoid double ambient wash on car paint!)
 			if (camPosW.w < 0.5f) {
 				float shadeLift = (1.0f - ndotl * csmVis * 0.65f) * dayWeight * atm * aoFinal;
-				lit += colorLin * hemiTint * (0.28f * shadeLift * glossMask);
+				lit += colorLin * hemiTint * (0.06f * shadeLift * glossMask);
 			}
 
 			// 2) Fallback dual-layer UE4 ClearCoat environment reflection ONLY when SSR pass is disabled
@@ -646,12 +646,12 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 				float3 skyAvg = lerp(lowHdr * 1.05f, upHdr * 1.25f, saturate(bDir.z * 0.8f + 0.2f));
 				float3 broadEnv = lerp(gNear * 0.90f, skyAvg * 1.25f, smoothstep(-0.35f, 0.40f, bDir.z));
 				float pLuma = Luma(colorLin);
-				float f0Scale = lerp(2.1f, 0.72f, saturate(pLuma * 2.4f));
+				float f0Scale = lerp(1.65f, 0.58f, saturate(pLuma * 2.4f));
 				float3 metalF0 = saturate(colorLin * f0Scale);
-				float3 metalFres = lerp(metalF0, saturate(metalF0 * 1.25f + 0.02f * saturate(pLuma * 15.0f)), pow(1.0f - ndotv, 3.0f));
-				float3 bodyCol = lit * 0.80f + broadEnv * metalFres * (0.85f * glossMask * underGuard * extScale);
-				float fresCoat = (0.055f + 0.68f * pow(1.0f - ndotv, 4.2f)) * glossMask * underGuard * extScale;
-				lit = bodyCol * (1.0f - fresCoat * 0.72f) + sharpEnv * fresCoat;
+				float3 metalFres = lerp(metalF0, saturate(metalF0 * 1.18f + 0.015f * saturate(pLuma * 15.0f)), pow(1.0f - ndotv, 3.5f));
+				float3 bodyCol = lit * 0.88f + broadEnv * metalFres * (0.42f * glossMask * underGuard * extScale);
+				float fresCoat = (0.04f + 0.56f * pow(1.0f - ndotv, 5.0f)) * glossMask * underGuard * extScale;
+				lit = bodyCol * (1.0f - fresCoat * 0.78f) + sharpEnv * fresCoat;
 			}
 
 			if (camPosW.w < 0.5f) {
