@@ -316,8 +316,7 @@ float3 EvalTrilogyWater(float3 posW, float3 V, float dist, float3 baseLin, float
 	return col;
 }
 
-// Crisp World-Anchored 3D Cylindrical Rain Sheets (2 depth shells, depth-occluded, lit by sky + local lights!)
-// Anchored to world azimuth & camera motion -> true 3D rain curtain with zero milky fog veil!
+// Razor-Thin World-Anchored 3D Rain Threads (3 depth shells, 1.2-2px wide, depth-occluded, lit by sky + local lights)
 float3 EvalRainStreaks(float3 rayDir, float viewZ, float rainAmt, float3 baseLit, float underW)
 {
 	float dryMask = 1.0f - saturate(underW * 2.0f);
@@ -328,55 +327,57 @@ float3 EvalRainStreaks(float3 rayDir, float viewZ, float rainAmt, float3 baseLit
 	float az = atan2(rayDir.y, rayDir.x); // [-PI, PI]
 	float elev = rayDir.z / horizLen;
 	// Fade cleanly straight up/down so cylindrical poles never pinch
-	float poleFade = smoothstep(0.18f, 0.55f, horizLen);
+	float poleFade = smoothstep(0.22f, 0.58f, horizLen);
 	if (poleFade <= 0.01f) return float3(0.0f, 0.0f, 0.0f);
 
 	float t = depthTime.z;
 	float totalDrop = 0.0f;
-	// 2 depth shells: near (5.5m) & mid (12.5m), strictly depth-occluded by viewZ!
+	// 3 depth shells: near (4.5m), mid (10m), far (19m), strictly depth-occluded by viewZ.
+	// At ~70 deg HFOV (~1/5 of 2*PI), colScale 260/440/680 gives ~50/85/132 columns across screen,
+	// so streakW 0.026..0.042 renders crisp 1.2-2.0px threads instead of wide bars.
 	[unroll]
-	for (int layer = 0; layer < 2; ++layer) {
-		float shellDist = (layer == 0) ? 5.5f : 12.5f;
-		float depthVis = smoothstep(shellDist - 1.5f, shellDist + 2.0f, viewZ);
+	for (int layer = 0; layer < 3; ++layer) {
+		float shellDist = (layer == 0) ? 4.5f   : ((layer == 1) ? 10.0f  : 19.0f);
+		float depthVis = smoothstep(shellDist - 1.2f, shellDist + 2.0f, viewZ);
 		if (depthVis <= 0.01f) continue;
 
-		float colScale = (layer == 0) ? 46.0f : 82.0f;
-		float rowScale = (layer == 0) ? 2.6f  : 4.4f;
-		float fallSpeed = (layer == 0) ? 4.8f : 3.6f;
-		float windSlant = (layer == 0) ? 0.12f : 0.09f;
+		float colScale  = (layer == 0) ? 260.0f : ((layer == 1) ? 440.0f : 680.0f);
+		float rowScale  = (layer == 0) ? 4.5f   : ((layer == 1) ? 8.0f   : 13.0f);
+		float fallSpeed = (layer == 0) ? 10.5f  : ((layer == 1) ? 8.0f   : 6.0f);
+		float windAngle = (layer == 0) ? 0.085f : ((layer == 1) ? 0.075f : 0.065f); // ~4-5 deg natural wind tilt in radians
 
-		// World-anchored UV with subtle camera parallax + wind slant
-		float u = (az * (colScale / (2.0f * PI))) + elev * (colScale * windSlant) + (float)layer * 17.3f;
-		float v = elev * rowScale + t * fallSpeed + (camPosW.z * 0.15f);
+		// Both az & elev in radians before mapping to 2*PI circumference -> exact ~5 deg slant
+		float u = ((az + elev * windAngle) * (colScale / (2.0f * PI))) + (float)layer * 37.3f;
+		float v = elev * rowScale + t * fallSpeed + (camPosW.z * 0.22f);
 
 		float colId = floor(u);
 		float colF  = frac(u) - 0.5f;
 		float colRnd = Hash21(float2(colId, (float)layer * 31.7f + 5.1f));
 		// Per-column vertical offset & speed variation
-		float vShift = v + colRnd * 19.7f + t * (colRnd * 1.4f);
+		float vShift = v + colRnd * 23.7f + t * (colRnd * 1.8f);
 		float rowId = floor(vShift);
 		float rowF  = frac(vShift);
 		float dropRnd = Hash21(float2(colId, rowId + (float)layer * 53.3f));
 
-		// Stochastic density controlled by rainAmt (sparse drizzle -> dense storm!)
-		float occ = lerp(0.18f, 0.52f, saturate(rainAmt));
+		// Stochastic density controlled by rainAmt (delicate drizzle -> dense storm)
+		float occ = lerp(0.10f, 0.34f, saturate(rainAmt));
 		if (dropRnd < occ) {
-			float xOff = (Hash21(float2(colId * 3.1f, rowId * 7.3f)) - 0.5f) * 0.55f;
+			float xOff = (Hash21(float2(colId * 3.1f, rowId * 7.3f)) - 0.5f) * 0.65f;
 			float dx = abs(colF - xOff);
-			float streakW = (layer == 0) ? 0.075f : 0.095f;
-			float xMask = smoothstep(streakW, streakW * 0.15f, dx);
-			// Tapered raindrop tail (bright head at bottom, soft fading tail upward)
-			float yMask = smoothstep(0.0f, 0.16f, rowF) * (1.0f - smoothstep(0.28f, 0.92f, rowF));
-			float layerW = (layer == 0) ? 0.72f : 0.45f;
-			totalDrop += xMask * yMask * depthVis * layerW * (0.55f + 0.45f * frac(dropRnd * 13.7f));
+			float streakW = (layer == 0) ? 0.028f : ((layer == 1) ? 0.036f : 0.044f);
+			float xMask = smoothstep(streakW, streakW * 0.12f, dx);
+			// Crisp tapered raindrop thread (brighter lower head, thin fading upper tail)
+			float yMask = smoothstep(0.02f, 0.14f, rowF) * (1.0f - smoothstep(0.22f, 0.78f, rowF));
+			float layerW = (layer == 0) ? 0.58f : ((layer == 1) ? 0.38f : 0.22f);
+			totalDrop += xMask * yMask * depthVis * layerW * (0.45f + 0.55f * frac(dropRnd * 13.7f));
 		}
 	}
 
-	// Illuminated by sky + subtle catch of local streetlamp/headlight brightness (never flat milky grey!)
-	float3 rainCol = lerp(float3(0.22f, 0.26f, 0.32f), skyLower.rgb * 1.35f + float3(0.12f, 0.15f, 0.20f), 0.65f);
-	float localLight = saturate(Luma(baseLit) * 1.8f);
-	rainCol = rainCol * lerp(0.45f, 1.0f, 1.0f - lightMeta.w * 0.55f) + baseLit * (0.55f * localLight);
-	return rainCol * (saturate(totalDrop) * saturate(rainAmt * 1.25f) * poleFade * dryMask * 0.42f);
+	// Delicate silvery threads catching sky + local headlights/streetlamps (never milky bars!)
+	float3 rainCol = lerp(float3(0.20f, 0.24f, 0.30f), skyLower.rgb * 1.20f + float3(0.10f, 0.13f, 0.18f), 0.60f);
+	float localLight = saturate(Luma(baseLit) * 1.6f);
+	rainCol = rainCol * lerp(0.42f, 1.0f, 1.0f - lightMeta.w * 0.55f) + baseLit * (0.50f * localLight);
+	return rainCol * (saturate(totalDrop) * saturate(rainAmt * 1.2f) * poleFade * dryMask * 0.30f);
 }
 
 float EvalLightContactShadow(float3 posW, float3 N, float3 L, float lightDist, float viewZ, float2 pix)
