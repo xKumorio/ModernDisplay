@@ -359,7 +359,9 @@ void cs_denoise(uint3 tid : SV_DispatchThreadID)
 		int2 sPix = clamp(int2(tid.xy) + int2(offPx), int2(0, 0), int2((int)fullW - 1, (int)fullH - 1));
 		float sZ = t_fullDepth.Load(int3(sPix, 0));
 		float2 sUV = centerUV + offPx * g_sizeInv.zw;
-		float sAO = t_aoSrc.SampleLevel(s_linearClamp, saturate(sUV), 0);
+		float sAO = (g_passDir.z > 0.5)
+			? t_aoSrc.SampleLevel(s_pointClamp, saturate(sUV), 0)
+			: t_aoSrc.SampleLevel(s_linearClamp, saturate(sUV), 0);
 
 		float depthDiff = abs(sZ - centerZ);
 		float w = kGauss7[i + 3] * exp(-depthDiff * invDepthSigma);

@@ -18,7 +18,8 @@ Texture2D<float4> g_tex1      : register(t1); // trace: colorSrgb | temporal: ss
 Texture2D<float>  g_hwDepth   : register(t2);
 Texture2D<float>  g_linDepth  : register(t3); // 4-mip linear depth pyramid
 Texture2D<float4> g_matMask   : register(t4); // 16-bit smooth normal + packed matTag/cov/rough
-Texture2D<float>  g_prevDepth : register(t5);
+Texture2D<float>  g_prevDepth  : register(t5);
+Texture2D<float4> g_albedoSrgb : register(t6);
 
 SamplerState g_smpPoint  : register(s0);
 SamplerState g_smpLinear : register(s1);
@@ -139,6 +140,11 @@ void cs_ssgi_trace(uint3 dtid : SV_DispatchThreadID)
 			float dz = curZ - sceneZ;
 			float thick = clamp(0.45f + curZ * 0.065f, 0.45f, 4.5f);
 			if (dz > 0.06f && dz < thick && sceneZ < camPosW.w * 0.92f) {
+				// Reject back-facing wall hits so bright sunlit exteriors never bleed through thin walls!
+				float3 hitN = g_matMask.SampleLevel(g_smpPoint, suv, 0).rgb * 2.0f - 1.0f;
+				float hn2 = dot(hitN, hitN);
+				if (hn2 > 0.15f && dot(hitN * rsqrt(hn2), -dirW) < -0.15f) continue;
+
 				float3 hitRad = g_tex0.SampleLevel(g_smpLinear, suv, 0).rgb;
 				// Clamp extreme HDR fireflies (sun glints) so GI stays smooth & noise-free!
 				float radLuma = dot(hitRad, float3(0.2126f, 0.7152f, 0.0722f));
@@ -287,15 +293,16 @@ void cs_ssgi_composite(uint3 dtid : SV_DispatchThreadID)
 	}
 	float3 giBounce = giSum / max(wSum, 1e-4f);
 
-	// Strictly energy-conserving diffuse bounce: proportional ONLY to real surface linear albedo!
-	// ZERO constant grey lift (+0.04 / 0.45 floor removed) so black cars, shadows & dark doors stay rich and deep!
+	// Strictly energy-conserving diffuse bounce using TRUE linear surface albedo (m_colorCopySrv at t6)!
+	// Shadowed light walls catch rich indirect color bounce while black cars & dark shadows stay deep obsidian!
 	float3 hdrL = max(hdr.rgb, 0.0f);
 	float  luma = dot(hdrL, float3(0.2126f, 0.7152f, 0.0722f));
-	float3 bounceAlbedo = saturate(hdrL * 1.15f);
-	if (matTag == 1u) bounceAlbedo *= 0.40f; // Cars keep sleek glossy depth while catching subtle neon/street bounce
-	float hiGuard = 1.0f - smoothstep(0.55f, 1.65f, luma) * 0.72f;
-	float nightBoost = lerp(0.55f, 1.15f, saturate(ssgiParams.w));
-	hdr.rgb += bounceAlbedo * giBounce * (ssgiParams.y * nightBoost * hiGuard * 0.38f);
+	float3 rawSrgb = g_albedoSrgb.Load(int3(dtid.xy, 0)).rgb;
+	float3 surfAlb = pow(max(rawSrgb, 0.0f), 2.2f);
+	float3 bounceAlbedo = surfAlb * ((matTag == 1u) ? 0.35f : 1.0f);
+	float hiGuard = 1.0f - smoothstep(0.55f, 1.65f, luma) * 0.75f;
+	float nightBoost = lerp(0.55f, 1.10f, saturate(ssgiParams.w));
+	hdr.rgb += bounceAlbedo * giBounce * (ssgiParams.y * nightBoost * hiGuard * 0.42f);
 
 	g_out[dtid.xy] = hdr; // preserves hdr.a (ssrMask) intact!
 }

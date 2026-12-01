@@ -221,7 +221,7 @@ void cs_bloom_prefilter(uint3 dtid : SV_DispatchThreadID)
 	float soft   = clamp(br - thresh + knee, 0.0f, 2.0f * knee);
 	soft = (soft * soft) / max(4.0f * knee, 1e-4f);
 	float contrib = max(soft, br - thresh) / max(br, 1e-4f);
-	float3 outC = min(c * contrib, 8.0f);
+	float3 outC = min(c * contrib, 4.5f);
 	g_outTex[dtid.xy] = float4(max(outC, 0.0f), 1.0f);
 }
 
@@ -281,8 +281,9 @@ void cs_bloom_up(uint3 dtid : SV_DispatchThreadID)
 		g_srcTex.SampleLevel(g_smpLinear, uv + float2( d.x, -d.y), 0).rgb * 1.0f;
 	up /= 16.0f;
 
+	// Energy-conserving Kawase/UE4 pyramid blend (prevents 3.05x broad headlight/road bloom blowup!)
 	float3 baseMip = g_histTex.Load(int3(dtid.xy, 0)).rgb;
-	g_outTex[dtid.xy] = float4(baseMip + up * bloomParams.w, 1.0f);
+	g_outTex[dtid.xy] = float4(lerp(baseMip, up, bloomParams.w), 1.0f);
 }
 
 // ============================================================================
@@ -304,14 +305,11 @@ float3 EvalUe4Aces(float3 x)
 		-0.00327f, -0.07276f,  1.07602f
 	);
 
-	// Tier-1 Filmic ACES AP1 S-curve: clean deep blacks (subtle toe), rich punchy midtones & silky HDR highlight rolloff!
+	// Authentic Stephen Hill ACES RRT+ODT AP1 fit: crisp deep blacks, punchy midtones, clean pure whites & silky HDR rolloff!
 	float3 v = mul(ACESInputMat, max(x, 0.0f));
-	float3 a = v * (0.98f + v * 0.82f);
-	float3 b = 1.0f + v * 1.10f + v * v * 0.80f;
-	float3 mapped = a / max(b, 1e-5f);
-	// Subtle filmic toe keeps deep shadows crisp and obsidian without crushing readable darks
-	mapped = mapped * (mapped + 0.032f) / (mapped + 0.044f);
-	return saturate(mul(ACESOutputMat, mapped));
+	float3 a = v * (v + 0.0245786f) - 0.000090537f;
+	float3 b = v * (0.983729f * v + 0.4329510f) + 0.238081f;
+	return saturate(mul(ACESOutputMat, max(a / max(b, 1e-5f), 0.0f)));
 }
 
 [numthreads(8, 8, 1)]
@@ -350,10 +348,10 @@ void cs_tonemap(uint3 dtid : SV_DispatchThreadID)
 		hdr = clamp(hdr + diff * (sharpen * 0.55f * edgeLimit), mn, mx);
 	}
 
-	// Add 5-mip Gaussian HDR Bloom (threshold matches C++ runBloom > 0.005f!)
+	// Add 5-mip energy-conserving Gaussian HDR Bloom
 	if (bloomParams.z > 0.005f) {
 		float3 bloom = g_histTex.SampleLevel(g_smpLinear, uv, 0).rgb;
-		hdr += bloom * (bloomParams.z * 0.14f);
+		hdr += bloom * (bloomParams.z * 0.22f);
 	}
 
 	// Fixed predictable exposure + Trilogy 6250K White Balance
@@ -373,13 +371,14 @@ void cs_tonemap(uint3 dtid : SV_DispatchThreadID)
 		col = saturate(hdr);
 	}
 
-	// Linear -> sRGB
-	float3 srgb = pow(max(col, 0.0f), 1.0f / 2.2f);
+	// Exact IEC 61966-2-1 Linear -> sRGB OETF (eliminates +8/255 milky shadow lift from pow(1/2.2)!)
+	float3 cLin = max(col, 0.0f);
+	float3 srgb = (cLin <= 0.0031308f) ? (cLin * 12.92f) : (1.055f * pow(cLin, 1.0f / 2.4f) - 0.055f);
 
-	// Static dither when full jittered TAA is off (eliminates 1-LSB temporal buzz on dark surfaces!)
+	// True TPDF dither (independent spatial offset on r2 even when TAA=0 -> zero banding!)
 	float dFrame = isFullTaa ? taaParams.z : 0.0f;
 	float r1 = frac(52.9829189f * frac(dot(float2(pix) + float2(dFrame * 5.588238f, 0.0f), float2(0.06711056f, 0.00583715f))));
-	float r2 = frac(52.9829189f * frac(dot(float2(pix) + float2(0.0f, dFrame * 3.141593f), float2(0.06711056f, 0.00583715f))));
+	float r2 = frac(52.9829189f * frac(dot(float2(pix) + float2(17.0f, 31.0f + dFrame * 3.141593f), float2(0.06711056f, 0.00583715f))));
 	float dither = (r1 + r2 - 1.0f) * (0.75f / 255.0f);
 	srgb = saturate(srgb + dither);
 

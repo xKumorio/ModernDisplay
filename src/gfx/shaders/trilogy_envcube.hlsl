@@ -107,7 +107,11 @@ EnvPsIn vs_envcube_world(EnvVsIn inp, uint instId : SV_InstanceID)
 			float nl = dot(nw, nw);
 			if (nl > 1e-8f) ndl = saturate(dot(nw * rsqrt(nl), sunDirNight.xyz)) * 0.72f + 0.28f;
 		}
-		c = saturate(eCol + aCol + dCol * ndl);
+		float dayC = 1.0f - saturate(sunDirNight.w);
+		float dryF = 1.0f - saturate(skyBotCol.w * 0.85f);
+		float sunInt = lerp(0.10f, 0.76f, dayC * (0.35f + 0.65f * dryF));
+		float ambInt = lerp(0.08f, 0.34f, dayC);
+		c = saturate(eCol + aCol * ambInt + dCol * (ndl * sunInt));
 		a = (pf & (1u << 5)) ? ((pf & (1u << 2)) ? inp.diffuse.a : 1.0f) : matDiff.a;
 	} else if (pf & (1u << 2)) {
 		c = inp.diffuse.rgb;
@@ -119,9 +123,10 @@ EnvPsIn vs_envcube_world(EnvVsIn inp, uint instId : SV_InstanceID)
 
 float4 ps_envcube_world(EnvPsIn inp) : SV_TARGET0
 {
-	// Skip player's own vehicle body/interior around the probe so cars reflect the world cleanly!
+	// Cylindrical self-car exclusion: skips own car body/interior while KEEPING the asphalt road & curbs beneath the car!
 	float dist2 = dot(inp.relPosW, inp.relPosW);
-	if (dist2 < probePosMinDist.w) discard;
+	float horiz2 = dot(inp.relPosW.xy, inp.relPosW.xy);
+	if (horiz2 < probePosMinDist.w && inp.relPosW.z > -0.65f && inp.relPosW.z < 2.6f) discard;
 
 	uint pf = drawInfo.z;
 	float4 tex = (pf & 1u) ? g_tex0.Sample(g_smp0, inp.uv) : float4(1.0f, 1.0f, 1.0f, 1.0f);
@@ -131,11 +136,13 @@ float4 ps_envcube_world(EnvPsIn inp) : SV_TARGET0
 		if (col.a < aRef) discard;
 	}
 
-	// Convert sRGB to Linear HDR; preserve bright neon/windows/signs at night!
+	// Convert sRGB to Linear HDR; boost only genuinely colorful/luminous neon & lit windows at night (never white walls!)
 	float3 lin = pow(max(col.rgb, 0.0f), 2.2f);
 	float peak = max(col.r, max(col.g, col.b));
+	float mn   = min(col.r, min(col.g, col.b));
+	float sat  = (peak > 1e-4f) ? ((peak - mn) / peak) : 0.0f;
 	float nightF = saturate(sunDirNight.w);
-	float emisBoost = smoothstep(0.80f, 0.96f, peak) * (1.0f + nightF * 2.2f);
+	float emisBoost = smoothstep(0.86f, 0.98f, peak) * (0.35f + 0.65f * sat) * (0.5f + nightF * 1.8f);
 	lin *= (1.0f + emisBoost);
 
 	// Distance aerial fade into horizon sky while keeping nearby buildings sharp & high-contrast

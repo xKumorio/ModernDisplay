@@ -1964,12 +1964,17 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 			const bool hasEnv1 = (stg1Op == D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u) && (tfMax >= 8u);
 			const bool hasEnv2 = (stg1Op > D3DTOP_DISABLE) && (stg1Op != D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u);
 			const bool isGlossyCar = hasEnv1 || hasEnv2 || hasSpec;
-			const bool isCarGlass = blendEn && !additiveBlend && ((zWrite && m_mat.Diffuse.a < 0.98f) || texCls == 7u);
+			const bool isCarGlass = blendEn && !additiveBlend && (texCls == 7u || (m_mat.Diffuse.a < 0.96f && (isGlossyCar || m_mat.Diffuse.a >= 0.15f)));
 			if (isCarGlass) {
 				effTag = 4u;
 				if (g_cfg.trilogyEnabled && g_cfg.carPbr) cleanCarFfp = true;
 			} else if (texCls == 8u) {
 				effTag = 8u; // Vehicle headlight/taillight emissive lenses
+			} else if (texCls == 10u) {
+				effTag = 0u; // Rubber tires, seats, dashboards & matte trim stay genuinely matte!
+			} else if (texCls == 6u) {
+				effTag = 6u; // True chrome bumpers, rims & exhausts
+				if (g_cfg.trilogyEnabled && g_cfg.carPbr) cleanCarFfp = true;
 			} else if (!isGlossyCar) {
 				effTag = 0u;
 			} else if (g_cfg.trilogyEnabled && g_cfg.carPbr && (!blendEn || zWrite)) {
@@ -4538,6 +4543,7 @@ void D3D11Executor::RenderEnvCubemapFace(ID3D11DeviceContext *ctx, ID3D11DeviceC
 	const float nightBlend = (cam.clockHours < 5.0f || cam.clockHours >= 21.0f) ? 1.0f :
 	                         ((cam.clockHours < 6.5f) ? (1.0f - (cam.clockHours - 5.0f) / 1.5f) :
 	                          ((cam.clockHours >= 19.5f) ? ((cam.clockHours - 19.5f) / 1.5f) : 0.0f));
+	const float dryF = 1.0f - ((cam.rain * 0.85f > 1.0f) ? 1.0f : (cam.rain * 0.85f < 0.0f ? 0.0f : cam.rain * 0.85f));
 	auto srgbToLin = [](float c) -> float { return (c > 0.0f) ? powf(c, 2.2f) : 0.0f; };
 	auto calRefl = [&](const float raw[3], float maxSat, float targetLuma, float outC[3]) {
 		float r = srgbToLin(raw[0]), g = srgbToLin(raw[1]), b = srgbToLin(raw[2]);
@@ -4555,12 +4561,21 @@ void D3D11Executor::RenderEnvCubemapFace(ID3D11DeviceContext *ctx, ID3D11DeviceC
 		float des = bl + ((bl + (targetLuma - bl) * 0.75f) - bl) * dayC;
 		float mul = des / bl;
 		if (mul < 0.35f) mul = 0.35f;
-		if (mul > 3.2f) mul = 3.2f;
+		if (mul > 1.85f) mul = 1.85f;
 		outC[0] = r * mul; outC[1] = g * mul; outC[2] = b * mul;
 	};
 	float topCal[3], botCal[3];
-	calRefl(cam.skyTop, 0.42f, 0.18f, topCal);
-	calRefl(cam.skyBot, 0.28f, 0.72f, botCal);
+	calRefl(cam.skyTop, 0.42f, 0.08f + 0.10f * dryF, topCal);
+	calRefl(cam.skyBot, 0.28f, 0.14f + 0.28f * dryF, botCal);
+	if (cam.rain > 0.05f) {
+		const float rt = (cam.rain * 0.85f > 0.90f) ? 0.90f : (cam.rain * 0.85f);
+		const float sTop[3] = { 0.068f * (1.0f - nightBlend) + 0.014f * nightBlend, 0.080f * (1.0f - nightBlend) + 0.018f * nightBlend, 0.098f * (1.0f - nightBlend) + 0.026f * nightBlend };
+		const float sBot[3] = { 0.092f * (1.0f - nightBlend) + 0.020f * nightBlend, 0.106f * (1.0f - nightBlend) + 0.026f * nightBlend, 0.124f * (1.0f - nightBlend) + 0.036f * nightBlend };
+		for (int i = 0; i < 3; ++i) {
+			topCal[i] += (sTop[i] - topCal[i]) * rt;
+			botCal[i] += (sBot[i] - botCal[i]) * rt;
+		}
+	}
 
 	// Unbind SRVs before binding cubemap face RTV
 	ID3D11ShaderResourceView *nullSrvs[16] = {};
@@ -4622,7 +4637,7 @@ void D3D11Executor::RenderEnvCubemapFace(ID3D11DeviceContext *ctx, ID3D11DeviceC
 		memcpy(fcb.mViewProj, vpMat, 64);
 		memcpy(fcb.mInvViewProj, invVpRelF, 64);
 		fcb.probePosMinDist[0] = px; fcb.probePosMinDist[1] = py; fcb.probePosMinDist[2] = pz;
-		fcb.probePosMinDist[3] = 6.5f * 6.5f; // skip own car/truck/helicopter fuselage within 6.5m of probe!
+		fcb.probePosMinDist[3] = 3.2f * 3.2f; // cylindrical self-hull exclusion (keeps asphalt road & curbs beneath car!)
 		fcb.sunDirNight[0] = cam.sunDirWorld[0]; fcb.sunDirNight[1] = cam.sunDirWorld[1];
 		fcb.sunDirNight[2] = cam.sunDirWorld[2]; fcb.sunDirNight[3] = nightBlend;
 		fcb.skyTopCol[0] = topCal[0]; fcb.skyTopCol[1] = topCal[1]; fcb.skyTopCol[2] = topCal[2]; fcb.skyTopCol[3] = cam.timeSec;
@@ -4887,7 +4902,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	const UINT planarH = (csmCam && csmCam->renderH > 0) ? ((csmCam->renderH / 2u) > 180u ? (csmCam->renderH / 2u) : 180u) : 360u;
 	m_planarRecording = wantPlanar && EnsurePlanarTargets(planarW, planarH);
 	const bool wantEnvCube = (csmCam != nullptr && csmCam->envCubeEnabled && csmCam->hasViewProj &&
-	                          !csmCam->inInterior && !csmCam->frontEnd && profSlot >= 0 && profSlot < 2 &&
+	                          !csmCam->inInterior && csmCam->probePos[2] <= 450.0f && !csmCam->frontEnd && profSlot >= 0 && profSlot < 2 &&
 	                          m_envCubeSkyVS && m_envCubeWorldVS && m_csmWorldSrv);
 	if (!wantEnvCube && profSlot >= 0 && !m_execFrontEnd && (!g_cfg.trilogyEnabled || !g_cfg.envCubemap) && m_envCubeTex)
 		ReleaseEnvCubeTargets();

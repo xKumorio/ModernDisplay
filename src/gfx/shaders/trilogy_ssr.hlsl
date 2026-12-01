@@ -109,12 +109,13 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 	float3 V = normalize(-relPosW);
 	if (dot(N, V) < -0.25f) N = geomN;
 
-	// Subtle animated raindrop wobble on close wet puddles so SSR reflections visibly ripple!
-	if (ssrParams.z > 0.04f && N.z > 0.85f && viewZ < 26.0f) {
-		float rf = ssrParams.z * (1.0f - smoothstep(10.0f, 26.0f, viewZ)) * 0.022f;
-		float t = ssrParams.w * 4.5f;
-		float wx = sin(posW.x * 7.5f + t) * cos(posW.y * 6.8f - t * 0.8f);
-		float wy = cos(posW.x * 6.3f - t * 0.9f) * sin(posW.y * 7.9f + t * 0.7f);
+	// Subtle animated raindrop wobble ONLY on wet puddles/water (NEVER on car roofs/hoods/glass!)
+	if (!rejectPedHit && ssrParams.z > 0.04f && N.z > 0.85f && viewZ < 20.0f) {
+		float rf = ssrParams.z * (1.0f - smoothstep(8.0f, 20.0f, viewZ)) * 0.014f;
+		float t = ssrParams.w * 4.2f;
+		float2 p1 = float2(posW.x * 0.80f - posW.y * 0.60f, posW.x * 0.60f + posW.y * 0.80f);
+		float wx = sin(p1.x * 5.2f + t) * cos(p1.y * 4.7f - t * 0.7f);
+		float wy = cos(p1.x * 4.3f - t * 0.8f) * sin(p1.y * 5.6f + t * 0.6f);
 		N = normalize(float3(N.x + wx * rf, N.y + wy * rf, N.z));
 	}
 
@@ -170,7 +171,7 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 		float curZ = 1.0f / max(invW, 1e-5f);
 		float2 suv = lerp(uv0, uv1, t);
 
-		float sceneZ = g_linDepth.SampleLevel(g_smpPoint, suv, (i <= 8) ? 0 : 1);
+		float sceneZ = g_linDepth.SampleLevel(g_smpPoint, suv, 0);
 		float dz = curZ - sceneZ;
 		float thick = clamp(0.35f + curZ * 0.032f, 0.35f, 5.2f);
 		if (dz > 0.04f && dz < thick && sceneZ < camPosW.w * 0.95f) {
@@ -232,11 +233,16 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 	}
 
 	float3 reflCol = g_tex0.SampleLevel(g_smpLinear, hitUv, 0).rgb;
+	// Soft HDR firefly compression so blinding headlight lenses never blow out wet puddles into white blobs!
+	float reflLuma = dot(reflCol, float3(0.2126f, 0.7152f, 0.0722f));
+	if (reflLuma > 1.85f) {
+		reflCol *= (1.85f + log(1.0f + reflLuma - 1.85f) * 0.45f) / reflLuma;
+	}
 
 	// Smooth screen-edge fade + premultiplied alpha output (ZERO dark edge fringes on filter/blend!)
 	float2 edgeD = min(hitUv, 1.0f - hitUv);
 	float edgeFade = smoothstep(0.01f, 0.14f, min(edgeD.x, edgeD.y));
-	float rayFade = 1.0f - smoothstep(0.75f, 1.0f, hi);
+	float rayFade = 1.0f - smoothstep(0.78f, 1.0f, hi * tMaxScreen);
 	float conf = saturate(edgeFade * rayFade);
 
 	g_outSsr[dtid.xy] = float4(reflCol * conf, conf);
@@ -337,7 +343,7 @@ float3 CalibrateReflColor(float3 col, float maxSat, float targetLuma, float dayC
 	// During daytime, gently guide sky reflection toward studio-calibrated outdoor HDR luminance while preserving hue;
 	// at night (dayClock -> 0), keep true dark night radiance!
 	float desiredLuma = lerp(balLuma, lerp(balLuma, targetLuma, 0.75f), dayClock);
-	return bal * clamp(desiredLuma / balLuma, 0.35f, 3.2f);
+	return bal * clamp(desiredLuma / balLuma, 0.35f, 1.85f);
 }
 
 void EvalCityEnvDual(float3 R, float3 N, out float3 outSharp, out float3 outBroad)
@@ -349,22 +355,22 @@ void EvalCityEnvDual(float3 R, float3 N, out float3 outSharp, out float3 outBroa
 	float dayClock = 1.0f - nightClock;
 	float nightCity = saturate(nightClock * 0.85f + skyLower.w * 0.55f);
 
-	// Calibrated zenith (deeper cool/warm sky, maxSat=0.42) & luminous Mie horizon (bright, maxSat=0.28, ~4:1 contrast!)
-	float3 upHdr  = CalibrateReflColor(skyUpper.rgb,   0.42f, 0.18f, dayClock);
-	float3 lowHdr = CalibrateReflColor(skyLower.rgb,   0.28f, 0.72f, dayClock);
-	float3 refHdr = CalibrateReflColor(skyReflCol.rgb, 0.22f, 0.36f, dayClock);
+	// Rain/overcast-aware reflection calibration (never boosts dark overcast storm sky 3.2x into blinding white!)
+	float3 upHdr  = CalibrateReflColor(skyUpper.rgb,   0.42f, lerp(0.08f, 0.18f, dryF), dayClock);
+	float3 lowHdr = CalibrateReflColor(skyLower.rgb,   0.28f, lerp(0.14f, 0.42f, dryF), dayClock);
+	float3 refHdr = CalibrateReflColor(skyReflCol.rgb, 0.22f, lerp(0.11f, 0.28f, dryF), dayClock);
 
 	float3 skyDome = lerp(lowHdr * 1.15f, upHdr, pow(elev, 0.62f));
 	skyDome = lerp(skyDome, refHdr, 0.16f);
 
-	// Reflected cumulus clouds across hoods, roofs & windshields (crisp softbox contrast, never bright at night!)
-	if (rz > 0.015f && dayClock > 0.04f) {
+	// Reflected cumulus clouds strictly on dry/partly-cloudy days (zero bright white cumulus in rainstorms!)
+	if (rz > 0.015f && dayClock > 0.04f && dryF > 0.15f) {
 		float t = ssrParams.w * 0.0045f;
 		float2 domeUv = R.xy / (rz + 0.20f);
 		float cn = SsrCloudFbm(domeUv * 1.15f + float2(t, t * 0.38f));
-		float cloudCov = smoothstep(0.45f, 0.76f, cn) * smoothstep(0.015f, 0.16f, rz) * (0.50f + 0.50f * dryF) * dayClock;
+		float cloudCov = smoothstep(0.45f, 0.76f, cn) * smoothstep(0.015f, 0.16f, rz) * (dryF * dryF) * dayClock;
 		float3 cloudCol = lerp(lowHdr * 1.18f, float3(0.94f, 0.94f, 0.93f), 0.52f);
-		skyDome = lerp(skyDome, cloudCol, cloudCov * 0.65f);
+		skyDome = lerp(skyDome, cloudCol, cloudCov * 0.60f);
 	}
 
 	// Crisp sun reflection disc ONLY when sunlit and daytime
@@ -478,11 +484,15 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 			ndotv = saturate(dot(N, V));
 			float3 R = reflect(-V, N);
 			EvalCityEnvDual(R, N, envCol, broadEnv);
-			// Razor-sharp 256x256 Live 360 Cubemap (mip 0.0!) so cars & glass reflect REAL buildings, neon & trees!
+			// Clean 256x256 Live 360 Cubemap (mip 0.45 paint / 0.20 glass -> crisp real buildings without TAA=0 shimmer!)
+			// + prefiltered mip 4.5 for Metallic Basecoat IBL!
 			if (envCubeParams.x > 0.5f) {
-				float mipSharp = (centerTag == 4u || centerTag == 7u) ? 0.0f : ((centerTag == 1u) ? 0.05f : 0.65f);
+				float mipSharp = (centerTag == 4u || centerTag == 7u) ? 0.20f : ((centerTag == 1u) ? 0.45f : 0.85f);
 				float3 liveSharp = g_envCube.SampleLevel(g_smpLinear, float3(R.x, R.z, R.y), mipSharp).rgb;
-				envCol = lerp(envCol, liveSharp, 0.82f);
+				float3 bDir = normalize(lerp(R, N, 0.35f));
+				float3 liveBroad = g_envCube.SampleLevel(g_smpLinear, float3(bDir.x, bDir.z, bDir.y), 4.5f).rgb;
+				envCol   = lerp(envCol,   liveSharp, 0.92f);
+				broadEnv = lerp(broadEnv, liveBroad, 0.80f);
 			}
 		} else if (ssrParams.y < 0.5f) {
 			envCol = skyReflCol.rgb;
@@ -490,18 +500,19 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		}
 		float3 hitCol = (conf > 0.005f) ? (ssr.rgb / conf) : envCol;
 		float3 finalRefl = lerp(envCol, hitCol, conf);
+		float indoorGate = (ssrParams.y >= 0.5f) ? lerp(0.12f, 1.0f, conf) : 1.0f;
 		if (centerTag == 1u) {
-			// Forza / NVE Mirror ClearCoat: deep jet-black / vivid paint + razor-crisp real-world reflections!
+			// Strict energy-conserving Forza/NVE ClearCoat: deep jet-black / vivid paint + crisp real-world reflections!
 			float pLuma = dot(hdr.rgb, float3(0.2126f, 0.7152f, 0.0722f));
 			float f0Scale = lerp(1.15f, 0.42f, saturate(pLuma * 2.4f));
 			float3 metalF0 = saturate(hdr.rgb * f0Scale);
-			float3 bodyCol = hdr.rgb * 0.94f + broadEnv * metalF0 * 0.14f;
-			float coatAmt = saturate(mask);
-			hdr.rgb = bodyCol * (1.0f - coatAmt * 0.88f) + finalRefl * coatAmt;
+			float3 bodyCol = hdr.rgb * 0.94f + broadEnv * metalF0 * (0.14f * indoorGate);
+			float coatAmt = saturate(mask) * indoorGate;
+			hdr.rgb = bodyCol * (1.0f - coatAmt) + finalRefl * coatAmt;
 		} else if (centerTag == 4u || centerTag == 7u) {
 			// Translucent Automotive Glass (tag 4) & Architectural Building Windows (tag 7):
-			float fGlass = saturate(mask);
-			hdr.rgb = hdr.rgb * (1.0f - fGlass * 0.62f) + finalRefl * fGlass;
+			float fGlass = saturate(mask) * indoorGate;
+			hdr.rgb = hdr.rgb * (1.0f - fGlass * 0.68f) + finalRefl * fGlass;
 		} else {
 			float blend = saturate(mask * lerp(0.32f, 0.88f, conf));
 			hdr.rgb = lerp(hdr.rgb, finalRefl, blend);

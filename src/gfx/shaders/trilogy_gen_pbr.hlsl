@@ -60,6 +60,7 @@ void cs_gen_normal_rough(uint3 dtid : SV_DispatchThreadID)
 	float str = bumpScale * cleanMask * 0.65f;
 	if (matClass == 5u) str *= 0.92f;      // Asphalt: crisp tactile grain without harsh stipple
 	else if (matClass == 6u) str *= 0.70f; // Metal/Weapon: sleek machined edges & grip knurling
+	else if (matClass == 7u) str *= 0.08f; // Building glass: smooth reflections, never wavy!
 
 	float2 nxy = clamp(float2(-gx * str, -gy * str), -0.45f, 0.45f);
 	float  nz  = sqrt(max(1.0f - dot(nxy, nxy), 0.25f));
@@ -78,7 +79,8 @@ void cs_gen_normal_rough(uint3 dtid : SV_DispatchThreadID)
 	else if (matClass == 7u) baseRough = 0.08f; // Building glass
 
 	float roughVar = saturate(gLen * 2.0f) * 0.12f - lap * 0.30f + (0.5f - hC) * 0.08f;
-	float rough = clamp(baseRough + roughVar, (matClass == 6u) ? 0.16f : 0.58f, 0.96f);
+	float minR = (matClass == 7u) ? 0.06f : ((matClass == 6u) ? 0.16f : 0.58f);
+	float rough = clamp(baseRough + roughVar, minR, 0.96f);
 
 	g_outNr[dtid.xy] = float4(nT.x * 0.5f + 0.5f, nT.y * 0.5f + 0.5f, rough, cavity);
 }

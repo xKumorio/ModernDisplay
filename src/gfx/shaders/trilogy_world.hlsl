@@ -175,7 +175,7 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 	float maxDist = (numCasc >= 3) ? csmSplitDist.z : csmSplitDist.y;
 
 	[branch]
-	if (shadowParams.x > 0.5f && ndotl > 0.08f && viewZ < maxDist) {
+	if (shadowParams.x > 0.5f && (ndotl > 0.06f || matTag == 2u || matTag == 9u) && viewZ < maxDist) {
 		int c = 0;
 		if (numCasc >= 3 && viewZ > csmSplitDist.y) c = 2;
 		else if (numCasc >= 2 && viewZ > csmSplitDist.x) c = 1;
@@ -183,9 +183,9 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 		float nd = saturate(ndotl);
 		float sinTheta = sqrt(max(1.0f - nd * nd, 0.0f));
 		float texelW = (c == 0) ? csmWorldTexel.x : ((c == 1) ? csmWorldTexel.y : csmWorldTexel.z);
-		float pedMul = (matTag == 2u) ? 2.1f : 1.0f;
-		float slopeBias = (1.10f + 2.20f * sinTheta) * pedMul;
-		float sunOff = (matTag == 2u) ? 1.85f : (0.60f + 0.90f * sinTheta);
+		float pedMul = (matTag == 2u) ? 1.35f : 1.0f;
+		float slopeBias = (0.55f + 1.10f * sinTheta) * pedMul;
+		float sunOff = (matTag == 2u) ? 0.65f : (0.25f + 0.35f * sinTheta);
 		float3 biasedP = posW + normW * (texelW * slopeBias) + sunDirW.xyz * (texelW * sunOff);
 		float4x4 mCsm = (c == 0) ? mCsmVP0 : ((c == 1) ? mCsmVP1 : mCsmVP2);
 		float4 lp = mul(float4(biasedP, 1.0f), mCsm);
@@ -220,8 +220,8 @@ float EvalCsmShadow(float3 posW, float3 normW, float viewZ, float ndotl, float2 
 			// Noise-free 3x3 Tent Hardware Bilinear PCF (36 filtered taps -> 0% static grain, silky soft penumbra!)
 			float radiusPx = (c == 0) ? 1.35f : ((c == 1) ? 1.20f : 1.05f);
 			float stepUv = radiusPx * shadowParams.z;
-			float baseZBias = (c == 0 ? 0.00050f : (c == 1 ? 0.00085f : 0.00130f));
-			float cmpZ = z - baseZBias * (1.0f + 1.15f * sinTheta) - ((matTag == 2u) ? 0.00045f : 0.0f);
+			float baseZBias = (c == 0 ? 0.00018f : (c == 1 ? 0.00032f : 0.00055f));
+			float cmpZ = z - baseZBias * (1.0f + 0.95f * sinTheta);
 			float maxTapDz = (c == 0 ? 0.0032f : (c == 1 ? 0.0055f : 0.0090f));
 
 			float sum = 0.0f;
@@ -273,7 +273,7 @@ float EvalContactShadow(float3 posW, float3 normW, float viewZ, float3 lightDirW
 				}
 			}
 		}
-		result = 1.0f - occ * 0.40f * (1.0f - smoothstep(16.0f, 30.0f, viewZ));
+		result = 1.0f - occ * 0.68f * (1.0f - smoothstep(16.0f, 30.0f, viewZ));
 	}
 	return result;
 }
@@ -371,16 +371,17 @@ float3 EvalTrilogySky(float3 viewDir, float3 origSkyLin)
 		sky += float3(1.0f, 0.62f, 0.34f) * (cityGlow * glowBand * 0.34f);
 	}
 
-	// Stars at night
+	// Stars at night (stochastic per-cell jitter -> zero Cartesian grid lattice!)
 	float starsVis = skyUpper.w * smoothstep(0.06f, 0.38f, viewDir.z) * (1.0f - saturate(weatherParams.x * 1.4f));
 	if (starsVis > 0.01f && cloudLower.w > 0.5f) {
 		float2 starGrid = viewDir.xy / (viewDir.z + 0.35f) * 140.0f;
 		float2 cell = floor(starGrid);
-		float2 f = frac(starGrid) - 0.5f;
+		float2 jitOff = (float2(Hash21(cell + 13.7f), Hash21(cell + 41.3f)) - 0.5f) * 0.65f;
+		float2 f = frac(starGrid) - 0.5f - jitOff;
 		float rnd = Hash21(cell);
 		if (rnd > 0.985f) {
 			float twinkle = 0.65f + 0.35f * sin(depthTime.z * (2.5f + rnd * 5.0f) + rnd * 62.8f);
-			sky += float3(0.88f, 0.93f, 1.0f) * (smoothstep(0.18f, 0.01f, length(f)) * twinkle * starsVis * 1.25f);
+			sky += float3(0.88f, 0.93f, 1.0f) * (smoothstep(0.11f, 0.01f, length(f)) * twinkle * starsVis * 1.25f);
 		}
 	}
 
@@ -395,25 +396,29 @@ float3 EvalTrilogySky(float3 viewDir, float3 origSkyLin)
 		sky += sunColor.rgb * (moon * (1.0f - saturate(weatherParams.x * 0.9f)) * smoothstep(0.0f, 0.08f, viewDir.z));
 	}
 
-	// Expressive 2-Layer VGD Volumetric-Style Clouds (sunlit warm crests + shaded cool bellies!)
-	if (cloudLower.w > 0.5f && viewDir.z > 0.012f) {
-		float cloudDens = clamp(cloudUpper.w, 0.28f, 0.96f);
-		float2 domeUv = viewDir.xy / (viewDir.z + 0.16f);
-		float t = depthTime.z * 0.0045f;
-		float n1 = Fbm3(domeUv * 1.05f + float2(t * 0.6f, t * 0.22f));
-		float n2 = Fbm3(domeUv * 2.45f - float2(t * 1.0f, -t * 0.42f) + float2(7.3f, 2.1f));
-		float shape = n1 * 0.60f + n2 * 0.40f;
-		float cCov = smoothstep(0.51f - cloudDens * 0.26f, 0.81f - cloudDens * 0.14f, shape);
-		cCov *= smoothstep(0.012f, 0.17f, viewDir.z) * saturate(cloudDens * 1.65f);
+	// Expressive 2-Layer VGD Volumetric-Style Clouds (clean directional lighting, zero fake sun glow in rain/night!)
+	if (cloudLower.w > 0.5f && viewDir.z > 0.03f) {
+		float cloudDens = saturate(cloudUpper.w);
+		if (cloudDens > 0.04f) {
+			float2 domeUv = viewDir.xy / (viewDir.z + 0.16f);
+			float t = depthTime.z * 0.0045f;
+			float n1 = Fbm3(domeUv * 1.05f + float2(t * 0.6f, t * 0.22f));
+			float n2Fade = smoothstep(0.06f, 0.28f, viewDir.z);
+			float n2 = Fbm3(domeUv * 2.45f - float2(t * 1.0f, -t * 0.42f) + float2(7.3f, 2.1f));
+			float shape = lerp(n1, n1 * 0.60f + n2 * 0.40f, n2Fade);
+			float cCov = smoothstep(0.51f - cloudDens * 0.26f, 0.81f - cloudDens * 0.14f, shape);
+			cCov *= smoothstep(0.04f, 0.22f, viewDir.z) * saturate(cloudDens * 1.65f);
 
-		// Directional cloud top/bottom illumination toward sun (gives genuine 3D UE4 cumulus volume!)
-		float2 sunStep = sunDirW.xy * 0.085f;
-		float nSun = Fbm3((domeUv + sunStep) * 1.05f + float2(t * 0.6f, t * 0.22f));
-		float selfLit = saturate(0.56f + (shape - nSun) * 2.6f + n2 * 0.25f);
-		float hg = pow(saturate(vDotS), 4.0f) * 0.62f + 0.38f;
-		float3 cLit = lerp(cloudLower.rgb, cloudUpper.rgb * (1.22f + 0.42f * hg), selfLit);
-		cLit += sunColor.rgb * (pow(saturate(vDotS), 14.0f) * 0.46f * (1.0f - cCov * 0.42f));
-		sky = lerp(sky, cLit, cCov * 0.88f);
+			float2 sunDir2 = normalize(sunDirW.xy + float2(1e-4f, 0.0f));
+			float nSun = Fbm3((domeUv + sunDir2 * 0.085f) * 1.05f + float2(t * 0.6f, t * 0.22f));
+			float selfLit = saturate(0.56f + (n1 - nSun) * 2.6f + n2 * 0.20f * n2Fade);
+			float hg = pow(saturate(vDotS), 4.0f) * 0.62f + 0.38f;
+			float3 cLit = lerp(cloudLower.rgb, cloudUpper.rgb * (1.22f + 0.42f * hg), selfLit);
+			float silverGate = (1.0f - saturate(weatherParams.x * 0.85f)) * (1.0f - lightMeta.w * 0.85f);
+			cLit += sunColor.rgb * (pow(saturate(vDotS), 14.0f) * 0.46f * (1.0f - cCov * 0.42f) * silverGate);
+			cLit = lerp(cLit, skyLower.rgb, pow(1.0f - elev, 4.0f) * 0.65f);
+			sky = lerp(sky, cLit, cCov * 0.96f);
+		}
 	}
 
 	// Post-rain Rainbow (Trilogy M_Rainbow)
@@ -495,17 +500,20 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float origLuma = Luma(colorLin);
 	float emissiveProtect = smoothstep(0.84f, 0.98f, max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b)));
 
+	// Unified indoor detector (handles GTA interiors, sheltered garages/tunnels & SA-MP sky interiors Z > 450m!)
+	bool isIndoor = (camPosW.w > 0.5f) || (ssrFlags.z > 0.5f) || (camPosW.z > 450.0f);
+
 	// 1) 3-Cascade UE4 CSM Shadows + Smooth 3D-Projected Contact Shadows + Drifting UE4 Cloud Shadows
 	float csmVis = 1.0f;
 	[branch]
-	if (camPosW.w < 0.5f && shadowParams.x > 0.5f && matTag != 3u) {
+	if (!isIndoor && shadowParams.x > 0.5f && matTag != 3u) {
 		csmVis = EvalCsmShadow(posW, N, viewZ, ndotlGeom, float2(pix), matTag);
-		if (shadowParams.w > 0.5f && matTag == 0u && ndotlGeom > 0.25f) {
+		if (shadowParams.w > 0.5f && (matTag == 0u || matTag == 5u || matTag == 9u) && ndotlGeom > 0.12f) {
 			csmVis = min(csmVis, EvalContactShadow(posW, N, viewZ, sunDirW.xyz, float2(pix)));
 		}
 		// Subtle drifting California cumulus cloud shadows across sunny daytime roads & facades
-		if (cloudLower.w > 0.5f && lightMeta.w < 0.55f && weatherParams.x < 0.45f && sunDirW.z > 0.14f) {
-			float cloudDens = clamp(cloudUpper.w, 0.28f, 0.90f);
+		if (cloudLower.w > 0.5f && lightMeta.w < 0.55f && weatherParams.x < 0.45f && sunDirW.z > 0.14f && posW.z < 400.0f) {
+			float cloudDens = saturate(cloudUpper.w);
 			float projT = (420.0f - posW.z) / max(sunDirW.z, 0.24f);
 			float2 cUv = (posW.xy + sunDirW.xy * projT) * 0.00145f + float2(depthTime.z * 0.0042f, depthTime.z * 0.0016f);
 			float cNoise = Fbm3(cUv);
@@ -518,11 +526,11 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 
 	float3 lit = colorLin;
 
-	// 2) Trilogy UE4 GTAO Multi-Bounce (balanced crevice shading — softer on vehicles & peds like UE4!)
+	// 2) Trilogy UE4 GTAO Multi-Bounce (aligned strength/power for crisp architectural crevice grounding!)
 	float aoRaw = (featureFlags.x > 0.5f && matTag != 3u) ? g_aoTex.Load(int3(pix, 0)) : 1.0f;
-	float aoEff = min(featureFlags.w * 0.72f, 1.0f);
+	float aoEff = min(featureFlags.w * 0.88f, 1.0f);
 	float aoVal = (featureFlags.x > 0.5f && matTag != 3u)
-		? saturate(1.0f - (1.0f - pow(saturate(aoRaw), max(lightMeta.y * 0.85f, 0.1f))) * aoEff)
+		? saturate(1.0f - (1.0f - pow(saturate(aoRaw), max(lightMeta.y, 0.1f))) * aoEff)
 		: 1.0f;
 	if (matTag == 1u) aoVal = lerp(1.0f, aoVal, 0.42f);
 	else if (matTag == 2u) aoVal = lerp(1.0f, aoVal, 0.45f);
@@ -532,13 +540,12 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	lit *= aoMul;
 
 	// 3) Tier-1 Directional Sunlight vs Deep Cool Skylight Shadows (RDR2 / GTA V warm-key vs cool-shadow separation!)
-	bool isIndoor = (camPosW.w > 0.5f) || (ssrFlags.z > 0.5f) || (camPosW.z > 450.0f);
 	float rainDamp = 1.0f - saturate(weatherParams.x * 0.90f);
 	float shEnable = (shadowParams.x > 0.5f && !isIndoor && matTag != 3u && matTag != 4u) ? 1.0f : 0.0f;
 	float shAmt = shadowParams.y * lerp(1.0f, 0.48f, lightMeta.w) * shEnable * rainDamp;
 	float shadowMask = (1.0f - csmVis) * smoothstep(0.06f, 0.24f, ndotlGeom) * (1.0f - emissiveProtect * 0.85f);
-	float3 shFill = lerp(float3(0.40f, 0.46f, 0.58f), saturate(skylightCol.rgb * 0.72f + float3(0.24f, 0.30f, 0.40f)), 0.52f);
-	lit = lerp(lit, lit * shFill, shadowMask * shAmt * 0.72f);
+	float3 shFill = lerp(float3(0.24f, 0.30f, 0.42f), saturate(skylightCol.rgb * 0.52f + float3(0.12f, 0.17f, 0.27f)), 0.50f);
+	lit = lerp(lit, lit * shFill, shadowMask * shAmt * 0.86f);
 
 	// 4) Energy-Conserving Direct Sun Warmth, Golden-Hour Glow & Clean Dielectric Micro-Specular
 	float microRoughDelta = 0.0f;
@@ -547,11 +554,11 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float ndotlShade = saturate(dot(Nshade, sunDirW.xyz));
 	float atm = (!isIndoor && matTag != 3u && matTag != 4u && matTag != 8u) ? skylightCol.w : 0.0f;
 	float goldenHour = smoothstep(0.46f, 0.14f, sunDirW.z) * smoothstep(0.02f, 0.10f, sunDirW.z) * (1.0f - lightMeta.w) * rainDamp;
-	float sunDirect = ndotlShade * csmVis * rainDamp * (lerp(0.42f, 0.12f, lightMeta.w) + goldenHour * 0.24f);
+	float sunDirect = ndotlShade * csmVis * rainDamp * (lerp(0.54f, 0.10f, lightMeta.w) + goldenHour * 0.30f);
 	float highlightGuard = 1.0f - smoothstep(0.45f, 0.92f, origLuma) * 0.55f;
 	lit += lit * sunColor.rgb * (sunDirect * atm * highlightGuard * (1.0f - emissiveProtect * 0.75f));
 
-	// Physically-based dielectric specular on dry world/asphalt (strictly * ndotlShade & F0=0.04 -> ZERO plastic sheen on walls!)
+	// Physically-based dielectric specular on dry world/asphalt (EvalGgxSpec already includes * ndotl!)
 	if (isWorldOrRoad && !isIndoor && lightMeta.w < 0.75f && atm > 0.05f && ndotlShade > 0.01f) {
 		float dayF = 1.0f - smoothstep(0.35f, 0.75f, lightMeta.w);
 		float baseR = (matRough > 0.01f) ? matRough : lerp(0.78f, 0.92f, saturate(origLuma * 1.2f));
@@ -560,21 +567,23 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		float surfRough = clamp(baseR + microRoughDelta + saturate(viewZ * 0.004f) * 0.12f, 0.60f, 0.96f);
 		float3 hW = normalize(V + sunDirW.xyz);
 		float fDielectric = 0.03f + 0.18f * pow(1.0f - saturate(dot(V, hW)), 5.0f);
-		float worldSpec = EvalGgxSpec(Nshade, V, sunDirW.xyz, surfRough) * ndotlShade * csmVis * rainDamp * dayF;
+		float worldSpec = EvalGgxSpec(Nshade, V, sunDirW.xyz, surfRough) * csmVis * rainDamp * dayF;
 		float specGain = (matTag == 5u) ? 0.55f : 0.28f;
 		lit += sunColor.rgb * min(worldSpec * fDielectric * (specGain + goldenHour * 0.25f), 0.28f) * atm * (1.0f - emissiveProtect);
 	}
 
-	// Clean Albedo-Proportional Ground Bounce & SkyLight Hemisphere (ZERO additive grey lift on black surfaces!)
+	// Clean Albedo-Proportional Ground Bounce & Night-Attenuated SkyLight Hemisphere (ZERO night grey wash!)
 	float dayWeight = 1.0f - lightMeta.w * 0.78f;
+	float nightHemi = lerp(1.0f, 0.26f, lightMeta.w);
 	float upFactor = saturate(-N.z * 0.65f + 0.25f) * (1.0f - saturate(N.z * 0.85f));
-	float3 groundBounce = float3(0.042f, 0.040f, 0.038f) * 1.45f + uplightCol.rgb * 0.10f;
+	float3 groundBounce = (float3(0.042f, 0.040f, 0.038f) * 1.45f * nightHemi) + uplightCol.rgb * 0.10f;
 	lit += colorLin * groundBounce * (upFactor * atm * rainDamp * aoFinal);
-	float3 hemiSky = lerp(float3(0.20f, 0.24f, 0.30f), saturate(skylightCol.rgb * 1.05f + float3(0.06f, 0.09f, 0.14f)), 0.68f);
-	float3 hemiGround = lerp(float3(0.14f, 0.13f, 0.12f), saturate(uplightCol.rgb * 0.55f + float3(0.06f, 0.055f, 0.05f)), 0.50f);
+	float3 hemiSky = lerp(float3(0.20f, 0.24f, 0.30f) * nightHemi, saturate(skylightCol.rgb * 1.05f + float3(0.04f, 0.06f, 0.10f) * nightHemi), 0.68f);
+	float3 hemiGround = lerp(float3(0.14f, 0.13f, 0.12f) * nightHemi, saturate(uplightCol.rgb * 0.55f + float3(0.04f, 0.036f, 0.032f) * nightHemi), 0.50f);
 	float3 hemiTint = lerp(hemiGround, hemiSky, saturate(N.z * 0.5f + 0.5f));
 	float shadowSideBoost = 1.0f - ndotl * csmVis * 0.65f;
-	lit += colorLin * hemiTint * (0.14f * shadowSideBoost * atm * aoFinal * (1.0f - emissiveProtect));
+	float hemiGain = (matTag == 1u) ? 0.07f : 0.13f;
+	lit += colorLin * hemiTint * (hemiGain * shadowSideBoost * atm * aoFinal * nightHemi * (1.0f - emissiveProtect));
 
 	// 5-7) Material-specific PBR (weighted by exact 4x MSAA tagCov -> ZERO 1x jagged car/ped outlines!)
 	[branch]
@@ -586,16 +595,10 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		if (featureFlags2.x > 0.5f) {
 			float glossMask = tagCov;
 			float underGuard = smoothstep(-0.55f, -0.10f, N.z);
-			float extScale = (camPosW.w < 0.5f) ? 1.0f : 0.25f;
-
-			// 1) Keep deep obsidian black & crisp panel contrast (avoid double ambient wash on car paint!)
-			if (camPosW.w < 0.5f) {
-				float shadeLift = (1.0f - ndotl * csmVis * 0.65f) * dayWeight * atm * aoFinal;
-				lit += colorLin * hemiTint * (0.06f * shadeLift * glossMask);
-			}
+			float extScale = (!isIndoor) ? 1.0f : 0.25f;
 
 			// 2) Fallback dual-layer UE4 ClearCoat environment reflection ONLY when SSR pass is disabled
-			if (ssrFlags.x <= 0.5f) {
+			if (ssrFlags.x <= 0.5f && !isIndoor) {
 				float3 R = reflect(-V, N);
 				float rz = R.z;
 				float dayClock = 1.0f - lightMeta.w;
@@ -624,8 +627,8 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 					float3 cloudCol = lerp(lowHdr * 1.18f, float3(0.94f, 0.94f, 0.93f), 0.52f);
 					skyDome = lerp(skyDome, cloudCol, cc * 0.65f * dayClock);
 				}
-				float horizBand = exp(-pow((rz - 0.055f) * 12.0f, 2.0f)) * dayClock;
-				skyDome += lerp(lowHdr, float3(0.96f, 0.95f, 0.94f), 0.45f) * (horizBand * 0.54f);
+				float horizBand = exp(-pow((rz - 0.055f) * 12.0f, 2.0f)) * dayClock * rainDamp;
+				skyDome += lerp(lowHdr, float3(0.96f, 0.95f, 0.94f), 0.45f) * (horizBand * 0.14f);
 				float az = atan2(R.y, R.x);
 				float bH = 0.032f + 0.042f * saturate(0.5f + 0.5f * sin(az * 7.0f + 0.8f) * cos(az * 13.0f - 0.4f));
 				float skySil = smoothstep(-0.02f, 0.008f, rz) * (1.0f - smoothstep(bH * 0.5f, bH + 0.025f, rz));
@@ -655,8 +658,8 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 				float3 hSun = normalize(V + sunDirW.xyz);
 				float vdoth = saturate(dot(V, hSun));
 				float fSpecCoat = 0.04f + 0.52f * pow(1.0f - vdoth, 5.0f);
-				float coatSpec = EvalGgxSpec(N, V, sunDirW.xyz, coatRough) * ndotl;
-				float baseSpec = EvalGgxSpec(N, V, sunDirW.xyz, baseRough) * ndotl;
+				float coatSpec = EvalGgxSpec(N, V, sunDirW.xyz, coatRough);
+				float baseSpec = EvalGgxSpec(N, V, sunDirW.xyz, baseRough);
 				float sunPeak = max(sunColor.r, max(sunColor.g, sunColor.b));
 				float3 sunNorm = (sunPeak > 0.08f) ? (sunColor.rgb / sunPeak) : float3(1.0f, 0.94f, 0.86f);
 				float3 sunSpecCol = lerp(sunNorm, float3(1.0f, 0.95f, 0.88f), 0.58f * (1.0f - goldenHour * 0.65f));
@@ -668,9 +671,7 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		}
 	} else if (matTag == 4u) {
 		// Translucent Automotive Glass (MI_Vehicle_Glass_SA_VGD):
-		// Driver ped behind the window is already alpha-blended cleanly in colorLin -> NEVER wash it out with opaque paint fill!
-		// Float ONLY a razor-crisp mirror-smooth sun glint + Fresnel sky/SSR reflection (in trilogy_ssr) ON TOP!
-		if (featureFlags2.x > 0.5f && camPosW.w < 0.5f) {
+		if (featureFlags2.x > 0.5f && !isIndoor) {
 			float glossMask = tagCov;
 			float underGuard = smoothstep(-0.35f, 0.05f, N.z);
 			if (ssrFlags.x <= 0.5f) {
@@ -679,7 +680,7 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 				float skyLuma = Luma(skyUpper.rgb + skyLower.rgb) * 0.5f;
 				float hdrBoost = lerp(1.0f, clamp(0.48f / max(skyLuma, 0.05f), 1.0f, 3.0f), dayClock);
 				float3 skyRef = lerp(skyLower.rgb * hdrBoost * 1.25f, skyUpper.rgb * hdrBoost, pow(saturate(R.z), 0.7f));
-				float fGlass = (0.045f + 0.55f * pow(1.0f - ndotv, 4.5f)) * glossMask * underGuard;
+				float fGlass = (0.04f + 0.76f * pow(1.0f - ndotv, 5.0f)) * glossMask * underGuard;
 				lit = lit * (1.0f - fGlass * 0.50f) + skyRef * fGlass;
 			}
 			float glassSpec = EvalGgxSpec(N, V, sunDirW.xyz, 0.09f);
@@ -691,26 +692,23 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		}
 	} else if (matTag == 2u) {
 		// Native UE4-style character shading powered by TRUE per-vertex skinned world-space normals!
-		if (featureFlags2.z > 0.5f && camPosW.w < 0.5f) {
-			// Clean UE4 SkyLight character fill so dark pants/jackets keep readable fabric folds in daylight!
+		if (featureFlags2.z > 0.5f && !isIndoor) {
+			// Subtle albedo-proportional fill (zero chalky silhouette rim or grey shadow lift on dark clothes!)
 			float pedShade = (1.0f - ndotl * csmVis * 0.55f) * dayWeight * atm * aoFinal * tagCov;
-			lit += (colorLin * 0.28f + float3(0.0045f, 0.0042f, 0.0040f) * smoothstep(0.0008f, 0.012f, origLuma)) * hemiTint * pedShade;
+			lit += colorLin * hemiTint * (0.10f * pedShade);
 
 			float skinMask = smoothstep(0.07f, 0.26f, rawSrgb.r - rawSrgb.b) * smoothstep(0.02f, 0.65f, origLuma) * tagCov;
 			float wrapNdotL = saturate((dot(N, sunDirW.xyz) + 0.42f) / 1.42f);
 			float sssBand = saturate(wrapNdotL - ndotl) * csmVis * rainDamp * skinMask;
 			lit += colorLin * float3(0.42f, 0.16f, 0.08f) * (sssBand * 0.36f * (1.0f - lightMeta.w * 0.65f));
-			// Soft sculpted UE4 Fresnel cloth/skin rim (zero noise thanks to true smooth vertex normals!)
-			float rimStrength = (encLen2 > 0.15f) ? 0.15f : 0.07f;
-			float peach = pow(1.0f - ndotv, 3.5f) * (0.35f + 0.65f * wrapNdotL) * tagCov;
+			float rimStrength = (encLen2 > 0.15f) ? 0.14f : 0.06f;
+			float peach = pow(1.0f - ndotv, 4.2f) * (0.15f + 0.85f * wrapNdotL * csmVis) * aoFinal * atm * tagCov;
 			float3 rimCol = lerp(hemiSky, sunColor.rgb, saturate(ndotl * csmVis * rainDamp * 0.45f));
-			lit += rimCol * (colorLin + 0.012f) * (peach * rimStrength * dayWeight);
+			lit += rimCol * colorLin * (peach * rimStrength * dayWeight);
 		}
 	} else if (matTag == 6u) {
 		// True Metallic & Held Weapon PBR (RenderWeaponCB Deagle/M4/AK + Chrome):
-		// Never leak outdoor blue sky into sheltered rooms or SA-MP sky-box custom interiors (Z > 450m)!
-		bool isIndoorMetal = (camPosW.w > 0.5f) || (ssrFlags.z > 0.5f) || (camPosW.z > 450.0f);
-		if (featureFlags2.x > 0.5f && !isIndoorMetal) {
+		if (featureFlags2.x > 0.5f && !isIndoor) {
 			float roughM = (matRough > 0.01f) ? clamp(matRough * 0.82f, 0.16f, 0.42f) : 0.24f;
 			float3 R = reflect(-V, N);
 			float3 envM = lerp(skyLower.rgb, skyUpper.rgb, pow(saturate(R.z), 0.7f)) * (1.0f - lightMeta.w * 0.72f);
@@ -727,15 +725,13 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		}
 	} else if (matTag == 7u) {
 		// Architectural Building Glass & Shopfronts (CBaseModelInfo glass + RwTexture windows):
-		// Never leak outdoor sky into sheltered rooms or SA-MP sky-box custom interiors (Z > 450m)!
-		bool isIndoorGlass = (camPosW.w > 0.5f) || (ssrFlags.z > 0.5f) || (camPosW.z > 450.0f);
-		if (featureFlags2.x > 0.5f && !isIndoorGlass) {
+		if (featureFlags2.x > 0.5f && !isIndoor) {
 			float3 R = reflect(-V, N);
 			float3 envG = lerp(skyLower.rgb, skyUpper.rgb, pow(saturate(R.z), 0.65f)) * (1.0f - lightMeta.w * 0.75f);
 			if (envCubeMeta.x > 0.5f) {
 				envG = lerp(envG, g_envCube.SampleLevel(g_smpLinear, float3(R.x, R.z, R.y), 0.6f).rgb, 0.85f);
 			}
-			float fWin = (0.06f + 0.64f * pow(1.0f - ndotv, 4.2f)) * tagCov;
+			float fWin = (0.05f + 0.80f * pow(1.0f - ndotv, 5.0f)) * tagCov;
 			if (ssrFlags.x <= 0.5f) {
 				lit = lit * (1.0f - fWin * 0.55f) + envG * fWin;
 			}
@@ -748,20 +744,20 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		}
 	} else if (matTag == 8u) {
 		// Exact Emissive Neon, Lit Windows, Traffic Signals, Casino Signs & Vehicle Light Lenses:
-		// Subtle in bright daylight (never radioactive underglow!), lush HDR bloom at night!
+		// Crisp HDR peak (~2.35 max at night), never nuclear 3.65 whiteout!
 		float peak = max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b));
-		float emitMask = smoothstep(0.48f, 0.86f, peak) * tagCov;
-		float emitGain = lerp(0.28f, 2.65f, lightMeta.w);
+		float emitMask = smoothstep(0.62f, 0.92f, peak) * tagCov;
+		float emitGain = lerp(0.18f, 1.35f, lightMeta.w);
 		lit += colorLin * (emitMask * emitGain);
 	} else if (matTag == 9u) {
-		// Exact Foliage & Palm Leaves (CBaseModelInfo tree/palm + RwTexture leaves/bushes):
-		// Authentic sunlit backlit subsurface transmission strictly on real foliage (0 false positives on green clothes/cars!)
-		if (featureFlags2.z > 0.5f && camPosW.w < 0.5f && lightMeta.w < 0.65f) {
+		// Exact Foliage & Palm Leaves (masked by leaf greenness so brown tree trunks NEVER glow lime-green!)
+		if (featureFlags2.z > 0.5f && !isIndoor && lightMeta.w < 0.65f) {
+			float leafMask = smoothstep(0.0f, 0.12f, rawSrgb.g - max(rawSrgb.r, rawSrgb.b) * 0.85f);
 			float backLit = pow(saturate(dot(-V, sunDirW.xyz)), 2.6f) * 0.72f + 0.28f * saturate(sunDirW.z);
-			lit += saturate(colorLin * 1.4f + float3(0.08f, 0.14f, 0.03f)) * sunColor.rgb * (backLit * csmVis * rainDamp * 0.42f * tagCov);
+			lit += colorLin * float3(1.15f, 1.45f, 0.55f) * sunColor.rgb * (backLit * leafMask * aoFinal * lerp(0.30f, 1.0f, csmVis) * rainDamp * 0.42f * tagCov);
 		}
 	} else if (matTag == 0u) {
-		if (featureFlags2.z > 0.5f && camPosW.w < 0.5f && lightMeta.w < 0.65f) {
+		if (featureFlags2.z > 0.5f && !isIndoor && lightMeta.w < 0.65f) {
 			float maxC = max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b));
 			float minC = min(rawSrgb.r, min(rawSrgb.g, rawSrgb.b));
 			float sat  = (maxC > 1e-4f) ? ((maxC - minC) / maxC) : 0.0f;
@@ -769,7 +765,7 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 			                    (origLuma > 0.015f) && (origLuma < 0.35f) && (sat < 0.78f);
 			if (looksFoliage) {
 				float backLit = pow(saturate(dot(-V, sunDirW.xyz)), 2.8f) * 0.72f + 0.28f * saturate(sunDirW.z);
-				lit += float3(0.22f, 0.36f, 0.12f) * sunColor.rgb * (backLit * csmVis * rainDamp * 0.28f);
+				lit += colorLin * float3(1.10f, 1.35f, 0.55f) * sunColor.rgb * (backLit * aoFinal * lerp(0.30f, 1.0f, csmVis) * rainDamp * 0.28f);
 			}
 		}
 	}

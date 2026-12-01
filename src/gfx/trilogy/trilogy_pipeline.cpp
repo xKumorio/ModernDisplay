@@ -585,7 +585,8 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	float nightClock = (cam.clockHours < 12.0f)
 	                 ? (1.0f - smoothstepF(4.4f, 5.9f, cam.clockHours))
 	                 : smoothstepF(20.2f, 21.6f, cam.clockHours);
-	const bool isNight = (cam.clockHours < 4.9f || cam.clockHours >= 21.0f);
+	const bool isNight = (nightClock >= 0.5f);
+	const float handoffFade = smoothstepF(0.06f, 0.34f, fabsf(nightClock - 0.5f) * 2.0f);
 	float sunDir[3] = { cam.sunDir[0], cam.sunDir[1], cam.sunDir[2] };
 	if (isNight) {
 		// Trilogy Moon light direction (elevated soft night directional light)
@@ -694,7 +695,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		const float stormSkyUp[3]  = { LerpF(0.068f, 0.018f, nightClock), LerpF(0.082f, 0.024f, nightClock), LerpF(0.102f, 0.036f, nightClock) };
 		const float stormSkyLow[3] = { LerpF(0.095f, 0.026f, nightClock), LerpF(0.112f, 0.033f, nightClock), LerpF(0.132f, 0.046f, nightClock) };
 		const float stormFog[3]    = { LerpF(0.088f, 0.028f, nightClock), LerpF(0.106f, 0.038f, nightClock), LerpF(0.125f, 0.052f, nightClock) };
-		const float stormLight[3]  = { LerpF(0.098f, 0.038f, nightClock), LerpF(0.135f, 0.072f, nightClock), LerpF(0.155f, 0.110f, nightClock) };
+		const float stormLight[3]  = { LerpF(0.098f, 0.042f, nightClock), LerpF(0.135f, 0.054f, nightClock), LerpF(0.155f, 0.072f, nightClock) };
 		const float rt = ClampF(rainStorm * 0.90f, 0.0f, 0.92f);
 		for (int i = 0; i < 3; ++i) {
 			skyUp[i]    = LerpF(skyUp[i],    stormSkyUp[i],  rt);
@@ -711,14 +712,14 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	if (curveHasSun && (sunC[0] + sunC[1] + sunC[2] < 0.15f)) {
 		sunC[0] = 1.0f; sunC[1] = 0.88f; sunC[2] = 0.72f;
 	}
-	const float stormSunFade = 1.0f - ClampF(rainStorm * 0.92f, 0.0f, 0.92f);
+	const float stormSunFade = (1.0f - ClampF(rainStorm * 0.92f, 0.0f, 0.92f)) * handoffFade;
 	sunC[0] = LerpF(sunC[0], 0.42f, nightClock) * stormSunFade;
 	sunC[1] = LerpF(sunC[1], 0.52f, nightClock) * stormSunFade;
 	sunC[2] = LerpF(sunC[2], 0.72f, nightClock) * stormSunFade;
 
-	float fogDens  = LerpF(0.0014f + rainC * 0.0024f, 0.0042f, foggyBlend);
-	float fogStart = LerpF(LerpF(48.0f, 26.0f, rainC), 22.0f, foggyBlend);
-	float fogMaxOp = LerpF(0.44f + rainC * 0.22f, 0.72f, foggyBlend);
+	float fogDens  = LerpF(0.00095f + rainC * 0.0024f, 0.0040f, foggyBlend);
+	float fogStart = LerpF(LerpF(82.0f, 26.0f, rainC), 24.0f, foggyBlend);
+	float fogMaxOp = LerpF(0.38f + rainC * 0.24f, 0.70f, foggyBlend);
 
 	// Stars strictly gated by dark night sky & clear weather (never leak onto sunset or rain clouds!)
 	const float skyUpLuma = skyUp[0] * 0.2126f + skyUp[1] * 0.7152f + skyUp[2] * 0.0722f;
@@ -859,7 +860,8 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		wcb.lightColInt[i][0]  = L.color[0]; wcb.lightColInt[i][1]  = L.color[1]; wcb.lightColInt[i][2]  = L.color[2]; wcb.lightColInt[i][3]  = L.intensity;
 	}
 
-	const bool envCubeOk = execRes.envCubeValid && execRes.envCubeSrv != nullptr && g_cfg.envCubemap && !cam.inInterior;
+	const bool isIndoorOrSky = cam.inInterior || (cam.camPos[2] > 450.0f);
+	const bool envCubeOk = execRes.envCubeValid && execRes.envCubeSrv != nullptr && g_cfg.envCubemap && !isIndoorOrSky && !cam.sheltered;
 	wcb.envCubeMeta[0] = envCubeOk ? 1.0f : 0.0f;
 	wcb.envCubeMeta[1] = g_cfg.ssgiEnabled ? g_cfg.ssgiStrength : 0.0f;
 	wcb.envCubeMeta[2] = 0.0f;
@@ -958,17 +960,17 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		ctx->CSSetShaderResources(0, 6, nullSrvs);
 		m_ssgiIdx = curGi;
 
-		// 2C-3: Full-res bilateral upsample & additive color bounce into alternate HDR buffer (preserves .a = ssrMask!)
+		// 2C-3: Full-res bilateral upsample & surface-albedo indirect color bounce into alternate HDR buffer
 		const int nextHdrIdx = curHdrIdx ^ 1;
-		ID3D11ShaderResourceView *giCompSrvs[5] = {
-			curHdrSrv, m_ssgiHistSrv[curGi], depthDirectSrv, linDepthSrv, matMaskSrv ? matMaskSrv : m_neutralMatSrv
+		ID3D11ShaderResourceView *giCompSrvs[7] = {
+			curHdrSrv, m_ssgiHistSrv[curGi], depthDirectSrv, linDepthSrv, matMaskSrv ? matMaskSrv : m_neutralMatSrv, nullptr, m_colorCopySrv
 		};
 		ctx->CSSetShader(m_csSsgiComposite, nullptr, 0);
-		ctx->CSSetShaderResources(0, 5, giCompSrvs);
+		ctx->CSSetShaderResources(0, 7, giCompSrvs);
 		ctx->CSSetUnorderedAccessViews(0, 1, &m_hdrUav[nextHdrIdx], nullptr);
 		ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
 		ctx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-		ctx->CSSetShaderResources(0, 5, nullSrvs);
+		ctx->CSSetShaderResources(0, 7, nullSrvs);
 		curHdrIdx = nextHdrIdx;
 		curHdrSrv = m_hdrSrv[curHdrIdx];
 	}
@@ -991,8 +993,8 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		scb.skyLower[0]    = wcb.skyLower[0]; scb.skyLower[1] = wcb.skyLower[1]; scb.skyLower[2] = wcb.skyLower[2]; scb.skyLower[3] = wcb.skyLower[3];
 		scb.sunDirRain[0]  = wcb.sunDirW[0];  scb.sunDirRain[1] = wcb.sunDirW[1]; scb.sunDirRain[2] = wcb.sunDirW[2]; scb.sunDirRain[3] = rainC;
 		scb.ssrParams[0]   = canSsrReproj ? 1.0f : 0.0f;
-		scb.ssrParams[1]   = cam.inInterior ? 1.0f : 0.0f;
-		scb.ssrParams[2]   = (g_cfg.rainRipples && !cam.sheltered && rainC > 0.04f) ? rainC : 0.0f;
+		scb.ssrParams[1]   = (isIndoorOrSky || cam.sheltered) ? 1.0f : 0.0f;
+		scb.ssrParams[2]   = (g_cfg.rainRipples && !cam.sheltered && !isIndoorOrSky && rainC > 0.04f) ? rainC : 0.0f;
 		scb.ssrParams[3]   = cam.timeSec;
 		scb.projInfo[0]    = cam.projA;
 		scb.projInfo[1]    = cam.projB;
@@ -1063,18 +1065,18 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	pcb.taaParams[1]    = g_cfg.taaSharpen;
 	pcb.taaParams[2]    = (float)(m_frameIdx & 255u);
 	pcb.taaParams[3]    = cam.farZ;
-	// Soft-knee Bloom threshold: consistent runBloom guard prevents white-wash on low bloom values
-	const float nightBloomMod = ClampF(postS[0] * 0.28f, 0.70f, 1.35f);
-	pcb.bloomParams[0]  = LerpF(1.05f, 0.85f, nightClock);
-	pcb.bloomParams[1]  = 0.45f;
+	// Soft-knee Bloom threshold: ONLY true HDR peaks bloom (starts at ~0.85-0.95 linear, ZERO road haze!)
+	const float nightBloomMod = ClampF(postS[0] * 0.22f, 0.65f, 1.05f);
+	pcb.bloomParams[0]  = LerpF(1.25f, 1.15f, nightClock);
+	pcb.bloomParams[1]  = 0.30f;
 	pcb.bloomParams[2]  = runBloom ? (g_cfg.bloomIntensity * nightBloomMod) : 0.0f;
-	pcb.bloomParams[3]  = 0.75f;
+	pcb.bloomParams[3]  = 0.62f;
 	pcb.acesParams[0]   = 0.85f;
 	pcb.acesParams[1]   = 0.58f;
 	pcb.acesParams[2]   = 0.35f;
 	pcb.acesParams[3]   = 0.002f;
-	// Calibrated fixed exposure & neutral contrast for shadow-preserving ACES AP1 filmic curve!
-	const float baseExp = cam.inInterior ? 0.98f : LerpF(1.04f, 1.08f, nightClock);
+	// Calibrated fixed exposure for true Stephen Hill ACES RRT+ODT (deeper night, crisp daylight!)
+	const float baseExp = isIndoorOrSky ? 0.90f : LerpF(0.94f, 0.86f, nightClock);
 	pcb.gradeParams[0]  = g_cfg.exposure * baseExp;
 	pcb.gradeParams[1]  = g_cfg.saturation * ClampF(postS[1] * 0.95f, 0.95f, 1.07f);
 	pcb.gradeParams[2]  = 1.00f;
@@ -1278,14 +1280,13 @@ static void BuildTrilogyTimeCycleTables(TimeCycleBackup &tc)
 			sb = LerpF(1.0f, ClampF(sb, 0.78f, 1.22f), 0.35f);
 			if (isRain) { sr = 0.90f; sg = 0.98f; sb = 1.10f; }
 
-			// Clean, balanced Trilogy world ambient (NEVER crushed (11,0,0) red-brown mud!)
-			float baseAmb = isNight ? 26.0f : (isDusk ? 44.0f : 62.0f);
+			// Clean, balanced Trilogy world ambient (deep moody night, crisp sunlit day!)
+			float baseAmb = isNight ? 18.0f : (isDusk ? 44.0f : 62.0f);
 			if (isRain && !isNight) baseAmb = 50.0f;
 			else if (isFog && !isNight) baseAmb = 56.0f;
 
-			// Calibrated vehicle/ped/object ambient (~0.40 midday -> preserves rich 3:1 3D curvature shading on cars
-			// without clipping curved hoods/doors to flat 1.0 cardboard, while overriding dark PvP modloader timecyc!)
-			float baseObj = isNight ? 52.0f : (isDusk ? 84.0f : 104.0f);
+			// Calibrated vehicle/ped/object ambient (cars/peds stay naturally grounded in dark alleys at night!)
+			float baseObj = isNight ? 32.0f : (isDusk ? 84.0f : 104.0f);
 			if (isRain && !isNight) baseObj = 94.0f;
 			else if (isFog && !isNight) baseObj = 98.0f;
 
@@ -1297,7 +1298,7 @@ static void BuildTrilogyTimeCycleTables(TimeCycleBackup &tc)
 			tc.trilObjB[idx]  = ClampU8(baseObj * LerpF(1.0f, sb, 0.45f));
 			tc.trilPfx1A[idx] = 0u;
 			tc.trilPfx2A[idx] = 0u;
-			tc.trilDirM[idx]  = isNight ? 48u : (isRain ? 68u : (isDusk ? 88u : 100u));
+			tc.trilDirM[idx]  = isNight ? 34u : (isRain ? 68u : (isDusk ? 88u : 100u));
 		}
 	}
 }

@@ -4740,7 +4740,15 @@ static void ClassifyRwTextureName(const char *rawName, uint8_t &outMatClass, boo
 		return;
 	}
 
-	// 5) Foliage, Palm Leaves, Bushes & Hedges (tag 9 -> authentic backlit sunlight SSS strictly on foliage!)
+	// 5) Matte Vehicle Trim / Rubber Tires / Interiors (tag 10 -> forced matte tag 0 on CVehicle so tires never shine!)
+	if (HasSubstrCi(rawName, "tyre") || HasSubstrCi(rawName, "tire") || HasSubstrCi(rawName, "rubber") ||
+	    HasSubstrCi(rawName, "interior") || HasSubstrCi(rawName, "seat") || HasSubstrCi(rawName, "carpet") ||
+	    HasSubstrCi(rawName, "dash") || HasSubstrCi(rawName, "chassis")) {
+		outMatClass = 10u;
+		return;
+	}
+
+	// 6) Foliage, Palm Leaves, Bushes & Hedges (tag 9 -> authentic backlit sunlight SSS strictly on foliage!)
 	if (HasSubstrCi(rawName, "leaf") || HasSubstrCi(rawName, "leaves") || HasSubstrCi(rawName, "palm") ||
 	    HasSubstrCi(rawName, "pine") || HasSubstrCi(rawName, "bush") || HasSubstrCi(rawName, "hedge") ||
 	    HasSubstrCi(rawName, "foliage") || HasSubstrCi(rawName, "fern") || HasSubstrCi(rawName, "ivy") ||
@@ -5032,11 +5040,11 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 							halogen = (hFlags & 0x00400000u) != 0u;
 						}
 
-						// Headlights: crisp dual IES spotlight beams pointing slightly down along vehicle forward!
+						// Headlights: calibrated NVE/ECE low-beam dual spotlights (crisp road pool, zero blinding whiteout!)
 						if (lightsOn && outCnt + 2 <= FrameCameraParams::kMaxLights) {
-							float fx = m[4] - m[8]  * 0.14f;
-							float fy = m[5] - m[9]  * 0.14f;
-							float fz = m[6] - m[10] * 0.14f;
+							float fx = m[4] - m[8]  * 0.17f;
+							float fy = m[5] - m[9]  * 0.17f;
+							float fz = m[6] - m[10] * 0.17f;
 							float fl = sqrtf(fx * fx + fy * fy + fz * fz);
 							if (fl > 1e-4f) { fx /= fl; fy /= fl; fz /= fl; }
 							const int sides = (isBike || hlLocal[0] < 0.15f) ? 1 : 2;
@@ -5045,43 +5053,43 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 								GtaPointLight &dst = out.lights[outCnt++];
 								xform(sx, hlLocal[1] + 0.12f, hlLocal[2], dst.pos);
 								dst.dir[0] = fx; dst.dir[1] = fy; dst.dir[2] = fz;
-								dst.radius = 34.0f;
+								dst.radius = 26.0f;
 								dst.type   = 1.0f; // IES directional spotlight!
 								if (halogen) {
-									dst.color[0] = 0.88f; dst.color[1] = 0.95f; dst.color[2] = 1.00f;
+									dst.color[0] = 0.84f; dst.color[1] = 0.93f; dst.color[2] = 1.00f;
 								} else {
-									dst.color[0] = 1.00f; dst.color[1] = 0.91f; dst.color[2] = 0.74f;
+									dst.color[0] = 1.00f; dst.color[1] = 0.86f; dst.color[2] = 0.64f;
 								}
-								dst.intensity = (sides == 1) ? 1.85f : 1.45f;
+								dst.intensity = (sides == 1) ? 0.95f : 0.68f;
 							}
 						}
 
-						// Brake & tail lights: crimson glow behind rear bumper reflecting on wet asphalt!
+						// Brake & tail lights: directional crimson glow behind rear bumper reflecting on wet asphalt!
 						if ((braking || lightsOn) && outCnt < FrameCameraParams::kMaxLights) {
 							GtaPointLight &dst = out.lights[outCnt++];
 							xform(0.0f, tlLocal[1] - 0.18f, tlLocal[2], dst.pos);
 							dst.dir[0] = -m[4]; dst.dir[1] = -m[5]; dst.dir[2] = -m[6];
-							dst.radius = braking ? 12.0f : 7.0f;
-							dst.type   = 2.0f; // pool light (no duplicate orb)
-							dst.color[0] = 1.00f; dst.color[1] = 0.07f; dst.color[2] = 0.04f;
-							dst.intensity = braking ? 1.65f : 0.65f;
+							dst.radius = braking ? 8.5f : 5.0f;
+							dst.type   = 2.0f; // directional rear pool light (no duplicate orb)
+							dst.color[0] = 1.00f; dst.color[1] = 0.04f; dst.color[2] = 0.02f;
+							dst.intensity = braking ? 0.95f : 0.42f;
 						}
 
-						// Rotating emergency sirens (Red / Electric Blue strobes bouncing off walls & puddles!)
+						// Rotating emergency sirens (crisp GTA V double-flash red/blue strobes!)
 						if (sirenOn && outCnt < FrameCameraParams::kMaxLights) {
 							const bool bluePhase = ((gameMs & 511u) >= 256u);
-							const float pulse = 0.65f + 0.35f * sinf((float)(gameMs & 255u) * (3.14159265f / 256.0f));
+							const float pulse = ((gameMs & 127u) < 48u) ? 1.0f : 0.25f;
 							GtaPointLight &dst = out.lights[outCnt++];
 							xform(bluePhase ? -0.35f : 0.35f, 0.10f, 1.15f, dst.pos);
 							dst.dir[0] = 0.0f; dst.dir[1] = 0.0f; dst.dir[2] = -0.35f;
-							dst.radius = 26.0f;
-							dst.type   = 0.0f; // high-energy omni siren strobe
+							dst.radius = 18.0f;
+							dst.type   = 0.0f; // omni siren strobe
 							if (bluePhase) {
 								dst.color[0] = 0.06f; dst.color[1] = 0.28f; dst.color[2] = 1.00f;
 							} else {
 								dst.color[0] = 1.00f; dst.color[1] = 0.06f; dst.color[2] = 0.04f;
 							}
-							dst.intensity = 2.45f * pulse;
+							dst.intensity = 1.25f * pulse;
 						}
 					}
 				}
@@ -5116,22 +5124,30 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 				const float dy = pl.py - out.camPos[1];
 				const float dz = pl.pz - out.camPos[2];
 				if (dx*dx + dy*dy + dz*dz > 145.0f * 145.0f) continue;
+				// Deduplicate against already-emitted CVehicle headlights/sirens (prevents 3x stacked headlight blowouts!)
+				bool dupVeh = false;
+				for (int j = 0; j < outCnt; ++j) {
+					const float ex = pl.px - out.lights[j].pos[0];
+					const float ey = pl.py - out.lights[j].pos[1];
+					const float ez = pl.pz - out.lights[j].pos[2];
+					if (ex * ex + ey * ey + ez * ez < 6.76f) { dupVeh = true; break; }
+				}
+				if (dupVeh) continue;
 				GtaPointLight &dst = out.lights[outCnt++];
 				dst.pos[0] = pl.px; dst.pos[1] = pl.py; dst.pos[2] = pl.pz;
 				dst.radius = pl.radius;
 				dst.dir[0] = pl.dx; dst.dir[1] = pl.dy; dst.dir[2] = pl.dz;
 				dst.type   = (pl.type == 1u) ? 1.0f : 0.0f;
-				// Trilogy warm halogen headlight tint (255, 249, 218) for directional spots
 				if (pl.type == 1u) {
 					dst.color[0] = pl.r * 1.00f;
-					dst.color[1] = pl.g * 0.976f;
-					dst.color[2] = pl.b * 0.855f;
-					dst.intensity = 1.35f;
+					dst.color[1] = pl.g * 0.90f;
+					dst.color[2] = pl.b * 0.72f;
+					dst.intensity = 0.72f;
 				} else {
 					dst.color[0] = pl.r;
 					dst.color[1] = pl.g;
 					dst.color[2] = pl.b;
-					dst.intensity = 1.05f;
+					dst.intensity = 0.68f;
 				}
 			}
 		}
@@ -5174,6 +5190,7 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 			for (int i = 0; i < 64; ++i) {
 				const RawCorona &co = coronas[i];
 				if (co.id <= 2u || co.flareType == 1u) continue; // skip empty slots & sun
+				if (g_cfg.vehicleLights && co.flareType == 2u) continue; // skip duplicate headlight flare coronas!
 				const uint8_t effInt = co.fadedIntensity ? co.fadedIntensity : co.intensity;
 				if (effInt < 18u || !(co.size >= 0.08f && co.size <= 30.0f)) continue;
 				const int cSum = (int)co.r + (int)co.g + (int)co.b;
@@ -5198,13 +5215,13 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 				const float d2 = dx * dx + dy * dy + dz * dz;
 				if (d2 > 115.0f * 115.0f) continue;
 
-				// Deduplicate against existing CPointLights (within 1.8m)
+				// Deduplicate against existing CVehicle / CPointLights (within 2.4m)
 				bool dup = false;
 				for (int j = 0; j < outCnt; ++j) {
 					const float ex = wx - out.lights[j].pos[0];
 					const float ey = wy - out.lights[j].pos[1];
 					const float ez = wz - out.lights[j].pos[2];
-					if (ex * ex + ey * ey + ez * ez < 3.24f) { dup = true; break; }
+					if (ex * ex + ey * ey + ez * ez < 5.76f) { dup = true; break; }
 				}
 				if (dup) continue;
 
@@ -5222,20 +5239,20 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 				cl.light.pos[0] = wx;
 				cl.light.pos[1] = wy;
 				cl.light.pos[2] = wz;
-				// World streetlamps cast generous ground pools (12-22m); attached vehicle lights cast tight crisp pools (7-14m)
-				float rad = attached ? (co.size * 9.5f + 6.0f) : (co.size * 11.5f + 10.0f);
-				if (rad < 6.5f) rad = 6.5f;
-				if (rad > (attached ? 14.5f : 23.0f)) rad = attached ? 14.5f : 23.0f;
+				// World streetlamps cast refined pools (10-17.5m); attached vehicle coronas stay tight (4.5-8.5m)
+				float rad = attached ? (co.size * 5.0f + 4.5f) : (co.size * 9.5f + 8.5f);
+				if (rad < (attached ? 4.5f : 7.0f)) rad = attached ? 4.5f : 7.0f;
+				if (rad > (attached ? 8.5f : 17.5f)) rad = attached ? 8.5f : 17.5f;
 				cl.light.radius = rad;
 				cl.light.dir[0] = 0.0f;
 				cl.light.dir[1] = 0.0f;
-				cl.light.dir[2] = attached ? 0.0f : -1.0f;
+				cl.light.dir[2] = (!attached && co.size >= 0.45f) ? -1.0f : 0.0f;
 				cl.light.type   = 2.0f; // CCorona light pool (no redundant analytical orb)
 				cl.light.color[0] = (float)co.r * (1.0f / 255.0f);
 				cl.light.color[1] = (float)co.g * (1.0f / 255.0f);
 				cl.light.color[2] = (float)co.b * (1.0f / 255.0f);
 				const float normInt = (float)effInt * (1.0f / 255.0f);
-				cl.light.intensity = normInt * (attached ? 0.92f : 1.28f);
+				cl.light.intensity = normInt * (attached ? 0.45f : 0.85f);
 			}
 
 			// Pick closest active coronas first (partial selection sort — max 32 slots, ~0.002 ms CPU!)

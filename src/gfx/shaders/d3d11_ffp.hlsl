@@ -522,11 +522,15 @@ float3 PerturbNormalCotangent(float3 N, float3 posRelW, float2 uv, float2 mapXY,
 	float3 dp2 = ddy(posRelW);
 	float2 duv1 = ddx(uv);
 	float2 duv2 = ddy(uv);
-	float3 dp2perp = cross(dp2, N);
-	float3 dp1perp = cross(N, dp1);
+	// D3D11 screen-space ddy() points down while GTA:SA world is right-handed -> cross(dp1, dp2) = -N!
+	// Use cross(N, dp2) and cross(dp1, N) so auto-normal maps have exact outward brick/asphalt relief!
+	float3 dp2perp = cross(N, dp2);
+	float3 dp1perp = cross(dp1, N);
 	float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
 	float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
-	float invMax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-10f));
+	float maxLen2 = max(dot(T, T), dot(B, B));
+	if (maxLen2 < 1e-8f) return N;
+	float invMax = rsqrt(maxLen2);
 	float2 nxy = (mapXY * 2.0f - 1.0f) * strength;
 	float  nz  = sqrt(max(1.0f - dot(nxy, nxy), 0.15f));
 	return normalize(T * (invMax * nxy.x) + B * (invMax * nxy.y) + N * nz);
@@ -624,9 +628,9 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 			texCol = SampleStageTex(s, tcs[s], psFlags.w);
 		}
 
-		// When Trilogy Car PBR is active, suppress GTA:SA's muddy 2004 128px vehicleenvmap128
-		// (Stage 1 MULTIPLYADD) so true per-pixel HDR ClearCoat + Cloud/Horizon Env + SSR replaces it cleanly!
-		float4 stageTf = (carPbrClean && s == 1u && cOp == 25u) ? float4(texFactor.rgb * 0.14f, texFactor.a) : texFactor;
+		// When Trilogy Car PBR is active, completely remove GTA:SA's muddy 2004 128px vehicleenvmap128
+		// (Stage 1 MULTIPLYADD) so true per-pixel HDR ClearCoat + 256x256 Cubemap + SSR replaces it cleanly!
+		float4 stageTf = (carPbrClean && s == 1u && cOp == 25u) ? float4(0.0f, 0.0f, 0.0f, texFactor.a) : texFactor;
 
 		float3 outRgb = cur.rgb;
 		if (!hasTex && needTexColor) {
