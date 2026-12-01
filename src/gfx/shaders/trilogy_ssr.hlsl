@@ -478,14 +478,11 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 			ndotv = saturate(dot(N, V));
 			float3 R = reflect(-V, N);
 			EvalCityEnvDual(R, N, envCol, broadEnv);
-			// Blend Live 360 Dynamic HDR Cubemap with crisp studio EvalCityEnvDual (sharp mip, no muddy 64x64 grey wash!)
+			// Blend sharp Live 360 Cubemap (mip 0.15-0.30) with crisp studio EvalCityEnvDual (keep broadEnv 100% crisp!)
 			if (envCubeParams.x > 0.5f) {
-				float mipSharp = (centerTag == 4u || centerTag == 7u) ? 0.25f : ((centerTag == 1u) ? 0.45f : 1.00f);
+				float mipSharp = (centerTag == 4u || centerTag == 7u) ? 0.15f : ((centerTag == 1u) ? 0.25f : 0.85f);
 				float3 liveSharp = g_envCube.SampleLevel(g_smpLinear, float3(R.x, R.z, R.y), mipSharp).rgb;
-				float3 bDir = normalize(lerp(R, N, 0.35f));
-				float3 liveBroad = g_envCube.SampleLevel(g_smpLinear, float3(bDir.x, bDir.z, bDir.y), 2.5f).rgb;
-				envCol   = lerp(envCol,   liveSharp, 0.42f);
-				broadEnv = lerp(broadEnv, liveBroad, 0.35f);
+				envCol = lerp(envCol, liveSharp, 0.32f);
 			}
 		} else if (ssrParams.y < 0.5f) {
 			envCol = skyReflCol.rgb;
@@ -494,14 +491,14 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		float3 hitCol = (conf > 0.005f) ? (ssr.rgb / conf) : envCol;
 		float3 finalRefl = lerp(envCol, hitCol, conf);
 		if (centerTag == 1u) {
-			// Authentic UE4 M_Vehicle_Paint (MSM_ClearCoat): deep obsidian black & crisp grazing lacquer!
+			// Forza / GTA V ClearCoat: deep saturated basecoat + crisp grazing-angle liquid glass reflections!
 			float pLuma = dot(hdr.rgb, float3(0.2126f, 0.7152f, 0.0722f));
-			float f0Scale = lerp(1.65f, 0.58f, saturate(pLuma * 2.4f));
+			float f0Scale = lerp(1.35f, 0.48f, saturate(pLuma * 2.4f));
 			float3 metalF0 = saturate(hdr.rgb * f0Scale);
-			float3 metalFres = lerp(metalF0, saturate(metalF0 * 1.18f + 0.015f * saturate(pLuma * 15.0f)), pow(1.0f - ndotv, 3.5f));
-			float3 bodyCol = hdr.rgb * 0.88f + broadEnv * metalFres * 0.42f;
+			float3 metalFres = lerp(metalF0, saturate(metalF0 * 1.12f), pow(1.0f - ndotv, 4.0f));
+			float3 bodyCol = hdr.rgb * 0.92f + broadEnv * metalFres * 0.26f;
 			float coatAmt = saturate(mask);
-			hdr.rgb = bodyCol * (1.0f - coatAmt * 0.78f) + finalRefl * coatAmt;
+			hdr.rgb = bodyCol * (1.0f - coatAmt * 0.82f) + finalRefl * coatAmt;
 		} else if (centerTag == 4u || centerTag == 7u) {
 			// Translucent Automotive Glass (tag 4) & Architectural Building Windows (tag 7):
 			float fGlass = saturate(mask);

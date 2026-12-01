@@ -54,31 +54,31 @@ void cs_gen_normal_rough(uint3 dtid : SV_DispatchThreadID)
 	gx = gx * 0.65f + (hR2 - hL2) * 0.175f;
 	gy = gy * 0.65f + (hD2 - hU2) * 0.175f;
 
-	// Soft dead-zone suppresses 1-2 LSB DXT compression jitter on smooth painted walls
+	// Clean dead-zone suppresses DXT compression jitter & painted-door noise
 	float gLen = length(float2(gx, gy));
-	float cleanMask = smoothstep(0.008f, 0.032f, gLen);
-	float str = bumpScale * cleanMask;
-	if (matClass == 5u) str *= 0.90f;      // Asphalt: crisp tactile grain without harsh stipple
-	else if (matClass == 6u) str *= 0.72f; // Metal/Weapon: sleek machined edges & grip knurling
+	float cleanMask = smoothstep(0.016f, 0.055f, gLen);
+	float str = bumpScale * cleanMask * 0.65f;
+	if (matClass == 5u) str *= 0.92f;      // Asphalt: crisp tactile grain without harsh stipple
+	else if (matClass == 6u) str *= 0.70f; // Metal/Weapon: sleek machined edges & grip knurling
 
-	float2 nxy = clamp(float2(-gx * str, -gy * str), -0.62f, 0.62f);
-	float  nz  = sqrt(max(1.0f - dot(nxy, nxy), 0.15f));
+	float2 nxy = clamp(float2(-gx * str, -gy * str), -0.45f, 0.45f);
+	float  nz  = sqrt(max(1.0f - dot(nxy, nxy), 0.25f));
 	float3 nT  = normalize(float3(nxy, nz));
 
-	// Local micro-variance & cavity (darker crevices -> slightly higher roughness & mortar cavity!)
+	// Local micro-variance & cavity (subtle mortar depth, never harsh black halos!)
 	float avg3 = (hTL + hT + hTR + hL + hR + hBL + hB + hBR) * 0.125f;
 	float lap  = hC - avg3;
-	float cavity = saturate(1.0f + lap * 1.85f);
-	cavity = lerp(0.72f, 1.0f, cavity);
+	float cavity = saturate(1.0f + lap * 1.25f);
+	cavity = lerp(0.82f, 1.0f, cavity);
 
-	float baseRough = 0.74f;
-	if (matClass == 5u)      baseRough = 0.64f; // Asphalt / road
-	else if (matClass == 6u) baseRough = 0.28f; // Metal / chrome / weapons
-	else if (matClass == 7u) baseRough = 0.10f; // Building glass
+	// Physically grounded Tier-1 dielectric roughness (dry walls/brick/wood are matte, NOT plastic!)
+	float baseRough = 0.84f;
+	if (matClass == 5u)      baseRough = 0.72f; // Dry asphalt / road
+	else if (matClass == 6u) baseRough = 0.28f; // Chrome / firearms
+	else if (matClass == 7u) baseRough = 0.08f; // Building glass
 
-	// High gradient / dark crevices increase roughness; smooth bright highlights lower roughness
-	float roughVar = saturate(gLen * 2.4f) * 0.18f - lap * 0.45f + (0.5f - hC) * 0.12f;
-	float rough = clamp(baseRough + roughVar, (matClass == 6u) ? 0.14f : 0.34f, 0.96f);
+	float roughVar = saturate(gLen * 2.0f) * 0.12f - lap * 0.30f + (0.5f - hC) * 0.08f;
+	float rough = clamp(baseRough + roughVar, (matClass == 6u) ? 0.16f : 0.58f, 0.96f);
 
 	g_outNr[dtid.xy] = float4(nT.x * 0.5f + 0.5f, nT.y * 0.5f + 0.5f, rough, cavity);
 }

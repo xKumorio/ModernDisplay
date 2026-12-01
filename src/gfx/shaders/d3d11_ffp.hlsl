@@ -559,10 +559,10 @@ FfpPixelOutput MakeFfpOutput(float4 cur, float3 smoothN, float3 posRelW, float2 
 					}
 				}
 				if (nl2 > 0.01f) {
-					finalN = PerturbNormalCotangent(finalN, posRelW, uv0, nr.rg, 0.85f * distFade);
+					finalN = PerturbNormalCotangent(finalN, posRelW, uv0, nr.rg, 0.44f * distFade);
 				}
-				// Subtle mortar / groove micro-cavity adds genuine 3D tactile depth on bricks, asphalt & guns!
-				cur.rgb *= lerp(1.0f, nr.a, 0.30f * distFade);
+				// Subtle mortar / groove micro-cavity (refined tactile depth without oversharpening)
+				cur.rgb *= lerp(1.0f, nr.a, 0.14f * distFade);
 			}
 			rough7 = clamp((uint)(saturate(nr.b) * 127.0f + 0.5f), 1u, 127u);
 		}

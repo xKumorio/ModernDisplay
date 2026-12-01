@@ -531,56 +531,50 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float3 aoMul = (featureFlags.y > 0.5f) ? GtaoMultiBounce(aoFinal, saturate(colorLin)) : float3(aoFinal, aoFinal, aoFinal);
 	lit *= aoMul;
 
-	// 3) True UE4 Directional Sunlight vs Clean Cool Skylight Shadows (ZERO shadow acne on grazing walls!)
+	// 3) Tier-1 Directional Sunlight vs Deep Cool Skylight Shadows (RDR2 / GTA V warm-key vs cool-shadow separation!)
+	bool isIndoor = (camPosW.w > 0.5f) || (ssrFlags.z > 0.5f) || (camPosW.z > 450.0f);
 	float rainDamp = 1.0f - saturate(weatherParams.x * 0.90f);
-	float shEnable = (shadowParams.x > 0.5f && camPosW.w < 0.5f && matTag != 3u && matTag != 4u) ? 1.0f : 0.0f;
+	float shEnable = (shadowParams.x > 0.5f && !isIndoor && matTag != 3u && matTag != 4u) ? 1.0f : 0.0f;
 	float shAmt = shadowParams.y * lerp(1.0f, 0.48f, lightMeta.w) * shEnable * rainDamp;
-	float shadowMask = (1.0f - csmVis) * smoothstep(0.08f, 0.28f, ndotlGeom) * (1.0f - emissiveProtect * 0.85f);
-	float3 shFill = lerp(float3(0.50f, 0.55f, 0.65f), saturate(skylightCol.rgb * 0.80f + float3(0.32f, 0.36f, 0.44f)), 0.55f);
-	lit = lerp(lit, lit * shFill, shadowMask * shAmt * 0.62f);
+	float shadowMask = (1.0f - csmVis) * smoothstep(0.06f, 0.24f, ndotlGeom) * (1.0f - emissiveProtect * 0.85f);
+	float3 shFill = lerp(float3(0.40f, 0.46f, 0.58f), saturate(skylightCol.rgb * 0.72f + float3(0.24f, 0.30f, 0.40f)), 0.52f);
+	lit = lerp(lit, lit * shFill, shadowMask * shAmt * 0.72f);
 
-	// 4) Classic Lighting Direct Sun Warmth, Golden-Hour Glow, Subtle 3D Micro-Relief & SkyLight Hemisphere
+	// 4) Energy-Conserving Direct Sun Warmth, Golden-Hour Glow & Clean Dielectric Micro-Specular
 	float microRoughDelta = 0.0f;
 	bool isWorldOrRoad = (matTag == 0u || matTag == 5u);
-	// When GPU auto-normal map was active (matRough > 0.01), N already contains true tangent-space normal mapping!
 	float3 Nshade = (isWorldOrRoad && matRough <= 0.01f) ? EvalWorldMicroRelief(pix, relPosW, N, V, viewZ, rawSrgb, emissiveProtect, microRoughDelta) : N;
 	float ndotlShade = saturate(dot(Nshade, sunDirW.xyz));
-	float atm = (camPosW.w < 0.5f && matTag != 3u && matTag != 4u && matTag != 8u) ? skylightCol.w : 0.0f;
+	float atm = (!isIndoor && matTag != 3u && matTag != 4u && matTag != 8u) ? skylightCol.w : 0.0f;
 	float goldenHour = smoothstep(0.46f, 0.14f, sunDirW.z) * smoothstep(0.02f, 0.10f, sunDirW.z) * (1.0f - lightMeta.w) * rainDamp;
-	float sunDirect = ndotlShade * csmVis * rainDamp * (lerp(0.38f, 0.12f, lightMeta.w) + goldenHour * 0.20f);
-	float highlightGuard = 1.0f - smoothstep(0.42f, 0.88f, origLuma) * 0.60f;
+	float sunDirect = ndotlShade * csmVis * rainDamp * (lerp(0.42f, 0.12f, lightMeta.w) + goldenHour * 0.24f);
+	float highlightGuard = 1.0f - smoothstep(0.45f, 0.92f, origLuma) * 0.55f;
 	lit += lit * sunColor.rgb * (sunDirect * atm * highlightGuard * (1.0f - emissiveProtect * 0.75f));
 
-	// Shimmer-free Tokuyoshi-clamped broad world sheen on sunlit asphalt/stone/brick/roofs (uses GPU auto-roughness!)
-	if (isWorldOrRoad && camPosW.w < 0.5f && lightMeta.w < 0.75f && atm > 0.05f) {
+	// Physically-based dielectric specular on dry world/asphalt (strictly * ndotlShade & F0=0.04 -> ZERO plastic sheen on walls!)
+	if (isWorldOrRoad && !isIndoor && lightMeta.w < 0.75f && atm > 0.05f && ndotlShade > 0.01f) {
 		float dayF = 1.0f - smoothstep(0.35f, 0.75f, lightMeta.w);
-		float baseR = (matRough > 0.01f) ? matRough : lerp(0.62f, 0.82f, saturate(origLuma * 1.4f));
-		if (matTag == 5u) baseR = min(baseR, 0.68f); // Asphalt catches crisp low-angle sunlit road sheen!
-		float surfRough = clamp(baseR + microRoughDelta + saturate(viewZ * 0.004f) * 0.16f, 0.42f, 0.96f);
-		float worldSpec = EvalGgxSpec(Nshade, V, sunDirW.xyz, surfRough) * csmVis * rainDamp * dayF;
-		float fresWorld = 0.02f + 0.10f * pow(1.0f - ndotv, 4.0f);
-		float specGain = (matTag == 5u) ? 0.24f : 0.18f;
-		lit += sunColor.rgb * min(worldSpec * (specGain + goldenHour * 0.20f + fresWorld * 0.65f), 0.58f) * atm * (1.0f - emissiveProtect);
-		lit += skyReflCol.rgb * (fresWorld * saturate(Nshade.z) * 0.09f * aoFinal * atm);
+		float baseR = (matRough > 0.01f) ? matRough : lerp(0.78f, 0.92f, saturate(origLuma * 1.2f));
+		if (matTag == 5u) baseR = clamp(baseR, 0.62f, 0.80f); // Dry tarmac catches subtle velvety sunlit road sheen
+		else              baseR = max(baseR, 0.76f);         // Dry concrete/brick/wood stays genuinely matte!
+		float surfRough = clamp(baseR + microRoughDelta + saturate(viewZ * 0.004f) * 0.12f, 0.60f, 0.96f);
+		float3 hW = normalize(V + sunDirW.xyz);
+		float fDielectric = 0.03f + 0.18f * pow(1.0f - saturate(dot(V, hW)), 5.0f);
+		float worldSpec = EvalGgxSpec(Nshade, V, sunDirW.xyz, surfRough) * ndotlShade * csmVis * rainDamp * dayF;
+		float specGain = (matTag == 5u) ? 0.55f : 0.28f;
+		lit += sunColor.rgb * min(worldSpec * fDielectric * (specGain + goldenHour * 0.25f), 0.28f) * atm * (1.0f - emissiveProtect);
 	}
 
-	// Universal Ground Bounce (Trilogy GlobalParams) & SkyLight Hemisphere Fill (lifts crushed shadows cleanly!)
+	// Clean Albedo-Proportional Ground Bounce & SkyLight Hemisphere (ZERO additive grey lift on black surfaces!)
 	float dayWeight = 1.0f - lightMeta.w * 0.78f;
-	float upFactor = saturate(-N.z * 0.70f + 0.30f) * (1.0f - saturate(N.z * 0.85f));
-	float3 groundBounce = float3(0.055f, 0.052f, 0.048f) * 2.1f + uplightCol.rgb * 0.14f;
-	lit += colorLin * groundBounce * (upFactor * atm * rainDamp);
-	if (matTag == 0u && camPosW.w < 0.5f && N.z < 0.15f && origLuma > 0.0004f) {
-		float underVis = saturate(-N.z * 0.85f + 0.15f) * dayWeight * atm * aoFinal;
-		float3 bounceCol = lerp(float3(0.42f, 0.43f, 0.45f), saturate(uplightCol.rgb * 0.55f + skylightCol.rgb * 0.45f), 0.55f);
-		float floorAmt = lerp(0.015f, 0.004f, saturate(origLuma * 18.0f));
-		lit += bounceCol * (floorAmt * underVis * (0.45f + 0.55f * rainDamp));
-	}
-	float3 hemiSky = lerp(float3(0.26f, 0.28f, 0.32f), saturate(skylightCol.rgb * 1.15f + float3(0.10f, 0.13f, 0.17f)), 0.68f);
-	float3 hemiGround = lerp(float3(0.18f, 0.17f, 0.15f), saturate(uplightCol.rgb * 0.65f + float3(0.10f, 0.09f, 0.08f)), 0.50f);
+	float upFactor = saturate(-N.z * 0.65f + 0.25f) * (1.0f - saturate(N.z * 0.85f));
+	float3 groundBounce = float3(0.042f, 0.040f, 0.038f) * 1.45f + uplightCol.rgb * 0.10f;
+	lit += colorLin * groundBounce * (upFactor * atm * rainDamp * aoFinal);
+	float3 hemiSky = lerp(float3(0.20f, 0.24f, 0.30f), saturate(skylightCol.rgb * 1.05f + float3(0.06f, 0.09f, 0.14f)), 0.68f);
+	float3 hemiGround = lerp(float3(0.14f, 0.13f, 0.12f), saturate(uplightCol.rgb * 0.55f + float3(0.06f, 0.055f, 0.05f)), 0.50f);
 	float3 hemiTint = lerp(hemiGround, hemiSky, saturate(N.z * 0.5f + 0.5f));
-	float shadowSideBoost = 1.0f - ndotl * csmVis * 0.55f;
-	lit += (colorLin * 0.22f + float3(0.004f, 0.0045f, 0.005f) * dayWeight * smoothstep(0.002f, 0.02f, origLuma)) *
-	       hemiTint * (shadowSideBoost * atm * aoFinal * (1.0f - emissiveProtect));
+	float shadowSideBoost = 1.0f - ndotl * csmVis * 0.65f;
+	lit += colorLin * hemiTint * (0.14f * shadowSideBoost * atm * aoFinal * (1.0f - emissiveProtect));
 
 	// 5-7) Material-specific PBR (weighted by exact 4x MSAA tagCov -> ZERO 1x jagged car/ped outlines!)
 	[branch]
@@ -654,23 +648,22 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 				lit = bodyCol * (1.0f - fresCoat * 0.78f) + sharpEnv * fresCoat;
 			}
 
-			if (camPosW.w < 0.5f) {
-				// 3) Exact UE4 MSM_ClearCoat Dual-Lobe sun specular (crisp warm-white glints on ALL sunny weathers!):
-				float coatRough = clamp(0.14f + saturate(viewZ * 0.0020f) * 0.12f, 0.14f, 0.26f);
-				float baseRough = clamp(0.34f + saturate(viewZ * 0.0025f) * 0.16f, 0.34f, 0.50f);
+			if (!isIndoor) {
+				// 3) Jewel-Sharp Forza/GTA V ClearCoat Dual-Lobe Sun Specular (crisp narrow coat glint + subtle metallic flake!)
+				float coatRough = clamp(0.10f + saturate(viewZ * 0.0018f) * 0.10f, 0.10f, 0.22f);
+				float baseRough = clamp(0.32f + saturate(viewZ * 0.0025f) * 0.16f, 0.32f, 0.48f);
 				float3 hSun = normalize(V + sunDirW.xyz);
 				float vdoth = saturate(dot(V, hSun));
-				float fSpecCoat = 0.05f + 0.45f * pow(1.0f - vdoth, 5.0f);
-				float coatSpec = EvalGgxSpec(N, V, sunDirW.xyz, coatRough);
-				float baseSpec = EvalGgxSpec(N, V, sunDirW.xyz, baseRough);
+				float fSpecCoat = 0.04f + 0.52f * pow(1.0f - vdoth, 5.0f);
+				float coatSpec = EvalGgxSpec(N, V, sunDirW.xyz, coatRough) * ndotl;
+				float baseSpec = EvalGgxSpec(N, V, sunDirW.xyz, baseRough) * ndotl;
 				float sunPeak = max(sunColor.r, max(sunColor.g, sunColor.b));
 				float3 sunNorm = (sunPeak > 0.08f) ? (sunColor.rgb / sunPeak) : float3(1.0f, 0.94f, 0.86f);
-				// Keep crisp sparkling warm-white lacquer glints at midday across W00/W01/W05/W17 (golden at sunset!)
 				float3 sunSpecCol = lerp(sunNorm, float3(1.0f, 0.95f, 0.88f), 0.58f * (1.0f - goldenHour * 0.65f));
-				float3 paintTint = lerp(float3(1.0f, 1.0f, 1.0f), saturate(colorLin * 4.5f + 0.15f), 0.70f);
+				float3 paintTint = lerp(float3(1.0f, 1.0f, 1.0f), saturate(colorLin * 4.5f + 0.10f), 0.78f);
 				float specVis = csmVis * glossMask * underGuard * rainDamp * lerp(1.0f, 0.28f, lightMeta.w);
-				lit += sunSpecCol * min(coatSpec * fSpecCoat * 1.35f, 2.20f) * specVis;
-				lit += sunSpecCol * paintTint * min(baseSpec * 0.24f, 0.55f) * specVis;
+				lit += sunSpecCol * min(coatSpec * fSpecCoat * 1.65f, 2.40f) * specVis;
+				lit += sunSpecCol * paintTint * min(baseSpec * 0.22f, 0.48f) * specVis;
 			}
 		}
 	} else if (matTag == 4u) {

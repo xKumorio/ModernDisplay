@@ -287,15 +287,15 @@ void cs_ssgi_composite(uint3 dtid : SV_DispatchThreadID)
 	}
 	float3 giBounce = giSum / max(wSum, 1e-4f);
 
-	// Energy-conserving diffuse bounce: proportional to surface linear albedo (black obsidian cars stay deep!)
+	// Strictly energy-conserving diffuse bounce: proportional ONLY to real surface linear albedo!
+	// ZERO constant grey lift (+0.04 / 0.45 floor removed) so black cars, shadows & dark doors stay rich and deep!
 	float3 hdrL = max(hdr.rgb, 0.0f);
 	float  luma = dot(hdrL, float3(0.2126f, 0.7152f, 0.0722f));
-	// Keep vibrant indirect color bleed on walls, peds, asphalt & cars without blowing out already-bright highlights
-	float3 bounceAlbedo = lerp(saturate(hdrL * 1.35f + 0.04f), float3(0.45f, 0.45f, 0.45f), 0.28f);
-	if (matTag == 1u) bounceAlbedo *= 0.55f; // Cars keep sleek glossy contrast while catching neon/street bounce!
-	float hiGuard = 1.0f - smoothstep(0.65f, 1.80f, luma) * 0.65f;
-	float nightBoost = lerp(0.68f, 1.25f, saturate(ssgiParams.w));
-	hdr.rgb += bounceAlbedo * giBounce * (ssgiParams.y * nightBoost * hiGuard * 0.52f);
+	float3 bounceAlbedo = saturate(hdrL * 1.15f);
+	if (matTag == 1u) bounceAlbedo *= 0.40f; // Cars keep sleek glossy depth while catching subtle neon/street bounce
+	float hiGuard = 1.0f - smoothstep(0.55f, 1.65f, luma) * 0.72f;
+	float nightBoost = lerp(0.55f, 1.15f, saturate(ssgiParams.w));
+	hdr.rgb += bounceAlbedo * giBounce * (ssgiParams.y * nightBoost * hiGuard * 0.38f);
 
 	g_out[dtid.xy] = hdr; // preserves hdr.a (ssrMask) intact!
 }

@@ -304,10 +304,13 @@ float3 EvalUe4Aces(float3 x)
 		-0.00327f, -0.07276f,  1.07602f
 	);
 
+	// Tier-1 Filmic ACES AP1 S-curve: clean deep blacks (subtle toe), rich punchy midtones & silky HDR highlight rolloff!
 	float3 v = mul(ACESInputMat, max(x, 0.0f));
-	float3 a = v * (1.06f + v * 0.68f);
-	float3 b = 1.0f + v * 1.24f + v * v * 0.68f;
+	float3 a = v * (0.98f + v * 0.82f);
+	float3 b = 1.0f + v * 1.10f + v * v * 0.80f;
 	float3 mapped = a / max(b, 1e-5f);
+	// Subtle filmic toe keeps deep shadows crisp and obsidian without crushing readable darks
+	mapped = mapped * (mapped + 0.032f) / (mapped + 0.044f);
 	return saturate(mul(ACESOutputMat, mapped));
 }
 
