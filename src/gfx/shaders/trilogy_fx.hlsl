@@ -293,8 +293,8 @@ float3 EvalTrilogyWater(float3 posW, float3 V, float dist, float3 baseLin, float
 	float  roughness = clamp(0.06f + saturate(dist * 0.0009f) * 0.44f + (1.0f - distAtten) * 0.16f, 0.06f, 0.72f);
 
 	float dayFactor = (sunDirW.w < 0.5f) ? saturate(sunDirW.z * 2.5f + 0.18f) : 0.0f;
-	float nightScale = lerp(0.08f, 1.0f, dayFactor);
-	float3 deepTint = waterBase * nightScale * lerp(float3(1,1,1), skylightCol.rgb * 1.35f, 0.45f);
+	float nightScale = lerp(0.22f, 1.0f, dayFactor);
+	float3 deepTint = waterBase * nightScale * lerp(float3(1,1,1), skylightCol.rgb * 1.45f, 0.45f);
 	float3 col = lerp(baseLin * (0.45f * nightScale) + deepTint * 0.55f, deepTint, 0.60f);
 
 	// Backlit turquoise wave subsurface scatter + crest-only white foam (zero fake open-ocean shoreline!)
@@ -306,7 +306,7 @@ float3 EvalTrilogyWater(float3 posW, float3 V, float dist, float3 baseLin, float
 	float fresnel = 0.02f + 0.98f * pow(1.0f - ndotv, 5.0f);
 	float3 reflDir = reflect(-V, Nw);
 	float3 skyEnv = lerp(lerp(skyLower.rgb, skyUpper.rgb, saturate(reflDir.z * 1.6f)), skyReflCol.rgb, 0.45f);
-	float envAmt = (ssrFlags.x > 0.5f) ? (fresnel * 0.25f) : (fresnel * 0.85f);
+	float envAmt = (ssrFlags.x > 0.5f) ? max(fresnel * 0.45f, 0.08f) : max(fresnel * 0.85f, 0.14f);
 	col = lerp(col, skyEnv, saturate(envAmt));
 
 	float spec = EvalGgxSpec(Nw, V, sunDirW.xyz, roughness) * csmVis * (1.0f - saturate(weatherParams.x * 0.90f));
@@ -360,7 +360,7 @@ float3 EvalRainStreaks(float3 rayDir, float viewZ, float rainAmt, float3 baseLit
 		float dropRnd = Hash21(float2(colId, rowId + (float)layer * 53.3f));
 
 		// Stochastic density controlled by rainAmt (delicate drizzle -> dense storm)
-		float occ = lerp(0.10f, 0.34f, saturate(rainAmt));
+		float occ = lerp(0.14f, 0.42f, saturate(rainAmt));
 		if (dropRnd < occ) {
 			float xOff = (Hash21(float2(colId * 3.1f, rowId * 7.3f)) - 0.5f) * 0.65f;
 			float dx = abs(colF - xOff);
@@ -368,16 +368,16 @@ float3 EvalRainStreaks(float3 rayDir, float viewZ, float rainAmt, float3 baseLit
 			float xMask = smoothstep(streakW, streakW * 0.12f, dx);
 			// Crisp tapered raindrop thread (brighter lower head, thin fading upper tail)
 			float yMask = smoothstep(0.02f, 0.14f, rowF) * (1.0f - smoothstep(0.22f, 0.78f, rowF));
-			float layerW = (layer == 0) ? 0.58f : ((layer == 1) ? 0.38f : 0.22f);
+			float layerW = (layer == 0) ? 0.62f : ((layer == 1) ? 0.42f : 0.25f);
 			totalDrop += xMask * yMask * depthVis * layerW * (0.45f + 0.55f * frac(dropRnd * 13.7f));
 		}
 	}
 
 	// Delicate silvery threads catching sky + local headlights/streetlamps (never milky bars!)
-	float3 rainCol = lerp(float3(0.20f, 0.24f, 0.30f), skyLower.rgb * 1.20f + float3(0.10f, 0.13f, 0.18f), 0.60f);
+	float3 rainCol = lerp(float3(0.22f, 0.26f, 0.32f), skyLower.rgb * 1.25f + float3(0.12f, 0.15f, 0.20f), 0.60f);
 	float localLight = saturate(Luma(baseLit) * 1.6f);
-	rainCol = rainCol * lerp(0.42f, 1.0f, 1.0f - lightMeta.w * 0.55f) + baseLit * (0.50f * localLight);
-	return rainCol * (saturate(totalDrop) * saturate(rainAmt * 1.2f) * poleFade * dryMask * 0.30f);
+	rainCol = rainCol * lerp(0.48f, 1.0f, 1.0f - lightMeta.w * 0.50f) + baseLit * (0.55f * localLight);
+	return rainCol * (saturate(totalDrop) * saturate(rainAmt * 1.25f) * poleFade * dryMask * 0.44f);
 }
 
 float EvalLightContactShadow(float3 posW, float3 N, float3 L, float lightDist, float viewZ, float2 pix)

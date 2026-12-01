@@ -639,8 +639,9 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		}
 	};
 	// Smoothly weather-interpolated fog, rainstorm & sandstorm parameters (zero pop on weather change!)
+	// Only actual fog (9=FOGGY_SF) & sandstorm (19) trigger dense fog — NEVER rain (8, 16)!
 	auto isFogId = [](int wid) -> float {
-		return (wid == 9 || wid == 8 || wid == 16 || wid == 19) ? 1.0f : 0.0f;
+		return (wid == 9 || wid == 19) ? 1.0f : 0.0f;
 	};
 	auto isRainId = [](int wid) -> float {
 		return (wid == 8 || wid == 16) ? 1.0f : 0.0f;
@@ -717,10 +718,10 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	sunC[1] = LerpF(sunC[1], 0.52f, nightClock) * stormSunFade;
 	sunC[2] = LerpF(sunC[2], 0.72f, nightClock) * stormSunFade;
 
-	// Clean, crisp rain visibility (no milky close-range grey fog wall at 26m!)
-	float fogDens  = LerpF(0.00095f + rainC * 0.00085f, 0.0034f, foggyBlend);
-	float fogStart = LerpF(LerpF(82.0f, 65.0f, rainC), 32.0f, foggyBlend);
-	float fogMaxOp = LerpF(0.36f + rainC * 0.12f, 0.64f, foggyBlend);
+	// Clean, crisp rain visibility (NO grey fog wall in rain! Only weather 9/19 get dense fog)
+	float fogDens  = LerpF(0.00080f + rainC * 0.00035f, 0.0028f, foggyBlend);
+	float fogStart = LerpF(LerpF(95.0f, 85.0f, rainC), 38.0f, foggyBlend);
+	float fogMaxOp = LerpF(0.28f + rainC * 0.06f, 0.56f, foggyBlend);
 
 	// Stars strictly gated by dark night sky & clear weather (never leak onto sunset or rain clouds!)
 	const float skyUpLuma = skyUp[0] * 0.2126f + skyUp[1] * 0.7152f + skyUp[2] * 0.0722f;

@@ -2130,7 +2130,10 @@ void D3D11Executor::EnsureCustomPsCbSlices()
 		PsMetaCBData cb = {};
 		UnpackD3DColor(m_rs[D3DRS_FOGCOLOR], cb.psFogColor);
 		uint32_t af = m_rs[D3DRS_ALPHATESTENABLE] ? (m_rs[D3DRS_ALPHAFUNC] & 0xFu) : 0u;
-		if (m_rs[D3DRS_FOGENABLE] && m_ps && m_ps->Compiled().majorVer < 3) af |= 256u;
+		const bool suppressVanillaFog =
+			g_cfg.trilogyEnabled && !m_sawSnapshot && !m_execFrontEnd &&
+			m_execCsmCam && !m_execCsmCam->inInterior && (g_cfg.fogIntensity > 0.01f);
+		if (m_rs[D3DRS_FOGENABLE] && !suppressVanillaFog && m_ps && m_ps->Compiled().majorVer < 3) af |= 256u;
 		float refA = (float)(m_rs[D3DRS_ALPHAREF] & 0xFFu) * (1.0f / 255.0f);
 		uint32_t refBits = 0; memcpy(&refBits, &refA, 4);
 		cb.psAlphaFog[0] = af;
