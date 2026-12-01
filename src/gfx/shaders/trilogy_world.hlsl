@@ -725,11 +725,11 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 				float3 liveCube = g_envCube.SampleLevel(g_smpLinear, float3(R.x, R.z, R.y), mipM).rgb;
 				envM = lerp(envM, liveCube, 0.85f);
 			}
-			float3 metalF0 = lerp(float3(0.54f, 0.56f, 0.60f), saturate(colorLin * 2.4f + 0.06f), 0.75f);
-			float3 metalFres = lerp(metalF0, float3(0.95f, 0.96f, 0.98f), pow(1.0f - ndotv, 4.5f));
-			lit = lit * 0.62f + envM * metalFres * (0.72f * tagCov * aoFinal);
+			float3 metalF0 = lerp(float3(0.48f, 0.50f, 0.54f), saturate(colorLin * 2.1f + 0.05f), 0.72f);
+			float3 metalFres = lerp(metalF0, float3(0.92f, 0.94f, 0.96f), pow(1.0f - ndotv, 4.5f));
+			lit = lit * 0.78f + envM * metalFres * (0.40f * tagCov * aoFinal);
 			float mSpec = EvalGgxSpec(N, V, sunDirW.xyz, roughM) * csmVis * rainDamp * lerp(1.0f, 0.25f, lightMeta.w);
-			lit += sunColor.rgb * metalF0 * min(mSpec * 0.95f, 2.0f) * tagCov;
+			lit += sunColor.rgb * metalF0 * min(mSpec * 0.75f, 1.5f) * tagCov;
 		}
 	} else if (matTag == 7u) {
 		// Architectural Building Glass & Shopfronts (CBaseModelInfo glass + RwTexture windows):

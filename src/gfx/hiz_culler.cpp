@@ -874,10 +874,31 @@ static void __cdecl hkRenderWater()
 	d11::SetD11EntityMaterialTag(prevTag);
 }
 
+static inline bool IsMetallicWeaponModel(int16_t id)
+{
+	// Authentic metallic firearms & blades in GTA:SA (excludes parachute 371, flowers 325,
+	// dildos/vibes 321-324, cane 326, wooden bat 336, poolcue 338, camera/goggles 367-369,
+	// and SA-MP custom non-weapon attachments/backpacks).
+	return id == 331 || id == 333 || id == 335 || id == 337 || id == 339 || id == 341 ||
+	       (id >= 346 && id <= 362) || id == 372;
+}
+
 static void *__cdecl hkRenderWeaponCB(void *atomic)
 {
 	const uint8_t prevTag = d11::GetD11EntityMaterialTag();
-	d11::SetD11EntityMaterialTag(0x10u); // bit 4: held/pickup weapon metallic PBR tag
+	bool isMetalWeapon = false;
+	if (atomic) {
+		__try {
+			const int32_t plugOff = *reinterpret_cast<const int32_t *>(0x008D608C); // CVisibilityPlugins::ms_atomicPluginOffset
+			if (plugOff > 0 && plugOff < 0x400) {
+				const int16_t modelId = *reinterpret_cast<const int16_t *>(reinterpret_cast<const BYTE *>(atomic) + plugOff);
+				isMetalWeapon = IsMetallicWeaponModel(modelId);
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			isMetalWeapon = false;
+		}
+	}
+	d11::SetD11EntityMaterialTag(isMetalWeapon ? 0x10u : 2u); // bit 4: metallic firearms/blades; non-metal (parachute/bat/flowers) -> matte ped/cloth
 	void *res = g_origRenderWeaponCB ? g_origRenderWeaponCB(atomic) : atomic;
 	d11::SetD11EntityMaterialTag(prevTag);
 	return res;
