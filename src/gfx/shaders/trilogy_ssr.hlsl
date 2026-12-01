@@ -372,9 +372,9 @@ void EvalCityEnvDual(float3 R, float3 N, out float3 outSharp, out float3 outBroa
 	float sunLobe = (pow(rDotS, 44.0f) * 1.35f + pow(rDotS, 9.0f) * 0.24f) * smoothstep(-0.02f, 0.12f, rz) * dryF * dayClock;
 	skyDome += lerp(lowHdr, float3(1.0f, 0.95f, 0.88f), 0.72f) * (sunLobe * 0.56f);
 
-	// Luminous horizon wrap band right above the urban skyline (classic glossy automotive highlight line!)
-	float horizRibbon = exp(-pow((rz - 0.055f) * 12.0f, 2.0f)) * dayClock;
-	skyDome += lerp(lowHdr, float3(0.96f, 0.95f, 0.94f), 0.45f) * (horizRibbon * 0.54f);
+	// Subtle horizon wrap ONLY on clear sunny weather (never bleaches hoods white on overcast/foggy days!)
+	float horizRibbon = exp(-pow((rz - 0.055f) * 12.0f, 2.0f)) * dayClock * dryF;
+	skyDome += lerp(lowHdr, float3(0.96f, 0.95f, 0.94f), 0.45f) * (horizRibbon * 0.14f);
 
 	// High-contrast urban skyline horizon silhouette (wraps cleanly across curved fenders & doors!)
 	float az = atan2(R.y, R.x);
@@ -478,11 +478,11 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 			ndotv = saturate(dot(N, V));
 			float3 R = reflect(-V, N);
 			EvalCityEnvDual(R, N, envCol, broadEnv);
-			// Blend sharp Live 360 Cubemap (mip 0.15-0.30) with crisp studio EvalCityEnvDual (keep broadEnv 100% crisp!)
+			// Razor-sharp 256x256 Live 360 Cubemap (mip 0.0!) so cars & glass reflect REAL buildings, neon & trees!
 			if (envCubeParams.x > 0.5f) {
-				float mipSharp = (centerTag == 4u || centerTag == 7u) ? 0.15f : ((centerTag == 1u) ? 0.25f : 0.85f);
+				float mipSharp = (centerTag == 4u || centerTag == 7u) ? 0.0f : ((centerTag == 1u) ? 0.05f : 0.65f);
 				float3 liveSharp = g_envCube.SampleLevel(g_smpLinear, float3(R.x, R.z, R.y), mipSharp).rgb;
-				envCol = lerp(envCol, liveSharp, 0.32f);
+				envCol = lerp(envCol, liveSharp, 0.82f);
 			}
 		} else if (ssrParams.y < 0.5f) {
 			envCol = skyReflCol.rgb;
@@ -491,14 +491,13 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		float3 hitCol = (conf > 0.005f) ? (ssr.rgb / conf) : envCol;
 		float3 finalRefl = lerp(envCol, hitCol, conf);
 		if (centerTag == 1u) {
-			// Forza / GTA V ClearCoat: deep saturated basecoat + crisp grazing-angle liquid glass reflections!
+			// Forza / NVE Mirror ClearCoat: deep jet-black / vivid paint + razor-crisp real-world reflections!
 			float pLuma = dot(hdr.rgb, float3(0.2126f, 0.7152f, 0.0722f));
-			float f0Scale = lerp(1.35f, 0.48f, saturate(pLuma * 2.4f));
+			float f0Scale = lerp(1.15f, 0.42f, saturate(pLuma * 2.4f));
 			float3 metalF0 = saturate(hdr.rgb * f0Scale);
-			float3 metalFres = lerp(metalF0, saturate(metalF0 * 1.12f), pow(1.0f - ndotv, 4.0f));
-			float3 bodyCol = hdr.rgb * 0.92f + broadEnv * metalFres * 0.26f;
+			float3 bodyCol = hdr.rgb * 0.94f + broadEnv * metalF0 * 0.14f;
 			float coatAmt = saturate(mask);
-			hdr.rgb = bodyCol * (1.0f - coatAmt * 0.82f) + finalRefl * coatAmt;
+			hdr.rgb = bodyCol * (1.0f - coatAmt * 0.88f) + finalRefl * coatAmt;
 		} else if (centerTag == 4u || centerTag == 7u) {
 			// Translucent Automotive Glass (tag 4) & Architectural Building Windows (tag 7):
 			float fGlass = saturate(mask);

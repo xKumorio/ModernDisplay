@@ -51,9 +51,9 @@ float4 ps_envcube_sky(SkyVsOut inp) : SV_TARGET0
 	float dryF = 1.0f - saturate(skyBotCol.w * 0.85f);
 
 	float3 skyDome = lerp(skyBotCol.rgb * 1.15f, skyTopCol.rgb, pow(saturate(rz), 0.62f));
-	// Luminous Mie horizon band + soft sun disc
-	float horizBand = exp(-pow((rz - 0.055f) * 11.0f, 2.0f)) * dayClock;
-	skyDome += lerp(skyBotCol.rgb, float3(0.96f, 0.95f, 0.94f), 0.45f) * (horizBand * 0.48f);
+	// Subtle Mie horizon band (no white bleach on hoods!) + soft sun disc
+	float horizBand = exp(-pow((rz - 0.055f) * 11.0f, 2.0f)) * dayClock * dryF;
+	skyDome += lerp(skyBotCol.rgb, float3(0.96f, 0.95f, 0.94f), 0.45f) * (horizBand * 0.14f);
 
 	float rDotS = saturate(dot(dir, sunDirNight.xyz));
 	float sunDisc = (pow(rDotS, 48.0f) * 1.8f + pow(rDotS, 10.0f) * 0.22f) * smoothstep(-0.02f, 0.10f, rz) * dryF * dayClock;
@@ -138,9 +138,9 @@ float4 ps_envcube_world(EnvPsIn inp) : SV_TARGET0
 	float emisBoost = smoothstep(0.80f, 0.96f, peak) * (1.0f + nightF * 2.2f);
 	lin *= (1.0f + emisBoost);
 
-	// Distance aerial fade into horizon sky so far buildings blend smoothly into the sky dome
+	// Distance aerial fade into horizon sky while keeping nearby buildings sharp & high-contrast
 	float dist = sqrt(dist2);
-	float fogF = smoothstep(55.0f, 220.0f, dist);
-	lin = lerp(lin, skyBotCol.rgb * 0.95f, fogF * 0.72f);
+	float fogF = smoothstep(85.0f, 230.0f, dist);
+	lin = lerp(lin, skyBotCol.rgb * 0.85f, fogF * 0.45f);
 	return float4(min(lin, 6.0f), 1.0f);
 }

@@ -1119,8 +1119,8 @@ private:
 	UINT                      m_planarH = 0;
 	std::vector<uint8_t>      m_planarDrawCbStaging;
 
-	// Render-Thread Live 360 Dynamic HDR Cubemap (1 face/frame amortized, 128x128 RGBA16F 8-mip TextureCube)
-	static constexpr UINT     kEnvCubeSize = 128u;
+	// Render-Thread Live 360 Dynamic HDR Cubemap (1 face/frame amortized, 256x256 RGBA16F 9-mip TextureCube)
+	static constexpr UINT     kEnvCubeSize = 256u;
 	ID3D11VertexShader       *m_envCubeSkyVS = nullptr;
 	ID3D11PixelShader        *m_envCubeSkyPS = nullptr;
 	ID3D11VertexShader       *m_envCubeWorldVS = nullptr;
