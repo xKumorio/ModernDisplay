@@ -369,23 +369,32 @@ float EvalLightVolumetric(float3 camP, float3 rayDir, float maxDist, float3 lPos
 	}
 	if (lType > 0.5f && lType < 1.5f) {
 		// Vehicle directional headlight volumetric beam in mist/rain/night
+		// Soft Gaussian cone + near-camera / look-behind lens fade so holding MMB NEVER fills the screen with harsh triangles!
 		float3 sDir = normalize(lDir + float3(0.0f, 0.0f, 1e-5f));
 		float3 beamCenter = lPos + sDir * min(lRad * 0.34f, 6.5f);
 		float tRaw = dot(beamCenter - camP, rayDir);
-		if (tRaw <= 0.5f || tRaw >= min(maxDist + 4.0f, 110.0f)) return 0.0f;
-		float tC = clamp(tRaw, 0.5f, min(maxDist, 110.0f));
-		float t0 = clamp(tC - 1.8f, 0.5f, maxDist);
-		float t1 = clamp(tC + 1.8f, 0.5f, maxDist);
+		if (tRaw <= 1.2f || tRaw >= min(maxDist + 3.0f, 110.0f)) return 0.0f;
+		float tC = clamp(tRaw, 1.2f, min(maxDist, 110.0f));
+		float t0 = clamp(tC - 2.0f, 1.2f, maxDist);
+		float t1 = clamp(tC + 2.0f, 1.2f, maxDist);
 		float3 v0 = (camP + rayDir * t0) - lPos;
 		float3 v1 = (camP + rayDir * t1) - lPos;
 		float d0 = length(v0);
 		float d1 = length(v1);
-		float b0 = smoothstep(0.58f, 0.94f, dot(v0 / max(d0, 0.1f), sDir)) * exp(-d0 * 0.16f) * smoothstep(0.30f, 1.3f, d0);
-		float b1 = smoothstep(0.58f, 0.94f, dot(v1 / max(d1, 0.1f), sDir)) * exp(-d1 * 0.16f) * smoothstep(0.30f, 1.3f, d1);
-		float phase = 0.65f + 0.55f * pow(saturate(dot(-rayDir, sDir)), 3.0f);
-		float occFade = smoothstep(-2.5f, 2.5f, maxDist - tRaw);
-		float dFade = 1.0f - smoothstep(60.0f, 105.0f, tC);
-		return 0.5f * (b0 + b1) * phase * occFade * dFade * volAtm * 0.19f;
+		float c0 = smoothstep(0.72f, 0.985f, dot(v0 / max(d0, 0.1f), sDir));
+		float c1 = smoothstep(0.72f, 0.985f, dot(v1 / max(d1, 0.1f), sDir));
+		float b0 = (c0 * c0) * exp(-d0 * 0.19f) * smoothstep(0.55f, 2.2f, d0);
+		float b1 = (c1 * c1) * exp(-d1 * 0.19f) * smoothstep(0.55f, 2.2f, d1);
+		// Fade smoothly when camera is right inside the headlight cone (e.g. Look-Behind MMB)
+		float3 camFromL = camP - lPos;
+		float camDistL = length(camFromL);
+		float camInCone = smoothstep(0.45f, 0.85f, dot(camFromL / max(camDistL, 0.1f), sDir)) *
+		                  (1.0f - smoothstep(4.0f, 14.0f, camDistL));
+		float nearFade = smoothstep(2.8f, 8.5f, tC) * (1.0f - camInCone * 0.88f);
+		float phase = 0.55f + 0.35f * pow(saturate(dot(-rayDir, sDir)), 3.0f);
+		float occFade = smoothstep(-2.0f, 2.5f, maxDist - tRaw);
+		float dFade = 1.0f - smoothstep(55.0f, 100.0f, tC);
+		return 0.5f * (b0 + b1) * phase * occFade * nearFade * dFade * volAtm * 0.068f;
 	}
 	return 0.0f;
 }
