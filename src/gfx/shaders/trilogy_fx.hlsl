@@ -316,15 +316,67 @@ float3 EvalTrilogyWater(float3 posW, float3 V, float dist, float3 baseLin, float
 	return col;
 }
 
-// Energy-conserving atmospheric rain-mist opacity (returns alpha for lerp — ZERO additive night black lift!)
-float EvalRainMistAlpha(float distW, float posZ, float rainAmt)
+// Crisp World-Anchored 3D Cylindrical Rain Sheets (2 depth shells, depth-occluded, lit by sky + local lights!)
+// Anchored to world azimuth & camera motion -> true 3D rain curtain with zero milky fog veil!
+float3 EvalRainStreaks(float3 rayDir, float viewZ, float rainAmt, float3 baseLit, float underW)
 {
-	float dryMask = 1.0f - saturate(camFwdW.w * 2.0f);
-	if (rainAmt <= 0.04f || camPosW.w > 0.5f || ssrFlags.z > 0.5f || camPosW.z > 450.0f || dryMask <= 0.01f)
-		return 0.0f;
-	float depthRamp = smoothstep(18.0f, 110.0f, distW);
-	float hDecay = exp(-max(posZ - camPosW.z, 0.0f) * 0.035f);
-	return saturate(depthRamp * hDecay * rainAmt * dryMask * 0.14f);
+	float dryMask = 1.0f - saturate(underW * 2.0f);
+	if (rainAmt <= 0.05f || camPosW.w > 0.5f || ssrFlags.z > 0.5f || camPosW.z > 450.0f || dryMask <= 0.01f)
+		return float3(0.0f, 0.0f, 0.0f);
+
+	float horizLen = max(length(rayDir.xy), 0.12f);
+	float az = atan2(rayDir.y, rayDir.x); // [-PI, PI]
+	float elev = rayDir.z / horizLen;
+	// Fade cleanly straight up/down so cylindrical poles never pinch
+	float poleFade = smoothstep(0.18f, 0.55f, horizLen);
+	if (poleFade <= 0.01f) return float3(0.0f, 0.0f, 0.0f);
+
+	float t = depthTime.z;
+	float totalDrop = 0.0f;
+	// 2 depth shells: near (5.5m) & mid (12.5m), strictly depth-occluded by viewZ!
+	[unroll]
+	for (int layer = 0; layer < 2; ++layer) {
+		float shellDist = (layer == 0) ? 5.5f : 12.5f;
+		float depthVis = smoothstep(shellDist - 1.5f, shellDist + 2.0f, viewZ);
+		if (depthVis <= 0.01f) continue;
+
+		float colScale = (layer == 0) ? 46.0f : 82.0f;
+		float rowScale = (layer == 0) ? 2.6f  : 4.4f;
+		float fallSpeed = (layer == 0) ? 4.8f : 3.6f;
+		float windSlant = (layer == 0) ? 0.12f : 0.09f;
+
+		// World-anchored UV with subtle camera parallax + wind slant
+		float u = (az * (colScale / (2.0f * PI))) + elev * (colScale * windSlant) + (float)layer * 17.3f;
+		float v = elev * rowScale + t * fallSpeed + (camPosW.z * 0.15f);
+
+		float colId = floor(u);
+		float colF  = frac(u) - 0.5f;
+		float colRnd = Hash21(float2(colId, (float)layer * 31.7f + 5.1f));
+		// Per-column vertical offset & speed variation
+		float vShift = v + colRnd * 19.7f + t * (colRnd * 1.4f);
+		float rowId = floor(vShift);
+		float rowF  = frac(vShift);
+		float dropRnd = Hash21(float2(colId, rowId + (float)layer * 53.3f));
+
+		// Stochastic density controlled by rainAmt (sparse drizzle -> dense storm!)
+		float occ = lerp(0.18f, 0.52f, saturate(rainAmt));
+		if (dropRnd < occ) {
+			float xOff = (Hash21(float2(colId * 3.1f, rowId * 7.3f)) - 0.5f) * 0.55f;
+			float dx = abs(colF - xOff);
+			float streakW = (layer == 0) ? 0.075f : 0.095f;
+			float xMask = smoothstep(streakW, streakW * 0.15f, dx);
+			// Tapered raindrop tail (bright head at bottom, soft fading tail upward)
+			float yMask = smoothstep(0.0f, 0.16f, rowF) * (1.0f - smoothstep(0.28f, 0.92f, rowF));
+			float layerW = (layer == 0) ? 0.72f : 0.45f;
+			totalDrop += xMask * yMask * depthVis * layerW * (0.55f + 0.45f * frac(dropRnd * 13.7f));
+		}
+	}
+
+	// Illuminated by sky + subtle catch of local streetlamp/headlight brightness (never flat milky grey!)
+	float3 rainCol = lerp(float3(0.22f, 0.26f, 0.32f), skyLower.rgb * 1.35f + float3(0.12f, 0.15f, 0.20f), 0.65f);
+	float localLight = saturate(Luma(baseLit) * 1.8f);
+	rainCol = rainCol * lerp(0.45f, 1.0f, 1.0f - lightMeta.w * 0.55f) + baseLit * (0.55f * localLight);
+	return rainCol * (saturate(totalDrop) * saturate(rainAmt * 1.25f) * poleFade * dryMask * 0.42f);
 }
 
 float EvalLightContactShadow(float3 posW, float3 N, float3 L, float lightDist, float viewZ, float2 pix)
@@ -515,6 +567,7 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 			lit = lerp(lit, lit * uwShallow * 1.15f + uwShallow * 0.12f, underW * 0.65f);
 		}
 		lit += EvalSunLightShafts(uv, pix, underW);
+		lit += EvalRainStreaks(rayDir, depthTime.y, weatherParams.x, lit, underW);
 		g_outHdr[pix] = float4(max(lit, 0.0f), 0.0f);
 		return;
 	}
@@ -804,12 +857,9 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		}
 	}
 
-	// 7) Soft Sun Light Shafts & Energy-Conserving Cool Atmospheric Rain Mist (ZERO night black lift!)
+	// 7) Soft Sun Light Shafts & Crisp World-Anchored 3D Rain Streaks (ZERO milky close-range rain fog!)
 	lit += EvalSunLightShafts(uv, pix, underW);
-	float mistAlpha = EvalRainMistAlpha(distW, posW.z, weatherParams.x) * (1.0f - farDissolveOut) * fgCov;
-	if (mistAlpha > 1e-4f) {
-		lit = lerp(lit, fogColor.rgb, mistAlpha);
-	}
+	lit += EvalRainStreaks(rayDir, viewZ, weatherParams.x, lit, underW);
 
 	ssrMask = (ssrFlags.x > 0.5f) ? ssrMask : 0.0f;
 	g_outHdr[pix] = float4(max(lit, 0.0f), ssrMask);

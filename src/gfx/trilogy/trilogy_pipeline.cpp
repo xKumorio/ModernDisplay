@@ -692,9 +692,9 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	// Authentic Trilogy VGD BP_SA_Overrides.RainySettings (*_Rainy_SF_VGD, RepressSkyAmt=0.65):
 	// Cool overcast storm slate sky/fog/skylight/clouds instead of legacy GSG mint-green / red-brown curves!
 	if (rainStorm > 0.01f) {
-		const float stormSkyUp[3]  = { LerpF(0.068f, 0.018f, nightClock), LerpF(0.082f, 0.024f, nightClock), LerpF(0.102f, 0.036f, nightClock) };
-		const float stormSkyLow[3] = { LerpF(0.095f, 0.026f, nightClock), LerpF(0.112f, 0.033f, nightClock), LerpF(0.132f, 0.046f, nightClock) };
-		const float stormFog[3]    = { LerpF(0.088f, 0.028f, nightClock), LerpF(0.106f, 0.038f, nightClock), LerpF(0.125f, 0.052f, nightClock) };
+		const float stormSkyUp[3]  = { LerpF(0.058f, 0.014f, nightClock), LerpF(0.070f, 0.018f, nightClock), LerpF(0.088f, 0.028f, nightClock) };
+		const float stormSkyLow[3] = { LerpF(0.078f, 0.020f, nightClock), LerpF(0.092f, 0.025f, nightClock), LerpF(0.110f, 0.036f, nightClock) };
+		const float stormFog[3]    = { LerpF(0.052f, 0.011f, nightClock), LerpF(0.062f, 0.015f, nightClock), LerpF(0.076f, 0.022f, nightClock) };
 		const float stormLight[3]  = { LerpF(0.098f, 0.042f, nightClock), LerpF(0.135f, 0.054f, nightClock), LerpF(0.155f, 0.072f, nightClock) };
 		const float rt = ClampF(rainStorm * 0.90f, 0.0f, 0.92f);
 		for (int i = 0; i < 3; ++i) {
@@ -717,9 +717,10 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	sunC[1] = LerpF(sunC[1], 0.52f, nightClock) * stormSunFade;
 	sunC[2] = LerpF(sunC[2], 0.72f, nightClock) * stormSunFade;
 
-	float fogDens  = LerpF(0.00095f + rainC * 0.0024f, 0.0040f, foggyBlend);
-	float fogStart = LerpF(LerpF(82.0f, 26.0f, rainC), 24.0f, foggyBlend);
-	float fogMaxOp = LerpF(0.38f + rainC * 0.24f, 0.70f, foggyBlend);
+	// Clean, crisp rain visibility (no milky close-range grey fog wall at 26m!)
+	float fogDens  = LerpF(0.00095f + rainC * 0.00085f, 0.0034f, foggyBlend);
+	float fogStart = LerpF(LerpF(82.0f, 65.0f, rainC), 32.0f, foggyBlend);
+	float fogMaxOp = LerpF(0.36f + rainC * 0.12f, 0.64f, foggyBlend);
 
 	// Stars strictly gated by dark night sky & clear weather (never leak onto sunset or rain clouds!)
 	const float skyUpLuma = skyUp[0] * 0.2126f + skyUp[1] * 0.7152f + skyUp[2] * 0.0722f;
