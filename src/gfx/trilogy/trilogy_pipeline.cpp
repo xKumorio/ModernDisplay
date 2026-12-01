@@ -1075,8 +1075,8 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	pcb.acesParams[1]   = 0.58f;
 	pcb.acesParams[2]   = 0.35f;
 	pcb.acesParams[3]   = 0.002f;
-	// Calibrated fixed exposure for true Stephen Hill ACES RRT+ODT (deeper night, crisp daylight!)
-	const float baseExp = isIndoorOrSky ? 0.90f : LerpF(0.94f, 0.86f, nightClock);
+	// Calibrated fixed exposure for shadow-preserving ACES AP1 filmic curve (readable interiors + crisp day/night!)
+	const float baseExp = isIndoorOrSky ? 1.04f : LerpF(1.02f, 0.98f, nightClock);
 	pcb.gradeParams[0]  = g_cfg.exposure * baseExp;
 	pcb.gradeParams[1]  = g_cfg.saturation * ClampF(postS[1] * 0.95f, 0.95f, 1.07f);
 	pcb.gradeParams[2]  = 1.00f;

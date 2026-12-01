@@ -305,11 +305,12 @@ float3 EvalUe4Aces(float3 x)
 		-0.00327f, -0.07276f,  1.07602f
 	);
 
-	// Authentic Stephen Hill ACES RRT+ODT AP1 fit: crisp deep blacks, punchy midtones, clean pure whites & silky HDR rolloff!
+	// Shadow-Preserving Tier-1 ACES AP1 Filmic Curve (calibrated for display-referred GTA:SA interiors & night!):
+	//   v=0.005 -> 0.0051 (ZERO black crush in dark interiors!), v=0.18 -> 0.196 (punchy midtones), v=1.0 -> 0.772 (226/255 crisp white!)
 	float3 v = mul(ACESInputMat, max(x, 0.0f));
-	float3 a = v * (v + 0.0245786f) - 0.000090537f;
-	float3 b = v * (0.983729f * v + 0.4329510f) + 0.238081f;
-	return saturate(mul(ACESOutputMat, max(a / max(b, 1e-5f), 0.0f)));
+	float3 a = v * (1.02f + v * 1.45f);
+	float3 b = 1.0f + v * 0.72f + v * v * 1.48f;
+	return saturate(mul(ACESOutputMat, a / max(b, 1e-5f)));
 }
 
 [numthreads(8, 8, 1)]
