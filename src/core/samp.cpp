@@ -7,6 +7,7 @@
 #include "../gfx/async_screenshot.h"
 #include "../gfx/d3d9_proxy.h"
 #include "../gfx/hiz_culler.h"
+#include "../ui/settings_menu.h"
 
 #include <windows.h>
 #include <stdio.h>
@@ -21,18 +22,21 @@ struct SampOffsets {
 	DWORD netGame;
 	DWORD chat;
 	DWORD input;
+	DWORD dialog;
 	DWORD chatAddMessage;
+	DWORD game;
+	DWORD setCursorMode;
 	int   netStateOff;
 	int   netConnectedVal;
 };
 
 const SampOffsets kVersions[] = {
-	{ "0.3.7-R1",   0x31DF13, 0x21A0F8, 0x21A0E4, 0x21A0E8, 0x645A0, 0x3BD, 14 },
-	{ "0.3.7-R2",   0x3195DD, 0x21A100, 0x21A0EC, 0x21A0F0, 0x64670, 0x3B9, 14 },
-	{ "0.3.7-R3-1", 0x0CC4D0, 0x26E8DC, 0x26E8C8, 0x26E8CC, 0x679F0, 0x3CD,  5 },
-	{ "0.3.7-R4",   0x0CBCB0, 0x26EA0C, 0x26E9F8, 0x26E9FC, 0x68130, 0x3CD,  5 },
-	{ "0.3.7-R5-1", 0x0CBC90, 0x26EB94, 0x26EB80, 0x26EB84, 0x68170, 0x3CD,  5 },
-	{ "0.3.DL-R1",  0x0FDB60, 0x2ACA24, 0x2ACA10, 0x2ACA14, 0x67BE0, 0x3CD,  5 },
+	{ "0.3.7-R1",   0x31DF13, 0x21A0F8, 0x21A0E4, 0x21A0E8, 0x21A0B8, 0x645A0, 0x21A10C, 0x9BD30, 0x3BD, 14 },
+	{ "0.3.7-R2",   0x3195DD, 0x21A100, 0x21A0EC, 0x21A0F0, 0x21A0C0, 0x64670, 0x21A114, 0x9BDD0, 0x3B9, 14 },
+	{ "0.3.7-R3-1", 0x0CC4D0, 0x26E8DC, 0x26E8C8, 0x26E8CC, 0x26E898, 0x679F0, 0x26E8F4, 0x9FFE0, 0x3CD,  5 },
+	{ "0.3.7-R4",   0x0CBCB0, 0x26EA0C, 0x26E9F8, 0x26E9FC, 0x26E9C8, 0x68130, 0x26EA24, 0xA0720, 0x3CD,  5 },
+	{ "0.3.7-R5-1", 0x0CBC90, 0x26EB94, 0x26EB80, 0x26EB84, 0x26EB50, 0x68170, 0x26EBAC, 0xA06F0, 0x3CD,  5 },
+	{ "0.3.DL-R1",  0x0FDB60, 0x2ACA24, 0x2ACA10, 0x2ACA14, 0x2AC9E0, 0x67BE0, 0x2ACA3C, 0xA0530, 0x3CD,  5 },
 };
 
 typedef void(__cdecl *SampCmdProc_t)(const char *params);
@@ -418,9 +422,39 @@ void IdentifySamp()
 
 } // namespace
 
+bool SampIsDialogOpen()
+{
+	if (!g_base || !g_ver || !g_ver->dialog)
+		return false;
+	void *dlg = nullptr;
+	if (!SafeReadPtr(g_base + g_ver->dialog, &dlg) || !dlg)
+		return false;
+	int active = 0;
+	if (!SafeReadInt((const BYTE *)dlg + 0x28, &active))
+		return false;
+	return active != 0;
+}
+
+bool SampSetCursorMode(int mode)
+{
+	if (!g_base || !g_ver || !g_ver->game || !g_ver->setCursorMode)
+		return false;
+	void *game = nullptr;
+	if (!SafeReadPtr(g_base + g_ver->game, &game) || !game)
+		return false;
+	__try {
+		auto fn = (void(__thiscall *)(void *, int, BOOL))(g_base + g_ver->setCursorMode);
+		fn(game, mode, mode == 0 ? TRUE : FALSE);
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
 void SampTick()
 {
 	PollGameFrontendMouse();
+	MenuPollMainThread(GetActiveGameWindow());
 	if (g_cmdRegistered && InterlockedCompareExchange(&g_profHasReport, 0, 0) != 0) {
 		char l1[220] = {}, l2[220] = {};
 		if (ProfPopChatReport(l1, sizeof(l1), l2, sizeof(l2))) {
@@ -461,5 +495,5 @@ void SampTick()
 	if (!SafeReadPtr(g_base + g_ver->chat, &chat) || !chat) return;
 
 	g_greeted = true;
-	ChatMsg("{FF6EC7}<" MD_NAME " v" MD_VERSION "> {FFFFFF}by {FF6EC7}" MD_AUTHOR " {FFFFFF}loaded! {CCCCCC}(/md)");
+	ChatMsg("{FF6EC7}<" MD_NAME " v" MD_VERSION "> {FFFFFF}by {FF6EC7}" MD_AUTHOR " {FFFFFF}loaded! F11 / /md {CCCCCC}(tg: softik_inquisitor)");
 }

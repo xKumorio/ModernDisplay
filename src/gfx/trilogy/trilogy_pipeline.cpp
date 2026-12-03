@@ -862,8 +862,8 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		wcb.lightColInt[i][0]  = L.color[0]; wcb.lightColInt[i][1]  = L.color[1]; wcb.lightColInt[i][2]  = L.color[2]; wcb.lightColInt[i][3]  = L.intensity;
 	}
 
-	const bool isIndoorOrSky = cam.inInterior || (cam.camPos[2] > 450.0f);
-	const bool envCubeOk = execRes.envCubeValid && execRes.envCubeSrv != nullptr && g_cfg.envCubemap && !isIndoorOrSky && !cam.sheltered;
+	const bool isIndoorOrSky = cam.inInterior;
+	const bool envCubeOk = execRes.envCubeValid && execRes.envCubeSrv != nullptr && g_cfg.envCubemap && !isIndoorOrSky;
 	wcb.envCubeMeta[0] = envCubeOk ? 1.0f : 0.0f;
 	wcb.envCubeMeta[1] = g_cfg.ssgiEnabled ? g_cfg.ssgiStrength : 0.0f;
 	wcb.envCubeMeta[2] = 0.0f;
@@ -995,7 +995,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 		scb.skyLower[0]    = wcb.skyLower[0]; scb.skyLower[1] = wcb.skyLower[1]; scb.skyLower[2] = wcb.skyLower[2]; scb.skyLower[3] = wcb.skyLower[3];
 		scb.sunDirRain[0]  = wcb.sunDirW[0];  scb.sunDirRain[1] = wcb.sunDirW[1]; scb.sunDirRain[2] = wcb.sunDirW[2]; scb.sunDirRain[3] = rainC;
 		scb.ssrParams[0]   = canSsrReproj ? 1.0f : 0.0f;
-		scb.ssrParams[1]   = (isIndoorOrSky || cam.sheltered) ? 1.0f : 0.0f;
+		scb.ssrParams[1]   = isIndoorOrSky ? 1.0f : 0.0f;
 		scb.ssrParams[2]   = (g_cfg.rainRipples && !cam.sheltered && !isIndoorOrSky && rainC > 0.04f) ? rainC : 0.0f;
 		scb.ssrParams[3]   = cam.timeSec;
 		scb.projInfo[0]    = cam.projA;
@@ -1078,15 +1078,16 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	pcb.acesParams[2]   = 0.35f;
 	pcb.acesParams[3]   = 0.002f;
 	// Calibrated fixed exposure for shadow-preserving ACES AP1 filmic curve (readable interiors + crisp day/night!)
-	const float baseExp = isIndoorOrSky ? 1.04f : LerpF(1.02f, 0.98f, nightClock);
+	// When ACES tonemapper is OFF (e.g. user enabled only a single effect from Standard), keep exposure & white-balance neutral.
+	const float baseExp = g_cfg.tonemapEnabled ? (isIndoorOrSky ? 1.04f : LerpF(1.02f, 0.98f, nightClock)) : 1.0f;
 	pcb.gradeParams[0]  = g_cfg.exposure * baseExp;
-	pcb.gradeParams[1]  = g_cfg.saturation * ClampF(postS[1] * 0.95f, 0.95f, 1.07f);
+	pcb.gradeParams[1]  = g_cfg.tonemapEnabled ? (g_cfg.saturation * ClampF(postS[1] * 0.95f, 0.95f, 1.07f)) : g_cfg.saturation;
 	pcb.gradeParams[2]  = 1.00f;
 	pcb.gradeParams[3]  = g_cfg.tonemapEnabled ? 1.0f : 0.0f;
-	// Trilogy 6250K warm-neutral white balance
-	pcb.whiteBal[0]     = 1.016f;
+	// Trilogy 6250K warm-neutral white balance (neutral 1.0 when tonemapper is OFF)
+	pcb.whiteBal[0]     = g_cfg.tonemapEnabled ? 1.016f : 1.0f;
 	pcb.whiteBal[1]     = 1.000f;
-	pcb.whiteBal[2]     = 0.980f;
+	pcb.whiteBal[2]     = g_cfg.tonemapEnabled ? 0.980f : 1.0f;
 	pcb.whiteBal[3]     = g_cfg.aoDebug ? 1.0f : 0.0f;
 	pcb.projInfo[0]     = cam.projA;
 	pcb.projInfo[1]     = cam.projB;

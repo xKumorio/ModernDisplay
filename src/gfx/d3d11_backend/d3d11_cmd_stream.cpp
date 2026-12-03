@@ -977,6 +977,7 @@ bool D3D11Executor::ShouldUseMsaaForReplay() const
 
 bool D3D11Executor::ShouldUseA2c() const
 {
+	if (!g_cfg.trilogyEnabled) return false;
 	if (!ShouldUseMsaaForPhase1()) return false;
 	if (m_ps != nullptr) return false;
 	if (!m_texSrv[0]) return false;
@@ -1313,8 +1314,9 @@ ID3D11BlendState *D3D11Executor::ResolveBlendState()
 	                            (m_rs[D3DRS_ZWRITEENABLE] != 0) &&
 	                            ((m_mat.Diffuse.a < 0.99f) || (m_rs[D3DRS_SPECULARENABLE] != 0) || (m_tss[1][D3DTSS_COLOROP] > D3DTOP_DISABLE));
 	const bool useA2c = ShouldUseA2c();
+	const bool isSkinnedPed = (m_vs != nullptr && m_rs[D3DRS_ZWRITEENABLE] != 0);
 	const bool matMaskWrite = trackMatMask && !isRhw && !additiveBlend && m_ps == nullptr && (m0 & 7u) != 0 &&
-	                          (((!blendEn || useA2c) && m_rs[D3DRS_ZWRITEENABLE] != 0) || isVehicleGlass || isWaterDraw);
+	                          (((!blendEn || useA2c) && m_rs[D3DRS_ZWRITEENABLE] != 0) || isVehicleGlass || isWaterDraw || isSkinnedPed);
 
 	bool hudTrackActive = false;
 	if (trackHud && (m0 & 7u)) {
@@ -1778,7 +1780,7 @@ void D3D11Executor::EnsureFfpFrameCbSlice()
 	cb.fogParams[0] = fStart;
 	cb.fogParams[1] = fEnd;
 	cb.fogParams[2] = fDens;
-	cb.fogParams[3] = (fabsf(fEnd - fStart) > 1e-5f) ? (1.0f / (fEnd - fStart)) : 0.0f;
+	cb.fogParams[3] = (fEnd > fStart + 1e-4f) ? (1.0f / (fEnd - fStart)) : 1e4f;
 
 	// Camera world pos from view matrix (-R^T * t); .w carries elapsed seconds for live GPU tree wind sway
 	const float *v = m_matView;
@@ -1903,7 +1905,14 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 
 	FfpPsCBData cb = {};
 	UnpackD3DColor(m_rs[D3DRS_TEXTUREFACTOR], cb.texFactor);
-	UnpackD3DColor(m_rs[D3DRS_FOGCOLOR], cb.fogColor);
+	// Additive sprites (coronas, Hydra/police lights, rocket flares) must fog toward black (0,0,0),
+	// never toward fogColor — otherwise black billboard corners become glowing cyan/blue squares!
+	const bool additiveFogBlack = (m_rs[D3DRS_ALPHABLENDENABLE] != 0) && (m_rs[D3DRS_DESTBLEND] == D3DBLEND_ONE);
+	if (additiveFogBlack) {
+		cb.fogColor[0] = cb.fogColor[1] = cb.fogColor[2] = cb.fogColor[3] = 0.0f;
+	} else {
+		UnpackD3DColor(m_rs[D3DRS_FOGCOLOR], cb.fogColor);
+	}
 	for (int s = 0; s < 4; ++s)
 		UnpackD3DColor(m_tss[s][D3DTSS_CONSTANT], cb.stageConst[s]);
 
@@ -1953,15 +1962,13 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 		} else if (baseTag == 3u) {
 			effTag = 3u;
 		} else if (baseTag == 1u && (m_matTag & 8u) == 0u) {
-			const DWORD tf = m_rs[D3DRS_TEXTUREFACTOR];
-			const uint32_t tfMax = (std::max)({ (tf >> 16) & 0xFFu, (tf >> 8) & 0xFFu, tf & 0xFFu });
 			const float specMax = (std::max)({ m_mat.Specular.r, m_mat.Specular.g, m_mat.Specular.b });
 			const bool blendEn = (m_rs[D3DRS_ALPHABLENDENABLE] != 0);
 			const bool additiveBlend = blendEn && (m_rs[D3DRS_DESTBLEND] == D3DBLEND_ONE);
 			const bool zWrite = (m_rs[D3DRS_ZWRITEENABLE] != 0);
 			const bool hasSpec = (m_rs[D3DRS_SPECULARENABLE] != 0) && (m_mat.Power >= 10.0f) && (specMax >= 0.12f);
 			const DWORD stg1Op = m_tss[1][D3DTSS_COLOROP];
-			const bool hasEnv1 = (stg1Op == D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u) && (tfMax >= 8u);
+			const bool hasEnv1 = (stg1Op == D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u);
 			const bool hasEnv2 = (stg1Op > D3DTOP_DISABLE) && (stg1Op != D3DTOP_MULTIPLYADD) && ((boundMask & 2u) != 0u);
 			const bool isGlossyCar = hasEnv1 || hasEnv2 || hasSpec;
 			const bool isCarGlass = blendEn && !additiveBlend && (texCls == 7u || (m_mat.Diffuse.a < 0.96f && (isGlossyCar || m_mat.Diffuse.a >= 0.15f)));
@@ -2028,7 +2035,7 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 	cb.psFogParams[0] = fStart;
 	cb.psFogParams[1] = fEnd;
 	cb.psFogParams[2] = DwordToFloat(m_rs[D3DRS_FOGDENSITY]);
-	cb.psFogParams[3] = (fabsf(fEnd - fStart) > 1e-5f) ? (1.0f / (fEnd - fStart)) : 0.0f;
+	cb.psFogParams[3] = (fEnd > fStart + 1e-4f) ? (1.0f / (fEnd - fStart)) : 1e4f;
 
 	m_curFfpPsActiveStages = activeStages;
 	m_curFfpPsProjMask = projMask;
@@ -2128,7 +2135,12 @@ void D3D11Executor::EnsureCustomPsCbSlices()
 	if (m_dirtyPsMeta || !m_curPsMetaSlice.Valid()) {
 		m_dirtyPsMeta = false;
 		PsMetaCBData cb = {};
-		UnpackD3DColor(m_rs[D3DRS_FOGCOLOR], cb.psFogColor);
+		const bool additiveFogBlack = (m_rs[D3DRS_ALPHABLENDENABLE] != 0) && (m_rs[D3DRS_DESTBLEND] == D3DBLEND_ONE);
+		if (additiveFogBlack) {
+			cb.psFogColor[0] = cb.psFogColor[1] = cb.psFogColor[2] = cb.psFogColor[3] = 0.0f;
+		} else {
+			UnpackD3DColor(m_rs[D3DRS_FOGCOLOR], cb.psFogColor);
+		}
 		uint32_t af = m_rs[D3DRS_ALPHATESTENABLE] ? (m_rs[D3DRS_ALPHAFUNC] & 0xFu) : 0u;
 		const bool suppressVanillaFog =
 			g_cfg.trilogyEnabled && !m_sawSnapshot && !m_execFrontEnd &&
@@ -3159,9 +3171,9 @@ void D3D11Executor::ResolveMsaaTargets(ID3D11DeviceContext *ctx, int slot)
 	m_boundSrv[0] = m_boundSrv[1] = m_boundSrv[2] = nullptr;
 	m_boundSrvTex[0] = m_boundSrvTex[1] = m_boundSrvTex[2] = nullptr;
 
-	// Unified Coverage-Preserving MSAA Color + Depth + MatMask/Normal Resolve in ONE pass!
-	// Writes foreground-only RGB + skyCov in RT0.a, closest normal + (matTag|tagCov) in RT1, closest fg depth in DSV.
-	if (m_msaaResolvePS && m_msaaResolveCB && m_msaaResolveDs &&
+	// When Trilogy is active, run coverage-preserving MSAA Color + Depth + MatMask/Normal Resolve in ONE pass.
+	// When /md off (vanilla GTA:SA MSAA), use pure hardware ResolveSubresource for 100% vanilla color fidelity!
+	if (g_cfg.trilogyEnabled && m_msaaResolvePS && m_msaaResolveCB && m_msaaResolveDs &&
 	    m_slotMsaaColorSrv[slot] && m_slotColorRtv[slot] &&
 	    m_slotMsaaDepthSrv[slot] && m_slotDepthDsv[slot] && m_slotMsaaW > 0 && m_slotMsaaH > 0) {
 		const bool hasMat = (m_slotMsaaMatMaskSrv[slot] != nullptr && m_slotMatMaskRtv[slot] != nullptr);
@@ -4852,7 +4864,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	                        : (isMidFlush ? (-2 - profSlot)
 	                        : ((m_curRtTex[0] && m_curRtTex[0] == m_slotColorTex[0]) ? 0
 	                        : ((m_curRtTex[0] && m_curRtTex[0] == m_slotColorTex[1]) ? 1 : -1)));
-	const bool isContinuation = (!isMidFlush && resolvedSlot >= 0 && resolvedSlot == m_midFrameActiveSlot);
+	const bool isContinuation = (resolvedSlot >= 0 && resolvedSlot == m_midFrameActiveSlot);
 	if (isMidFlush && resolvedSlot >= 0 && resolvedSlot < 2)
 		m_midFrameActiveSlot = resolvedSlot;
 	else if (!isMidFlush)
@@ -4866,9 +4878,10 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 
 	m_msaaActive = (!m_execFrontEnd && m_slotMsaaSamples > 1u && m_execSlot >= 0 && m_execSlot < 2 &&
 	                m_slotMsaaColorTex[m_execSlot] != nullptr && m_slotMsaaColorRtv[m_execSlot] != nullptr &&
-	                m_slotMsaaColorSrv[m_execSlot] != nullptr && m_slotColorRtv[m_execSlot] != nullptr &&
-	                m_slotMsaaDepthDsv[m_execSlot] != nullptr && m_slotMsaaDepthSrv[m_execSlot] != nullptr &&
-	                m_msaaResolvePS != nullptr && m_msaaResolveCB != nullptr && m_msaaResolveDs != nullptr);
+	                m_slotMsaaDepthDsv[m_execSlot] != nullptr &&
+	                (!g_cfg.trilogyEnabled || (m_slotMsaaColorSrv[m_execSlot] != nullptr && m_slotColorRtv[m_execSlot] != nullptr &&
+	                                           m_slotMsaaDepthSrv[m_execSlot] != nullptr && m_msaaResolvePS != nullptr &&
+	                                           m_msaaResolveCB != nullptr && m_msaaResolveDs != nullptr)));
 	execRes.msaaActive = m_msaaActive;
 	if (!isContinuation) {
 		m_repResolvedMsaa = false;
@@ -4905,7 +4918,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	const UINT planarH = (csmCam && csmCam->renderH > 0) ? ((csmCam->renderH / 2u) > 180u ? (csmCam->renderH / 2u) : 180u) : 360u;
 	m_planarRecording = wantPlanar && EnsurePlanarTargets(planarW, planarH);
 	const bool wantEnvCube = (csmCam != nullptr && csmCam->envCubeEnabled && csmCam->hasViewProj &&
-	                          !csmCam->inInterior && csmCam->probePos[2] <= 450.0f && !csmCam->frontEnd && profSlot >= 0 && profSlot < 2 &&
+	                          !csmCam->inInterior && !csmCam->frontEnd && profSlot >= 0 && profSlot < 2 &&
 	                          m_envCubeSkyVS && m_envCubeWorldVS && m_csmWorldSrv);
 	if (!wantEnvCube && profSlot >= 0 && !m_execFrontEnd && (!g_cfg.trilogyEnabled || !g_cfg.envCubemap) && m_envCubeTex)
 		ReleaseEnvCubeTargets();
@@ -5111,11 +5124,11 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				switch (p.state) {
 				case D3DRS_ALPHABLENDENABLE:
 					m_dirtyBlend = true;
-					if (m_msaaActive) m_dirtyFfpPs = true;
+					if (m_msaaActive || m_rs[D3DRS_FOGENABLE] != 0) { m_dirtyFfpPs = true; m_dirtyPsMeta = true; }
 					break;
 				case D3DRS_SRCBLEND: case D3DRS_DESTBLEND:
 					m_dirtyBlend = true;
-					if (m_msaaActive || (m_matTag & 3u) == 1u) m_dirtyFfpPs = true;
+					if (m_msaaActive || (m_matTag & 3u) == 1u || m_rs[D3DRS_FOGENABLE] != 0) { m_dirtyFfpPs = true; m_dirtyPsMeta = true; }
 					break;
 				case D3DRS_BLENDOP: case D3DRS_SEPARATEALPHABLENDENABLE:
 				case D3DRS_SRCBLENDALPHA: case D3DRS_DESTBLENDALPHA: case D3DRS_BLENDOPALPHA:

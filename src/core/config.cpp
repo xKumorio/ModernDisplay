@@ -2,6 +2,7 @@
 #include "config.h"
 #include "log.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,305 @@ const char *ScalingModeName(ScalingMode m)
 const char *RenderBackendName(RenderBackend b)
 {
 	return (b == RenderBackend::D3D11) ? "d3d11" : "d3d9";
+}
+
+struct CustomGraphicsSnapshot {
+	bool  classicLighting = false;
+	int   msaaSamples     = 0;
+	int   anisoLevel      = 1;
+	int   taaQuality      = 0;
+	float taaSharpen      = 0.0f;
+	bool  tonemapEnabled  = false;
+	float exposure        = 1.00f;
+	float saturation      = 1.00f;
+	float bloomIntensity  = 0.00f;
+	int   aoQuality       = 0;
+	float aoStrength      = 0.00f;
+	float aoRadius        = 0.85f;
+	float aoBias          = 0.04f;
+	float aoThickness     = 0.45f;
+	float aoPower         = 1.50f;
+	float aoFadeDist      = 100.0f;
+	bool  aoMultiBounce   = true;
+	bool  aoTemporal      = true;
+	bool  aoDebug         = false;
+	bool  skyClouds       = false;
+	float lightShafts     = 0.00f;
+	float fogIntensity    = 0.00f;
+	float atmosphere      = 0.00f;
+	int   shadowsQuality  = 0;
+	float shadowStrength  = 0.00f;
+	bool  contactShadows  = false;
+	bool  waterEnabled    = false;
+	bool  wetRoads        = false;
+	bool  rainRipples     = false;
+	bool  ssrEnabled      = false;
+	bool  carPbr          = false;
+	float dynLights       = 0.00f;
+	bool  foliageSss      = false;
+	bool  weatherFx       = false;
+	bool  envCubemap      = false;
+	bool  autoNormals     = false;
+	bool  ssgiEnabled     = false;
+	float ssgiStrength    = 0.00f;
+	bool  vehicleLights   = false;
+};
+
+static CustomGraphicsSnapshot g_customSnap = {};
+static bool                   g_hasCustomSnap = false;
+
+static void CopyCfgToSnapshot(const DisplayConfig &src, CustomGraphicsSnapshot &dst)
+{
+	dst.classicLighting = src.classicLighting;
+	dst.msaaSamples     = src.msaaSamples;
+	dst.anisoLevel      = src.anisoLevel;
+	dst.taaQuality      = src.taaQuality;
+	dst.taaSharpen      = src.taaSharpen;
+	dst.tonemapEnabled  = src.tonemapEnabled;
+	dst.exposure        = src.exposure;
+	dst.saturation      = src.saturation;
+	dst.bloomIntensity  = src.bloomIntensity;
+	dst.aoQuality       = src.aoQuality;
+	dst.aoStrength      = src.aoStrength;
+	dst.aoRadius        = src.aoRadius;
+	dst.aoBias          = src.aoBias;
+	dst.aoThickness     = src.aoThickness;
+	dst.aoPower         = src.aoPower;
+	dst.aoFadeDist      = src.aoFadeDist;
+	dst.aoMultiBounce   = src.aoMultiBounce;
+	dst.aoTemporal      = src.aoTemporal;
+	dst.aoDebug         = src.aoDebug;
+	dst.skyClouds       = src.skyClouds;
+	dst.lightShafts     = src.lightShafts;
+	dst.fogIntensity    = src.fogIntensity;
+	dst.atmosphere      = src.atmosphere;
+	dst.shadowsQuality  = src.shadowsQuality;
+	dst.shadowStrength  = src.shadowStrength;
+	dst.contactShadows  = src.contactShadows;
+	dst.waterEnabled    = src.waterEnabled;
+	dst.wetRoads        = src.wetRoads;
+	dst.rainRipples     = src.rainRipples;
+	dst.ssrEnabled      = src.ssrEnabled;
+	dst.carPbr          = src.carPbr;
+	dst.dynLights       = src.dynLights;
+	dst.foliageSss      = src.foliageSss;
+	dst.weatherFx       = src.weatherFx;
+	dst.envCubemap      = src.envCubemap;
+	dst.autoNormals     = src.autoNormals;
+	dst.ssgiEnabled     = src.ssgiEnabled;
+	dst.ssgiStrength    = src.ssgiStrength;
+	dst.vehicleLights   = src.vehicleLights;
+}
+
+static void CopySnapshotToCfg(const CustomGraphicsSnapshot &src, DisplayConfig &dst)
+{
+	dst.classicLighting = src.classicLighting;
+	dst.msaaSamples     = src.msaaSamples;
+	dst.anisoLevel      = src.anisoLevel;
+	dst.taaQuality      = src.taaQuality;
+	dst.taaSharpen      = src.taaSharpen;
+	dst.tonemapEnabled  = src.tonemapEnabled;
+	dst.exposure        = src.exposure;
+	dst.saturation      = src.saturation;
+	dst.bloomIntensity  = src.bloomIntensity;
+	dst.aoQuality       = src.aoQuality;
+	dst.aoStrength      = src.aoStrength;
+	dst.aoRadius        = src.aoRadius;
+	dst.aoBias          = src.aoBias;
+	dst.aoThickness     = src.aoThickness;
+	dst.aoPower         = src.aoPower;
+	dst.aoFadeDist      = src.aoFadeDist;
+	dst.aoMultiBounce   = src.aoMultiBounce;
+	dst.aoTemporal      = src.aoTemporal;
+	dst.aoDebug         = src.aoDebug;
+	dst.skyClouds       = src.skyClouds;
+	dst.lightShafts     = src.lightShafts;
+	dst.fogIntensity    = src.fogIntensity;
+	dst.atmosphere      = src.atmosphere;
+	dst.shadowsQuality  = src.shadowsQuality;
+	dst.shadowStrength  = src.shadowStrength;
+	dst.contactShadows  = src.contactShadows;
+	dst.waterEnabled    = src.waterEnabled;
+	dst.wetRoads        = src.wetRoads;
+	dst.rainRipples     = src.rainRipples;
+	dst.ssrEnabled      = src.ssrEnabled;
+	dst.carPbr          = src.carPbr;
+	dst.dynLights       = src.dynLights;
+	dst.foliageSss      = src.foliageSss;
+	dst.weatherFx       = src.weatherFx;
+	dst.envCubemap      = src.envCubemap;
+	dst.autoNormals     = src.autoNormals;
+	dst.ssgiEnabled     = src.ssgiEnabled;
+	dst.ssgiStrength    = src.ssgiStrength;
+	dst.vehicleLights   = src.vehicleLights;
+}
+
+bool HasAnyTrilogyEffectEnabled(const DisplayConfig &c)
+{
+	return c.classicLighting ||
+	       c.msaaSamples > 1 ||
+	       c.anisoLevel > 1 ||
+	       c.taaQuality > 0 ||
+	       c.taaSharpen > 0.005f ||
+	       c.tonemapEnabled ||
+	       fabsf(c.exposure - 1.0f) > 0.005f ||
+	       fabsf(c.saturation - 1.0f) > 0.005f ||
+	       c.bloomIntensity > 0.005f ||
+	       c.aoQuality > 0 ||
+	       c.aoDebug ||
+	       c.skyClouds ||
+	       c.lightShafts > 0.005f ||
+	       c.fogIntensity > 0.005f ||
+	       c.atmosphere > 0.005f ||
+	       c.shadowsQuality > 0 ||
+	       c.contactShadows ||
+	       c.waterEnabled ||
+	       c.wetRoads ||
+	       c.rainRipples ||
+	       c.ssrEnabled ||
+	       c.carPbr ||
+	       c.dynLights > 0.005f ||
+	       c.foliageSss ||
+	       c.weatherFx ||
+	       c.envCubemap ||
+	       c.autoNormals ||
+	       c.ssgiEnabled ||
+	       c.vehicleLights;
+}
+
+void SaveCustomGraphicsSnapshot()
+{
+	CopyCfgToSnapshot(g_cfg, g_customSnap);
+	g_hasCustomSnap = true;
+}
+
+const char *GraphicsPresetName(GraphicsPreset p)
+{
+	switch (p) {
+	case GraphicsPreset::Standard: return "standard";
+	case GraphicsPreset::Remaster: return "remaster";
+	case GraphicsPreset::Custom:   return "custom";
+	}
+	return "standard";
+}
+
+void ApplyGraphicsPreset(GraphicsPreset p)
+{
+	// Preserve user's Custom preset before switching away to Standard or Remaster
+	if (g_cfg.preset == GraphicsPreset::Custom && p != GraphicsPreset::Custom) {
+		SaveCustomGraphicsSnapshot();
+	}
+
+	g_cfg.preset = p;
+	if (p == GraphicsPreset::Standard) {
+		// Original vanilla GTA:SA visuals: ALL individual Trilogy graphics effects OFF/neutral,
+		// so enabling a single feature later turns on ONLY that feature!
+		g_cfg.trilogyEnabled  = false;
+		g_cfg.classicLighting = false;
+		g_cfg.msaaSamples     = 0;
+		g_cfg.anisoLevel      = 1;
+		g_cfg.taaQuality      = 0;
+		g_cfg.taaSharpen      = 0.0f;
+		g_cfg.tonemapEnabled  = false;
+		g_cfg.exposure        = 1.00f;
+		g_cfg.saturation      = 1.00f;
+		g_cfg.bloomIntensity  = 0.00f;
+		g_cfg.aoQuality       = 0;
+		g_cfg.aoStrength      = 0.00f;
+		g_cfg.aoDebug         = false;
+		g_cfg.skyClouds       = false;
+		g_cfg.lightShafts     = 0.00f;
+		g_cfg.fogIntensity    = 0.00f;
+		g_cfg.atmosphere      = 0.00f;
+		g_cfg.shadowsQuality  = 0;
+		g_cfg.shadowStrength  = 0.00f;
+		g_cfg.contactShadows  = false;
+		g_cfg.waterEnabled    = false;
+		g_cfg.wetRoads        = false;
+		g_cfg.rainRipples     = false;
+		g_cfg.ssrEnabled      = false;
+		g_cfg.carPbr          = false;
+		g_cfg.dynLights       = 0.00f;
+		g_cfg.foliageSss      = false;
+		g_cfg.weatherFx       = false;
+		g_cfg.envCubemap      = false;
+		g_cfg.autoNormals     = false;
+		g_cfg.ssgiEnabled     = false;
+		g_cfg.ssgiStrength    = 0.00f;
+		g_cfg.vehicleLights   = false;
+
+		// All D3D11 / low-latency / FPS optimizations ON
+		g_cfg.reflex          = ReflexMode::Boost;
+		g_cfg.hizCull         = true;
+		g_cfg.vsync           = false;
+		g_cfg.asyncPresent    = true;
+		g_cfg.stateCache      = true;
+		g_cfg.smartManaged    = true;
+		g_cfg.asyncScreenshot = true;
+		g_cfg.forceWindowed   = false;
+	} else if (p == GraphicsPreset::Remaster) {
+		// Balanced Trilogy Remaster preset
+		const DisplayConfig def;
+		g_cfg.trilogyEnabled  = true;
+		g_cfg.classicLighting = def.classicLighting;
+		g_cfg.msaaSamples     = def.msaaSamples;
+		g_cfg.anisoLevel      = def.anisoLevel;
+		g_cfg.taaQuality      = def.taaQuality;
+		g_cfg.taaSharpen      = def.taaSharpen;
+		g_cfg.tonemapEnabled  = def.tonemapEnabled;
+		g_cfg.exposure        = def.exposure;
+		g_cfg.saturation      = def.saturation;
+		g_cfg.bloomIntensity  = def.bloomIntensity;
+		g_cfg.aoQuality       = def.aoQuality;
+		g_cfg.aoStrength      = def.aoStrength;
+		g_cfg.aoRadius        = def.aoRadius;
+		g_cfg.aoBias          = def.aoBias;
+		g_cfg.aoThickness     = def.aoThickness;
+		g_cfg.aoPower         = def.aoPower;
+		g_cfg.aoFadeDist      = def.aoFadeDist;
+		g_cfg.aoMultiBounce   = def.aoMultiBounce;
+		g_cfg.aoTemporal      = def.aoTemporal;
+		g_cfg.aoDebug         = false;
+		g_cfg.skyClouds       = def.skyClouds;
+		g_cfg.lightShafts     = def.lightShafts;
+		g_cfg.fogIntensity    = def.fogIntensity;
+		g_cfg.atmosphere      = def.atmosphere;
+		g_cfg.shadowsQuality  = def.shadowsQuality;
+		g_cfg.shadowStrength  = def.shadowStrength;
+		g_cfg.contactShadows  = def.contactShadows;
+		g_cfg.waterEnabled    = def.waterEnabled;
+		g_cfg.wetRoads        = def.wetRoads;
+		g_cfg.rainRipples     = def.rainRipples;
+		g_cfg.ssrEnabled      = def.ssrEnabled;
+		g_cfg.carPbr          = def.carPbr;
+		g_cfg.dynLights       = def.dynLights;
+		g_cfg.foliageSss      = def.foliageSss;
+		g_cfg.weatherFx       = def.weatherFx;
+		g_cfg.envCubemap      = def.envCubemap;
+		g_cfg.autoNormals     = def.autoNormals;
+		g_cfg.ssgiEnabled     = def.ssgiEnabled;
+		g_cfg.ssgiStrength    = def.ssgiStrength;
+		g_cfg.vehicleLights   = def.vehicleLights;
+	} else {
+		// Restore user's saved Custom preset if available; otherwise capture current state
+		if (g_hasCustomSnap) {
+			CopySnapshotToCfg(g_customSnap, g_cfg);
+		} else {
+			SaveCustomGraphicsSnapshot();
+		}
+		g_cfg.trilogyEnabled = HasAnyTrilogyEffectEnabled(g_cfg);
+	}
+	ConfigNotifyChanged();
+}
+
+void ResetDisplayDefaults()
+{
+	const bool keepEnglish = g_cfg.english;
+	const RenderBackend keepBackend = g_cfg.backend;
+	g_cfg = DisplayConfig{};
+	g_cfg.english = keepEnglish;
+	g_cfg.backend = keepBackend;
+	ApplyGraphicsPreset(GraphicsPreset::Standard);
 }
 
 void FormatFpsLimit(int v, char *buf, size_t cap)
@@ -133,13 +433,22 @@ void ConfigSave()
 	if (g_cfg.english) {
 		fprintf(f,
 			"; ============================================================================\n"
-			"; " MD_NAME " v" MD_VERSION " (Trilogy Clean Core) - (c) 2026 " MD_AUTHOR " (" MD_AUTHOR_URL ")\n"
+			"; " MD_NAME " v" MD_VERSION " (Trilogy Clean Core) - (c) 2026 " MD_AUTHOR "\n"
 			"; Native D3D11 / DXGI Flip Model + Low-Latency Suite + Frame Pacer\n"
 			";\n"
+			"; Follow the author (updates & news):\n"
+			";   Telegram : " MD_TG_URL "\n"
+			";   TikTok   : " MD_TIKTOK_URL "\n"
+			";   YouTube  : " MD_YOUTUBE_URL "\n"
+			"; Bug reports & discussion:\n"
+			";   Discord  : " MD_DISCORD_URL "\n"
+			";\n"
 			"; In-game SA-MP command: /md\n"
-			"; Hotkeys: Alt+Enter (window/borderless), Alt+F10 (telemetry HUD)\n"
+			"; Hotkeys: F11 (graphics settings menu), Alt+Enter (window/borderless), Alt+F10 (telemetry HUD)\n"
 			"; ============================================================================\n\n"
 			"[Graphics]\n"
+			"; Active preset: standard | remaster | custom\n"
+			"preset=%s\n"
 			"; Master toggle for custom Trilogy Remaster graphics (0 = OFF [default, optimizations stay ON], 1 = ON)\n"
 			"; In-game SA-MP commands: /md on | /md off (live hot-reload on INI save)\n"
 			"trilogy=%d\n"
@@ -194,7 +503,12 @@ void ConfigSave()
 			"car_pbr=%d\n"
 			"dyn_lights=%.2f\n"
 			"foliage_sss=%d\n"
-			"weather_fx=%d\n\n"
+			"weather_fx=%d\n"
+			"env_cubemap=%d\n"
+			"auto_normals=%d\n"
+			"ssgi=%d\n"
+			"ssgi_strength=%.2f\n"
+			"vehicle_lights=%d\n\n"
 			"[Performance]\n"
 			"; Graphics backend (takes effect on next game restart): d3d11 or d3d9\n"
 			"backend=%s\n"
@@ -234,6 +548,7 @@ void ConfigSave()
 			"[Language]\n"
 			"; 0 = Russian, 1 = English (/md lang <ru|en>)\n"
 			"english=1\n",
+			GraphicsPresetName(g_cfg.preset),
 			g_cfg.trilogyEnabled ? 1 : 0,
 			g_cfg.classicLighting ? 1 : 0,
 			g_cfg.msaaSamples,
@@ -269,6 +584,11 @@ void ConfigSave()
 			g_cfg.dynLights,
 			g_cfg.foliageSss ? 1 : 0,
 			g_cfg.weatherFx ? 1 : 0,
+			g_cfg.envCubemap ? 1 : 0,
+			g_cfg.autoNormals ? 1 : 0,
+			g_cfg.ssgiEnabled ? 1 : 0,
+			g_cfg.ssgiStrength,
+			g_cfg.vehicleLights ? 1 : 0,
 			RenderBackendName(g_cfg.backend),
 			ReflexModeName(g_cfg.reflex),
 			g_cfg.asyncPresent ? 1 : 0,
@@ -289,13 +609,22 @@ void ConfigSave()
 	} else {
 		fprintf(f,
 			"; ============================================================================\n"
-			"; " MD_NAME " v" MD_VERSION " (Trilogy Remaster) - (c) 2026 " MD_AUTHOR " (" MD_AUTHOR_URL ")\n"
+			"; " MD_NAME " v" MD_VERSION " (Trilogy Remaster) - (c) 2026 " MD_AUTHOR "\n"
 			"; Нативный D3D11 / DXGI Flip Model + Low-Latency Suite + Графика Trilogy\n"
 			";\n"
+			"; Подписывайся на автора (новости и обновления):\n"
+			";   Telegram : " MD_TG_URL "\n"
+			";   TikTok   : " MD_TIKTOK_URL "\n"
+			";   YouTube  : " MD_YOUTUBE_URL "\n"
+			"; Нашли баг, ошибку или хотите обсудить:\n"
+			";   Discord  : " MD_DISCORD_URL "\n"
+			";\n"
 			"; Команды в SA-MP: /md on (вкл графику), /md off (выкл графику, оптимизации остаются)\n"
-			"; Хоткеи: Alt+Enter (окно / borderless), Alt+F10 (HUD FPS и задержки)\n"
+			"; Хоткеи: F11 (меню настроек), Alt+Enter (окно / borderless), Alt+F10 (HUD FPS и задержки)\n"
 			"; ============================================================================\n\n"
 			"[Graphics]\n"
+			"; Активный пресет: standard | remaster | custom\n"
+			"preset=%s\n"
 			"; Главный тумблер всей кастомной графики (0 = выкл по дефолту [только оптимизации], 1 = вкл)\n"
 			"; Переключение прямо в игре: /md on | /md off (или сохрани INI — применится за 0.25 сек)\n"
 			"trilogy=%d\n"
@@ -350,7 +679,12 @@ void ConfigSave()
 			"car_pbr=%d\n"
 			"dyn_lights=%.2f\n"
 			"foliage_sss=%d\n"
-			"weather_fx=%d\n\n"
+			"weather_fx=%d\n"
+			"env_cubemap=%d\n"
+			"auto_normals=%d\n"
+			"ssgi=%d\n"
+			"ssgi_strength=%.2f\n"
+			"vehicle_lights=%d\n\n"
 			"[Performance]\n"
 			"; Графический бэкенд (при следующем запуске): d3d11 (быстрее) или d3d9\n"
 			"backend=%s\n"
@@ -390,6 +724,7 @@ void ConfigSave()
 			"[Language]\n"
 			"; 0 = Русский, 1 = English (/md lang <ru|en>)\n"
 			"english=0\n",
+			GraphicsPresetName(g_cfg.preset),
 			g_cfg.trilogyEnabled ? 1 : 0,
 			g_cfg.classicLighting ? 1 : 0,
 			g_cfg.msaaSamples,
@@ -425,6 +760,11 @@ void ConfigSave()
 			g_cfg.dynLights,
 			g_cfg.foliageSss ? 1 : 0,
 			g_cfg.weatherFx ? 1 : 0,
+			g_cfg.envCubemap ? 1 : 0,
+			g_cfg.autoNormals ? 1 : 0,
+			g_cfg.ssgiEnabled ? 1 : 0,
+			g_cfg.ssgiStrength,
+			g_cfg.vehicleLights ? 1 : 0,
 			RenderBackendName(g_cfg.backend),
 			ReflexModeName(g_cfg.reflex),
 			g_cfg.asyncPresent ? 1 : 0,
@@ -442,6 +782,91 @@ void ConfigSave()
 			g_cfg.overlay ? 1 : 0,
 			g_cfg.forceWindowed ? 1 : 0,
 			g_cfg.windowUiFix ? 1 : 0);
+	}
+	if (g_cfg.preset == GraphicsPreset::Custom) {
+		SaveCustomGraphicsSnapshot();
+	}
+	if (g_hasCustomSnap) {
+		fprintf(f,
+			"\n[CustomPreset]\n"
+			"classic_lighting=%d\n"
+			"msaa=%d\n"
+			"aniso=%d\n"
+			"taa=%d\n"
+			"taa_sharpen=%.2f\n"
+			"tonemap=%d\n"
+			"exposure=%.2f\n"
+			"saturation=%.2f\n"
+			"bloom=%.2f\n"
+			"ao=%d\n"
+			"ao_strength=%.2f\n"
+			"ao_radius=%.2f\n"
+			"ao_bias=%.3f\n"
+			"ao_thickness=%.2f\n"
+			"ao_power=%.2f\n"
+			"ao_fade_dist=%.1f\n"
+			"ao_multibounce=%d\n"
+			"ao_temporal=%d\n"
+			"ao_debug=%d\n"
+			"sky_clouds=%d\n"
+			"light_shafts=%.2f\n"
+			"fog=%.2f\n"
+			"atmosphere=%.2f\n"
+			"shadows=%d\n"
+			"shadow_strength=%.3f\n"
+			"contact_shadows=%d\n"
+			"water=%d\n"
+			"wet_roads=%d\n"
+			"rain_ripples=%d\n"
+			"ssr=%d\n"
+			"car_pbr=%d\n"
+			"dyn_lights=%.2f\n"
+			"foliage_sss=%d\n"
+			"weather_fx=%d\n"
+			"env_cubemap=%d\n"
+			"auto_normals=%d\n"
+			"ssgi=%d\n"
+			"ssgi_strength=%.2f\n"
+			"vehicle_lights=%d\n",
+			g_customSnap.classicLighting ? 1 : 0,
+			g_customSnap.msaaSamples,
+			g_customSnap.anisoLevel,
+			g_customSnap.taaQuality,
+			g_customSnap.taaSharpen,
+			g_customSnap.tonemapEnabled ? 1 : 0,
+			g_customSnap.exposure,
+			g_customSnap.saturation,
+			g_customSnap.bloomIntensity,
+			g_customSnap.aoQuality,
+			g_customSnap.aoStrength,
+			g_customSnap.aoRadius,
+			g_customSnap.aoBias,
+			g_customSnap.aoThickness,
+			g_customSnap.aoPower,
+			g_customSnap.aoFadeDist,
+			g_customSnap.aoMultiBounce ? 1 : 0,
+			g_customSnap.aoTemporal ? 1 : 0,
+			g_customSnap.aoDebug ? 1 : 0,
+			g_customSnap.skyClouds ? 1 : 0,
+			g_customSnap.lightShafts,
+			g_customSnap.fogIntensity,
+			g_customSnap.atmosphere,
+			g_customSnap.shadowsQuality,
+			g_customSnap.shadowStrength,
+			g_customSnap.contactShadows ? 1 : 0,
+			g_customSnap.waterEnabled ? 1 : 0,
+			g_customSnap.wetRoads ? 1 : 0,
+			g_customSnap.rainRipples ? 1 : 0,
+			g_customSnap.ssrEnabled ? 1 : 0,
+			g_customSnap.carPbr ? 1 : 0,
+			g_customSnap.dynLights,
+			g_customSnap.foliageSss ? 1 : 0,
+			g_customSnap.weatherFx ? 1 : 0,
+			g_customSnap.envCubemap ? 1 : 0,
+			g_customSnap.autoNormals ? 1 : 0,
+			g_customSnap.ssgiEnabled ? 1 : 0,
+			g_customSnap.ssgiStrength,
+			g_customSnap.vehicleLights ? 1 : 0);
 	}
 	finishWrite();
 }
@@ -470,6 +895,8 @@ void ConfigLoad()
 		return (v < lo) ? lo : ((v > hi) ? hi : v);
 	};
 
+	bool hasPresetKey = false;
+	bool inCustomSection = false;
 	char line[512];
 	while (fgets(line, sizeof(line), f)) {
 		char *p = line;
@@ -477,7 +904,10 @@ void ConfigLoad()
 			p += 3;
 		TrimStr(p);
 		if (!p[0] || p[0] == ';' || p[0] == '#') continue;
-		if (p[0] == '[') continue;
+		if (p[0] == '[') {
+			inCustomSection = (_stricmp(p, "[CustomPreset]") == 0);
+			continue;
+		}
 		char *eq = strchr(p, '=');
 		if (!eq) continue;
 		*eq = 0;
@@ -485,6 +915,50 @@ void ConfigLoad()
 		char *val = eq + 1;
 		TrimStr(key);
 		TrimStr(val);
+
+		if (inCustomSection) {
+			g_hasCustomSnap = true;
+			if (_stricmp(key, "classic_lighting") == 0) g_customSnap.classicLighting = parseBool(val);
+			else if (_stricmp(key, "msaa") == 0) { int n = atoi(val); g_customSnap.msaaSamples = (n >= 4) ? 4 : ((n >= 2) ? 2 : 0); }
+			else if (_stricmp(key, "aniso") == 0) { int n = atoi(val); g_customSnap.anisoLevel = (n <= 1) ? 1 : (n > 16 ? 16 : n); }
+			else if (_stricmp(key, "taa") == 0) g_customSnap.taaQuality = parseBool(val) ? 1 : 0;
+			else if (_stricmp(key, "taa_sharpen") == 0) g_customSnap.taaSharpen = clampF((float)atof(val), 0.0f, 1.0f);
+			else if (_stricmp(key, "tonemap") == 0) g_customSnap.tonemapEnabled = parseBool(val);
+			else if (_stricmp(key, "exposure") == 0) g_customSnap.exposure = clampF((float)atof(val), 0.5f, 1.5f);
+			else if (_stricmp(key, "saturation") == 0) g_customSnap.saturation = clampF((float)atof(val), 0.5f, 1.5f);
+			else if (_stricmp(key, "bloom") == 0) g_customSnap.bloomIntensity = clampF((float)atof(val), 0.0f, 1.5f);
+			else if (_stricmp(key, "ao") == 0) { int n = atoi(val); g_customSnap.aoQuality = (n < 0) ? 0 : (n > 3 ? 3 : n); }
+			else if (_stricmp(key, "ao_strength") == 0) g_customSnap.aoStrength = clampF((float)atof(val), 0.0f, 2.0f);
+			else if (_stricmp(key, "ao_radius") == 0) g_customSnap.aoRadius = clampF((float)atof(val), 0.15f, 3.0f);
+			else if (_stricmp(key, "ao_bias") == 0) g_customSnap.aoBias = clampF((float)atof(val), 0.0f, 0.30f);
+			else if (_stricmp(key, "ao_thickness") == 0) g_customSnap.aoThickness = clampF((float)atof(val), 0.0f, 1.0f);
+			else if (_stricmp(key, "ao_power") == 0) g_customSnap.aoPower = clampF((float)atof(val), 0.5f, 3.0f);
+			else if (_stricmp(key, "ao_fade_dist") == 0) g_customSnap.aoFadeDist = clampF((float)atof(val), 20.0f, 250.0f);
+			else if (_stricmp(key, "ao_multibounce") == 0) g_customSnap.aoMultiBounce = parseBool(val);
+			else if (_stricmp(key, "ao_temporal") == 0) g_customSnap.aoTemporal = parseBool(val);
+			else if (_stricmp(key, "ao_debug") == 0) g_customSnap.aoDebug = parseBool(val);
+			else if (_stricmp(key, "sky_clouds") == 0) g_customSnap.skyClouds = parseBool(val);
+			else if (_stricmp(key, "light_shafts") == 0) g_customSnap.lightShafts = clampF((float)atof(val), 0.0f, 1.5f);
+			else if (_stricmp(key, "fog") == 0) g_customSnap.fogIntensity = clampF((float)atof(val), 0.0f, 1.5f);
+			else if (_stricmp(key, "atmosphere") == 0) g_customSnap.atmosphere = clampF((float)atof(val), 0.0f, 1.5f);
+			else if (_stricmp(key, "shadows") == 0) { int n = atoi(val); g_customSnap.shadowsQuality = (n < 0) ? 0 : (n > 2 ? 2 : n); }
+			else if (_stricmp(key, "shadow_strength") == 0) g_customSnap.shadowStrength = clampF((float)atof(val), 0.0f, 1.0f);
+			else if (_stricmp(key, "contact_shadows") == 0) g_customSnap.contactShadows = parseBool(val);
+			else if (_stricmp(key, "water") == 0) g_customSnap.waterEnabled = parseBool(val);
+			else if (_stricmp(key, "wet_roads") == 0) g_customSnap.wetRoads = parseBool(val);
+			else if (_stricmp(key, "rain_ripples") == 0) g_customSnap.rainRipples = parseBool(val);
+			else if (_stricmp(key, "ssr") == 0) g_customSnap.ssrEnabled = parseBool(val);
+			else if (_stricmp(key, "car_pbr") == 0) g_customSnap.carPbr = parseBool(val);
+			else if (_stricmp(key, "dyn_lights") == 0) g_customSnap.dynLights = clampF((float)atof(val), 0.0f, 1.5f);
+			else if (_stricmp(key, "foliage_sss") == 0) g_customSnap.foliageSss = parseBool(val);
+			else if (_stricmp(key, "weather_fx") == 0) g_customSnap.weatherFx = parseBool(val);
+			else if (_stricmp(key, "env_cubemap") == 0) g_customSnap.envCubemap = parseBool(val);
+			else if (_stricmp(key, "auto_normals") == 0) g_customSnap.autoNormals = parseBool(val);
+			else if (_stricmp(key, "ssgi") == 0) g_customSnap.ssgiEnabled = parseBool(val);
+			else if (_stricmp(key, "ssgi_strength") == 0) g_customSnap.ssgiStrength = clampF((float)atof(val), 0.0f, 1.5f);
+			else if (_stricmp(key, "vehicle_lights") == 0) g_customSnap.vehicleLights = parseBool(val);
+			continue;
+		}
 
 		if (_stricmp(key, "english") == 0) {
 			g_cfg.english = parseBool(val);
@@ -535,6 +1009,11 @@ void ConfigLoad()
 			g_cfg.forceWindowed = parseBool(val);
 		} else if (_stricmp(key, "window_ui_fix") == 0) {
 			g_cfg.windowUiFix = parseBool(val);
+		} else if (_stricmp(key, "preset") == 0) {
+			hasPresetKey = true;
+			if (_stricmp(val, "remaster") == 0 || strcmp(val, "1") == 0) g_cfg.preset = GraphicsPreset::Remaster;
+			else if (_stricmp(val, "custom") == 0 || strcmp(val, "2") == 0) g_cfg.preset = GraphicsPreset::Custom;
+			else g_cfg.preset = GraphicsPreset::Standard;
 		} else if (_stricmp(key, "trilogy") == 0) {
 			g_cfg.trilogyEnabled = parseBool(val);
 		} else if (_stricmp(key, "classic_lighting") == 0) {
@@ -630,6 +1109,50 @@ void ConfigLoad()
 		}
 	}
 	fclose(f);
+	if (!hasPresetKey) {
+		g_cfg.preset = g_cfg.trilogyEnabled ? GraphicsPreset::Remaster : GraphicsPreset::Standard;
+	}
+	if (g_cfg.preset == GraphicsPreset::Custom) {
+		if (!g_hasCustomSnap) {
+			SaveCustomGraphicsSnapshot();
+		}
+		g_cfg.trilogyEnabled = HasAnyTrilogyEffectEnabled(g_cfg);
+	}
+	if (g_cfg.preset == GraphicsPreset::Standard && !g_cfg.trilogyEnabled) {
+		// Ensure individual graphics flags are cleanly zeroed in Standard so toggling 1 feature turns on ONLY that feature
+		g_cfg.classicLighting = false;
+		g_cfg.msaaSamples     = 0;
+		g_cfg.anisoLevel      = 1;
+		g_cfg.taaQuality      = 0;
+		g_cfg.taaSharpen      = 0.0f;
+		g_cfg.tonemapEnabled  = false;
+		g_cfg.exposure        = 1.00f;
+		g_cfg.saturation      = 1.00f;
+		g_cfg.bloomIntensity  = 0.00f;
+		g_cfg.aoQuality       = 0;
+		g_cfg.aoStrength      = 0.00f;
+		g_cfg.aoDebug         = false;
+		g_cfg.skyClouds       = false;
+		g_cfg.lightShafts     = 0.00f;
+		g_cfg.fogIntensity    = 0.00f;
+		g_cfg.atmosphere      = 0.00f;
+		g_cfg.shadowsQuality  = 0;
+		g_cfg.shadowStrength  = 0.00f;
+		g_cfg.contactShadows  = false;
+		g_cfg.waterEnabled    = false;
+		g_cfg.wetRoads        = false;
+		g_cfg.rainRipples     = false;
+		g_cfg.ssrEnabled      = false;
+		g_cfg.carPbr          = false;
+		g_cfg.dynLights       = 0.00f;
+		g_cfg.foliageSss      = false;
+		g_cfg.weatherFx       = false;
+		g_cfg.envCubemap      = false;
+		g_cfg.autoNormals     = false;
+		g_cfg.ssgiEnabled     = false;
+		g_cfg.ssgiStrength    = 0.00f;
+		g_cfg.vehicleLights   = false;
+	}
 	RecordIniWriteTime();
 
 	char fpsStr[16];

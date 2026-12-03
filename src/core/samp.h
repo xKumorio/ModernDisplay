@@ -2,3 +2,5 @@
 #pragma once
 
 void SampTick();
+bool SampSetCursorMode(int mode);
+bool SampIsDialogOpen();

@@ -8,6 +8,7 @@
 #include "../../core/profiler_stack.h"
 #include "../../core/samp.h"
 #include "../../core/scheduler.h"
+#include "../../ui/settings_menu.h"
 
 #include <algorithm>
 #include <d3d11_1.h>
@@ -852,6 +853,27 @@ void D3D11Device9::ReleaseGameTargets()
 	m_executor.BindMsaaSlotTargets(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 0, 0);
 }
 
+static UINT ResolveDesiredMsaaSamples(const D3DPRESENT_PARAMETERS &pp)
+{
+	if (g_cfg.trilogyEnabled) {
+		return (g_cfg.msaaSamples >= 2) ? (UINT)g_cfg.msaaSamples : 1u;
+	}
+	// When /md off (pure vanilla mode), honor GTA:SA's own in-game Anti-Aliasing setting!
+	switch (pp.MultiSampleType) {
+	case D3DMULTISAMPLE_2_SAMPLES: return 2u;
+	case D3DMULTISAMPLE_4_SAMPLES: return 4u;
+	case D3DMULTISAMPLE_8_SAMPLES: return 8u;
+	case D3DMULTISAMPLE_NONMASKABLE:
+		if (pp.MultiSampleQuality >= 2) return 4u;
+		if (pp.MultiSampleQuality == 1) return 2u;
+		return 1u;
+	default:
+		if ((UINT)pp.MultiSampleType >= 2u && (UINT)pp.MultiSampleType <= 8u)
+			return (UINT)pp.MultiSampleType;
+		return 1u;
+	}
+}
+
 bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 {
 	ID3D11Device *dev = m_presenter.Device();
@@ -920,10 +942,10 @@ bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 	}
 
 	m_activeMsaaSamples = 1u;
-	m_appliedMsaaCfg = g_cfg.trilogyEnabled ? g_cfg.msaaSamples : 0;
+	const UINT reqMsaa = ResolveDesiredMsaaSamples(m_pp);
+	m_appliedMsaaCfg = (reqMsaa >= 2u) ? (int)reqMsaa : 0;
 
-	// Create 3D Hardware MSAA targets (2x / 4x + Alpha-to-Coverage, resolved cleanly at Snapshot3D before 2D HUD!)
-	UINT reqMsaa = (g_cfg.trilogyEnabled && g_cfg.msaaSamples >= 2) ? (UINT)g_cfg.msaaSamples : 1u;
+	// Create 3D Hardware MSAA targets (2x / 4x / 8x, resolved cleanly at Snapshot3D before 2D HUD!)
 	if (reqMsaa > 1u) {
 		UINT qCol = 0, qDep = 0, qMat = 0;
 		DXGI_FORMAT msaaMatFmt = matMaskFmt;
@@ -1973,7 +1995,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::CreateOffscreenPlainSurface(UINT Width, 
 void D3D11Device9::EnsureArenaRoom(uint32_t neededBytes, bool flushUp)
 {
 	FrameCmdBuffer &cb = m_cmdBuf[m_writeSlot];
-	constexpr size_t kAutoFlushArenaBytes = 64u * 1024u * 1024u;
+	constexpr size_t kAutoFlushArenaBytes = 96u * 1024u * 1024u;
 	if (!cb.Empty() && (cb.ArenaSize() + (size_t)neededBytes + 32u > kAutoFlushArenaBytes)) {
 		ScopedProfSync profSync(m_writeSlot, kProfSyncArena);
 		FlushPendingCmdsSync(flushUp);
@@ -2737,6 +2759,14 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::Clear(DWORD Count, CONST D3DRECT *pRects
 				}
 			}
 		}
+	}
+	// If GTA:SA or a vehicle/script overlay (e.g. Hydra targeting reticle / 3D marker) clears ONLY the Z-buffer
+	// AFTER the 3D world has already been rendered, capture Snapshot3D + TrilogyPipeline BEFORE the depth buffer
+	// is wiped to 1.0 (otherwise EvalTrilogySky sees hwDepth==1.0 everywhere and fills the entire screen with sky!).
+	if (!m_frontEndFrame && !m_captured3dThisFrame && m_rt0IsBackBuffer &&
+	    m_hasSceneViewThisFrame && m_scene3dDrawsThisFrame >= 16u &&
+	    (Flags & D3DCLEAR_ZBUFFER) != 0 && (Flags & D3DCLEAR_TARGET) == 0 && pc.fullTarget != 0) {
+		OnBefore2dStuff();
 	}
 	cb.Emit(CmdOp::Clear, pc);
 	return S_OK;
@@ -4304,6 +4334,7 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::DrawIndexedPrimitive(D3DPRIMITIVETYPE Ty
 {
 	if (primCount == 0) return S_OK;
 	ApiLockGuard apiLock(this);
+	if (!m_captured3dThisFrame && m_rt0IsBackBuffer) ++m_scene3dDrawsThisFrame;
 	if (ProfIsActive()) {
 		auto &ps = ProfSlot(m_writeSlot);
 		++ps.d9Dip;
@@ -4861,8 +4892,11 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 			out.farZ = farZ;
 		}
 		int area = *(const int *)0x00B72914;
-		out.inInterior = (area != 0);
+		// Classify SA-MP custom sky-interiors (Z > 600m) as indoor ONLY when on foot (never while flying Hydra/aircraft!)
+		bool playerInVeh = (*(void *const *)0x00BA18FC != nullptr);
+		out.inInterior = (area != 0) || (!playerInVeh && out.camPos[2] > 600.0f);
 		// Exact GTA:SA CCullZones::CamNoRain() (0x0072DDB0: mov al, [0x00C87ABC]; shr al, 3; and al, 1)
+		// Used strictly for rain/wetness culling — never for vehicle reflections or CSM shadows!
 		out.sheltered  = out.inInterior || (((*(const uint8_t *)0x00C87ABC) >> 3) & 1u) != 0u;
 
 		// Live GTA:SA clock, weather, rain, wetness, underwater & sun direction
@@ -5328,7 +5362,8 @@ void D3D11Device9::OnBefore2dStuff()
 
 	const bool wantHiz     = g_cfg.hizCull;
 	const bool wantTrilogy = g_cfg.trilogyEnabled;
-	if (wantHiz || wantTrilogy) {
+	const bool wantMsaa    = (m_activeMsaaSamples > 1u);
+	if (wantHiz || wantTrilogy || wantMsaa) {
 		PaySnapshot3D ps = { m_writeSlot, 0, (uint8_t)(wantHiz ? 1 : 0), 0, 0 };
 		m_cmdBuf[m_writeSlot].Emit(CmdOp::Snapshot3D, ps);
 		m_hasDepthThisFrame = wantHiz;
@@ -5375,7 +5410,10 @@ HRESULT D3D11Device9::FinishPresent()
 	if (m_deactivating && !m_isMinimized && m_isForeground) m_deactivating = false;
 	if (m_startupFrames < 30) {
 		++m_startupFrames;
-		if (m_borderless) ApplyBorderless(m_startupFrames == 1);
+		if (m_borderless) {
+			m_presenter.DrainAsync();
+			ApplyBorderless(m_startupFrames == 1);
+		}
 		if (!m_everActivated && m_isForeground) m_everActivated = true;
 	}
 
@@ -5383,6 +5421,7 @@ HRESULT D3D11Device9::FinishPresent()
 		int wantW = m_wantWinRect.right - m_wantWinRect.left;
 		int wantH = m_wantWinRect.bottom - m_wantWinRect.top;
 		Log("Window: recovered collapsed client %ux%u -> %dx%d", m_cachedClientW, m_cachedClientH, wantW, wantH);
+		m_presenter.DrainAsync();
 		m_inOwnResize = true;
 		SetWindowPos(m_gameHwnd, HWND_NOTOPMOST, m_wantWinRect.left, m_wantWinRect.top,
 		             wantW, wantH, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
@@ -5400,12 +5439,15 @@ HRESULT D3D11Device9::FinishPresent()
 		m_presenter.ResizeSwapChain(m_cachedClientW, m_cachedClientH);
 	}
 
-	// Detect live native-resolution config changes (defer target rebuild until AFTER current frame presents!)
+	// Detect live native-resolution / graphics toggle changes (defer target rebuild until AFTER current frame presents!)
 	bool pendingScaleResize = false;
 	UINT pendingScaleW = m_pp.BackBufferWidth, pendingScaleH = m_pp.BackBufferHeight;
 	LONG cfgSeq = InterlockedCompareExchange(&g_cfgSeq, 0, 0);
-	const int wantMsaaCfg = g_cfg.trilogyEnabled ? g_cfg.msaaSamples : 0;
+	const UINT reqMsaaNow = ResolveDesiredMsaaSamples(m_pp);
+	const int wantMsaaCfg = (reqMsaaNow >= 2u) ? (int)reqMsaaNow : 0;
 	if (cfgSeq != m_cfgSeq || wantMsaaCfg != m_appliedMsaaCfg || (outputSizeChanged && m_borderless && g_cfg.nativeResolution)) {
+		if (cfgSeq != m_cfgSeq)
+			TrilogyPipeline::SyncTimeCycleOverride(g_cfg.trilogyEnabled && g_cfg.classicLighting);
 		m_cfgSeq = cfgSeq;
 		UINT wantW = m_logicalBaseW ? m_logicalBaseW : m_pp.BackBufferWidth;
 		UINT wantH = m_logicalBaseH ? m_logicalBaseH : m_pp.BackBufferHeight;
@@ -5546,6 +5588,7 @@ HRESULT D3D11Device9::FinishPresent()
 	m_renderStartedThisFrame = false;
 	m_inputSampledThisFrame = false;
 	m_captured3dThisFrame = false;
+	m_scene3dDrawsThisFrame = 0;
 	m_curMatTag = 0;
 	m_has3dMaskThisFrame = false;
 	m_hasDepthThisFrame = false;
@@ -5657,6 +5700,11 @@ HRESULT D3D11Device9::ResetInternal(D3DPRESENT_PARAMETERS *pPP)
 			m_fullscreenW = reqW; m_fullscreenH = reqH;
 		}
 	}
+	const bool windowedResChanged = !m_borderless && !wasBorderless && reqW >= 320 && reqH >= 240 &&
+	                                (reqW != m_logicalBaseW || reqH != m_logicalBaseH);
+	if (windowedResChanged) {
+		m_hasUserWinRect = false;
+	}
 	m_logicalBaseW = baseW; m_logicalBaseH = baseH;
 
 	// Update m_pp dimensions BEFORE ApplyBorderless/ApplyWindowed so synchronous WM_SIZE sees new resolution
@@ -5666,8 +5714,9 @@ HRESULT D3D11Device9::ResetInternal(D3DPRESENT_PARAMETERS *pPP)
 	m_pp.BackBufferHeight = baseH;
 
 	if (m_borderless) ApplyBorderless(!wasBorderless);
-	else              ApplyWindowed(m_fullscreenW ? m_fullscreenW : baseW, m_fullscreenH ? m_fullscreenH : baseH,
-	                                wasBorderless || (m_forceWinInverted && inStartup));
+	else              ApplyWindowed(windowedResChanged ? baseW : (m_fullscreenW ? m_fullscreenW : baseW),
+	                                windowedResChanged ? baseH : (m_fullscreenH ? m_fullscreenH : baseH),
+	                                wasBorderless || windowedResChanged || (m_forceWinInverted && inStartup));
 
 	RECT cr = {};
 	UINT swapW = monW, swapH = monH;
@@ -6037,7 +6086,7 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 		}
 		if (msg == WM_WINDOWPOSCHANGING && !self->m_inOwnResize && lp) {
 			auto *pos = (WINDOWPOS *)lp;
-			if (!self->m_closing && (pos->flags & SWP_HIDEWINDOW)) {
+			if (self->m_hasPresented && !self->m_closing && (pos->flags & SWP_HIDEWINDOW)) {
 				pos->flags &= ~SWP_HIDEWINDOW;
 				Log("Window: blocked SWP_HIDEWINDOW on active game window (flags=0x%X)", pos->flags);
 			}
@@ -6105,9 +6154,17 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 			ConfigSave();
 			return 0;
 		}
+		if (MenuHandleWndProc(hwnd, msg, wp, lp))
+			return (msg == WM_SETCURSOR) ? TRUE : 0;
 		if (msg == WM_SYSKEYDOWN && wp == VK_RETURN && !(lp & 0x40000000)) {
 			if (!GetModuleHandleA("samp.dll")) {
 				s_swallowSysMenu = true;
+				// Drain render thread & commit pending uploads BEFORE any SetWindowLong/SetWindowPos:
+				// concurrent DXGI FLIP_DISCARD Present + Win32k style/size changes deadlock DWM!
+				ApiLockGuard apiLock(self);
+				self->FlushUpBatch();
+				self->m_presenter.DrainAsync();
+				self->FlushPendingCmdsSync(false);
 				self->m_borderless = !self->m_borderless;
 				self->m_pp.Windowed = self->m_borderless ? FALSE : TRUE;
 				if (self->m_borderless) {
@@ -6118,7 +6175,6 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 					UINT gw = baseW, gh = baseH;
 					UseNativeOutputSize(true, self->m_cachedClientW, self->m_cachedClientH, gw, gh);
 					ComputeScaledGameSize(gw, gh, gw, gh);
-					self->m_presenter.DrainAsync();
 					self->m_pp.BackBufferWidth = gw; self->m_pp.BackBufferHeight = gh;
 					self->m_presenter.ResizeSwapChain(self->m_cachedClientW, self->m_cachedClientH);
 					if (self->CreateGameTargets(gw, gh)) {
@@ -6138,7 +6194,6 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 					if (cw >= 320 && ch >= 240) {
 						self->m_logicalBaseW = cw; self->m_logicalBaseH = ch;
 						UINT gw = cw, gh = ch; ComputeScaledGameSize(cw, ch, gw, gh);
-						self->m_presenter.DrainAsync();
 						self->m_pp.BackBufferWidth = gw; self->m_pp.BackBufferHeight = gh;
 						self->m_presenter.ResizeSwapChain(cw, ch);
 						if (self->CreateGameTargets(gw, gh)) {
@@ -6202,10 +6257,14 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 					}
 					self->m_presenter.Pacer().Reset();
 					if (self->m_borderless && IsIconic(hwnd)) {
+						self->m_presenter.DrainAsync();
 						self->m_inOwnResize = true; ShowWindow(hwnd, SW_RESTORE); self->m_inOwnResize = false;
 					}
 					LRESULT res = callPrev(hwnd, msg, wp, lp);
-					if (self->m_borderless && !IsIconic(hwnd)) self->ApplyBorderless(false);
+					if (self->m_borderless && !IsIconic(hwnd)) {
+						self->m_presenter.DrainAsync();
+						self->ApplyBorderless(false);
+					}
 					self->ApplyD3DCursor(false);
 					s_inActivate = false;
 					return res;

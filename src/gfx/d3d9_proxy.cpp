@@ -11,6 +11,7 @@
 #include "../core/patch.h"
 #include "../core/samp.h"
 #include "../core/scheduler.h"
+#include "../ui/settings_menu.h"
 
 #include <emmintrin.h>
 #include <math.h>
@@ -875,6 +876,11 @@ public:
 			}
 			if (msg == kMsgDeferMinimize) {
 				if (self->m_borderless && !self->m_closing && !self->m_isForeground && !ShouldSkipAutoMinimize(hwnd)) {
+					if (self->m_presenter.IsPresentInFlight() && wp < 40) {
+						Sleep(1);
+						PostMessageA(hwnd, kMsgDeferMinimize, wp + 1, 0);
+						return 0;
+					}
 					if (!IsIconic(hwnd)) {
 						self->m_inOwnResize = true;
 						ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
@@ -946,7 +952,7 @@ public:
 				auto *pos = (WINDOWPOS *)lp;
 				// Block unexpected SW_HIDE / SWP_HIDEWINDOW during gameplay so the game can NEVER vanish
 				// from the taskbar into an unreachable background process while minimizing/alt-tabbing.
-				if (!self->m_closing && (pos->flags & SWP_HIDEWINDOW)) {
+				if (self->m_hasPresented && !self->m_closing && (pos->flags & SWP_HIDEWINDOW)) {
 					pos->flags &= ~SWP_HIDEWINDOW;
 					Log("Window: blocked SWP_HIDEWINDOW on active game window (flags=0x%X)", pos->flags);
 				}
@@ -1040,11 +1046,14 @@ public:
 				ConfigSave();
 				return 0;
 			}
+			if (MenuHandleWndProc(hwnd, msg, wp, lp))
+				return (msg == WM_SETCURSOR) ? TRUE : 0;
 			// Singleplayer Alt+Enter toggle between borderless fullscreen and native 1:1 windowed mode
 			// (when SA-MP is loaded, let SA-MP's own Alt+Enter -> Reset(Windowed) path handle it).
 			if (msg == WM_SYSKEYDOWN && wp == VK_RETURN && !(lp & 0x40000000)) {
 				if (!GetModuleHandleA("samp.dll")) {
 					s_swallowSysMenu = true;
+					self->m_presenter.DrainAsync();
 					self->m_borderless = !self->m_borderless;
 					self->m_pp.Windowed = self->m_borderless ? FALSE : TRUE;
 					if (self->m_borderless) {
@@ -1136,13 +1145,16 @@ public:
 					self->m_deactivating = false;
 					self->m_presenter.Pacer().Reset();
 					if (self->m_borderless && IsIconic(hwnd)) {
+						self->m_presenter.DrainAsync();
 						self->m_inOwnResize = true;
 						ShowWindow(hwnd, SW_RESTORE);
 						self->m_inOwnResize = false;
 					}
 					LRESULT res = callPrev(hwnd, msg, wp, lp);
-					if (self->m_borderless && !IsIconic(hwnd))
+					if (self->m_borderless && !IsIconic(hwnd)) {
+						self->m_presenter.DrainAsync();
 						self->ApplyBorderless(false);
+					}
 					s_inActivate = false;
 					return res;
 				}
@@ -3562,10 +3574,29 @@ public:
 		// Pass through to native d3d9.dll so the mod gets a real IDirect3DDevice9 vtable,
 		// installs its hooks cleanly on top of our d3d9 detour chain, and Release()s without crashing.
 		const bool alreadyHasMain = (d11::GetActiveD3D11Device() != nullptr || g_activeDev != nullptr);
-		const bool isDummyProbe = pPP->Windowed &&
-			((pPP->BackBufferWidth > 0 && pPP->BackBufferWidth < 320) ||
-			 (pPP->BackBufferHeight > 0 && pPP->BackBufferHeight < 240) ||
-			 (pPP->BackBufferWidth == 0 && pPP->BackBufferHeight == 0 && !IsWindowVisible(gameHwnd)));
+		bool isDummyProbe = false;
+		if (pPP->Windowed) {
+			if ((pPP->BackBufferWidth > 0 && pPP->BackBufferWidth < 320) ||
+			    (pPP->BackBufferHeight > 0 && pPP->BackBufferHeight < 240)) {
+				isDummyProbe = true;
+			} else if (pPP->BackBufferWidth == 0 && pPP->BackBufferHeight == 0 && !IsWindowVisible(gameHwnd)) {
+				// Arizona RP / windowed GTA:SA create the main window hidden before CreateDevice(0x0).
+				// Only treat an invisible 0x0 CreateDevice as a dummy probe when it is NOT GTA's window
+				// and its client area is tiny (< 320x240) or belongs to another process.
+				char cls[128] = {};
+				const bool isGtaWnd = (GetClassNameA(gameHwnd, cls, sizeof(cls)) > 0 &&
+				                       _stricmp(cls, "Grand theft auto San Andreas") == 0);
+				if (!isGtaWnd) {
+					DWORD pid = 0;
+					GetWindowThreadProcessId(gameHwnd, &pid);
+					RECT rc = {};
+					if (pid != GetCurrentProcessId() || !GetRealClientRect(gameHwnd, &rc) ||
+					    (rc.right - rc.left) < 320 || (rc.bottom - rc.top) < 240) {
+						isDummyProbe = true;
+					}
+				}
+			}
+		}
 		if (alreadyHasMain || isDummyProbe) {
 			IDirect3DDevice9 *rawDev = nullptr;
 			HRESULT hrRaw = FallbackNativeCreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPP, &rawDev);

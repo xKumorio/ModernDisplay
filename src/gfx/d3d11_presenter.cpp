@@ -9,6 +9,7 @@
 #include "../core/log.h"
 #include "../core/profiler.h"
 #include "../core/scheduler.h"
+#include "../ui/settings_menu.h"
 
 #include <algorithm>
 #include <d3d11_4.h>
@@ -287,6 +288,7 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 		return false;
 	}
 	m_swapFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+	m_noTearFrames = 2;
 
 	if (SUCCEEDED(m_dev->QueryInterface(__uuidof(IDXGIDevice1), (void **)&dxgiDev)) && dxgiDev) {
 		dxgiDev->SetMaximumFrameLatency(initMaxLat);
@@ -312,6 +314,8 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 
 	m_reflex.Init(m_dev, m_ctx, vendorId, g_cfg.reflex);
 	m_appliedCfgSeq = InterlockedCompareExchange(&g_cfgSeq, 0, 0);
+
+	MenuInitD3D11(m_hwnd, m_dev, m_ctx);
 
 	m_stopThread = false;
 	m_queued = {};
@@ -341,6 +345,7 @@ void D3D11Presenter::Shutdown()
 	}
 
 	m_reflex.Disable();
+	MenuShutdownD3D11();
 	UnbindSharedTextures();
 	ReleaseHiZPipeline();
 	ReleaseBackBuffer();
@@ -552,6 +557,8 @@ void D3D11Presenter::DispatchHiZCapture(uint64_t frameId, const FrameCameraParam
 		meta.camFwd[2] = vm[10];
 		meta.nearZ = cam.nearZ;
 		meta.farZ  = cam.farZ;
+		meta.projScaleX = cam.projScaleX;
+		meta.projScaleY = cam.projScaleY;
 		meta.inInterior = cam.inInterior;
 		meta.valid = true;
 		m_hizWriteIdx = (m_hizWriteIdx + 1u) % kHiZRing;
@@ -629,6 +636,12 @@ void D3D11Presenter::ReleaseBackBuffer()
 	if (m_ctx) m_ctx->OMSetRenderTargets(0, nullptr, nullptr);
 	SafeRelease(m_backBufferRtv);
 	SafeRelease(m_backBuffer);
+	// Flush deferred destruction of swapchain backbuffer views before ResizeBuffers()
+	// (prevents DXGI_ERROR_INVALID_CALL / permanent black screen on Alt+Enter and AMD RDNA1).
+	if (m_ctx) {
+		m_ctx->ClearState();
+		m_ctx->Flush();
+	}
 }
 
 void D3D11Presenter::UnbindSharedTextures()
@@ -722,7 +735,10 @@ bool D3D11Presenter::ResizeSwapChain(UINT swapW, UINT swapH)
 	DrainAsync();
 	ReleaseBackBuffer();
 	UINT flags = m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
-	HRESULT hr = m_swapChain->ResizeBuffers(4, swapW, swapH, m_swapFormat, flags);
+	HRESULT hr = m_swapChain->ResizeBuffers(0, swapW, swapH, DXGI_FORMAT_UNKNOWN, flags);
+	if (FAILED(hr)) {
+		hr = m_swapChain->ResizeBuffers(4, swapW, swapH, m_swapFormat, flags);
+	}
 	if (FAILED(hr)) {
 		Log("DXGI: ResizeBuffers(%ux%u) failed (0x%08lX)", swapW, swapH, hr);
 		AcquireBackBuffer();
@@ -731,8 +747,11 @@ bool D3D11Presenter::ResizeSwapChain(UINT swapW, UINT swapH)
 	}
 	m_swapW = swapW;
 	m_swapH = swapH;
+	m_noTearFrames = 2;
 	m_lastPresentQpc.QuadPart = 0;
-	return AcquireBackBuffer();
+	bool ok = AcquireBackBuffer();
+	if (ok) MenuOnResize(m_swapW, m_swapH);
+	return ok;
 }
 
 void D3D11Presenter::SetGammaRamp(const D3DGAMMARAMP &ramp)
@@ -1229,6 +1248,12 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	if (g_cfg.overlay)
 		RenderHudOverlay();
 
+	{
+		float emaMs = LoadAtomicFloat(&m_emaFrameMsBits);
+		float fps = (emaMs > 0.01f) ? (1000.0f / emaMs) : 0.0f;
+		MenuRenderD3D11(m_ctx, m_backBufferRtv, m_swapW, m_swapH, fps, emaMs);
+	}
+
 	m_reflex.EndGpuWork();
 	m_reflex.MarkFrame(qf.frameId, RM_RENDERSUBMIT_END);
 
@@ -1240,7 +1265,11 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		ProfSlot(slot).paceMs += ProfTicksToMs(tPres0 - tPostEnd);
 
 	const UINT syncInterval = g_cfg.vsync ? 1u : 0u;
-	UINT flags = !syncInterval && m_tearingSupported ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+	// On the first 2 frames after swapchain creation or ResizeBuffers, present without ALLOW_TEARING
+	// so DWM/MPO completes initial flip-surface handoff cleanly (fixes AMD RX 5700 / RDNA1 black screen).
+	const bool suppressTear = (m_noTearFrames > 0);
+	if (m_noTearFrames > 0) --m_noTearFrames;
+	UINT flags = (!syncInterval && m_tearingSupported && !suppressTear) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
 	m_reflex.MarkFrame(qf.frameId, RM_PRESENT_START);
 	InterlockedExchange(&m_presentInFlight, 1);
 	HRESULT hr = m_swapChain->Present(syncInterval, flags);
@@ -1254,6 +1283,9 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	QueryPerformanceCounter(&nowQpc);
 	const int64_t tPres1 = prof ? nowQpc.QuadPart : 0;
 	m_ctx->ClearState();
+	if (hr == DXGI_STATUS_OCCLUDED && !g_cfg.vsync) {
+		Sleep(16);
+	}
 	if (hr == S_OK && m_lastSyncInterval != syncInterval) {
 		m_lastSyncInterval = syncInterval;
 		Log("DXGI: Present sync interval=%u tearing=%d", syncInterval, flags != 0 ? 1 : 0);

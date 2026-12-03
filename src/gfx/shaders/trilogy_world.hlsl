@@ -57,7 +57,12 @@ RWTexture2D<float4>     g_outHdr     : register(u0); // rgb = Linear HDR, a = pa
 
 static const float PI = 3.14159265f;
 
-float3 SrgbToLinear(float3 c) { return pow(max(c, 0.0f), 2.2f); }
+// Exact IEC 61966-2-1 sRGB -> Linear EOTF (1:1 mathematical inverse of trilogy_post Linear -> sRGB OETF!)
+float3 SrgbToLinear(float3 c)
+{
+	c = max(c, 0.0f);
+	return (c <= 0.04045f) ? (c / 12.92f) : pow((c + 0.055f) / 1.055f, 2.4f);
+}
 float  Luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
 
 float IGN(float2 pix)
@@ -356,6 +361,18 @@ float3 EvalWorldMicroRelief(int2 pix, float3 posW, float3 N, float3 V, float vie
 
 float3 EvalTrilogySky(float3 viewDir, float3 origSkyLin)
 {
+	// Keep pure vanilla sky untouched when neither Sky & Clouds nor Classic Lighting is enabled
+	if (cloudLower.w <= 0.5f && skyReflCol.w <= 0.5f) {
+		float3 skyVanilla = origSkyLin;
+		float cityGlowV = skyLower.w * skylightCol.w;
+		if (cityGlowV > 0.005f) {
+			float elevV = saturate(viewDir.z);
+			float glowBandV = pow(1.0f - elevV, 5.0f) * smoothstep(-0.08f, 0.04f, viewDir.z);
+			skyVanilla += float3(1.0f, 0.62f, 0.34f) * (cityGlowV * glowBandV * 0.34f);
+		}
+		return skyVanilla;
+	}
+
 	float elev = saturate(viewDir.z);
 	// Rich UE4 Trilogy sky gradient: deep California zenith fading into luminous atmospheric horizon
 	float3 gradSky = lerp(skyUpper.rgb, skyLower.rgb, pow(1.0f - elev, 2.25f));
@@ -500,8 +517,8 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float origLuma = Luma(colorLin);
 	float emissiveProtect = smoothstep(0.84f, 0.98f, max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b)));
 
-	// Unified indoor detector (handles GTA interiors, sheltered garages/tunnels & SA-MP sky interiors Z > 450m!)
-	bool isIndoor = (camPosW.w > 0.5f) || (ssrFlags.z > 0.5f) || (camPosW.z > 450.0f);
+	// True indoor check only (cam.sheltered / CCullZones::CamNoRain is rain-only and must NEVER kill vehicle reflections or CSM shadows!)
+	bool isIndoor = (camPosW.w > 0.5f);
 
 	// 1) 3-Cascade UE4 CSM Shadows + Smooth 3D-Projected Contact Shadows + Drifting UE4 Cloud Shadows
 	float csmVis = 1.0f;
@@ -744,11 +761,13 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 		}
 	} else if (matTag == 8u) {
 		// Exact Emissive Neon, Lit Windows, Traffic Signals, Casino Signs & Vehicle Light Lenses:
-		// Crisp HDR peak (~2.35 max at night), never nuclear 3.65 whiteout!
-		float peak = max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b));
-		float emitMask = smoothstep(0.62f, 0.92f, peak) * tagCov;
-		float emitGain = lerp(0.18f, 1.35f, lightMeta.w);
-		lit += colorLin * (emitMask * emitGain);
+		// Only boost when Atmosphere or Dynamic Lights is enabled (neutral otherwise!)
+		if (skylightCol.w > 0.005f || featureFlags2.y > 0.005f) {
+			float peak = max(rawSrgb.r, max(rawSrgb.g, rawSrgb.b));
+			float emitMask = smoothstep(0.62f, 0.92f, peak) * tagCov;
+			float emitGain = lerp(0.18f, 1.35f, lightMeta.w);
+			lit += colorLin * (emitMask * emitGain);
+		}
 	} else if (matTag == 9u) {
 		// Exact Foliage & Palm Leaves (masked by leaf greenness so brown tree trunks NEVER glow lime-green!)
 		if (featureFlags2.z > 0.5f && !isIndoor && lightMeta.w < 0.65f) {

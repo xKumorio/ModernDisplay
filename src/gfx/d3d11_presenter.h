@@ -237,4 +237,5 @@ private:
 	UINT                      m_gameH = 0;
 	bool                      m_tearingSupported = false;
 	bool                      m_deviceLostLogged = false;
+	int                       m_noTearFrames = 2;
 };

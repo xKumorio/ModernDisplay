@@ -20,9 +20,16 @@ enum class RenderBackend : int {
 	D3D11 = 1,
 };
 
+enum class GraphicsPreset : int {
+	Standard = 0,
+	Remaster = 1,
+	Custom   = 2,
+};
+
 struct DisplayConfig {
 	bool          english             = false; // [Language] 0 = Russian, 1 = English
 	RenderBackend backend             = RenderBackend::D3D11; // d3d11 (default, fastest) or d3d9
+	GraphicsPreset preset             = GraphicsPreset::Standard; // standard | remaster | custom
 	ReflexMode    reflex              = ReflexMode::Boost;
 	bool          asyncPresent        = true;
 	bool          vsync               = false;
@@ -131,4 +138,9 @@ void ConfigNotifyChanged();
 const char *ReflexModeName(ReflexMode m);
 const char *ScalingModeName(ScalingMode m);
 const char *RenderBackendName(RenderBackend b);
+const char *GraphicsPresetName(GraphicsPreset p);
+bool        HasAnyTrilogyEffectEnabled(const DisplayConfig &c);
+void        SaveCustomGraphicsSnapshot();
+void        ApplyGraphicsPreset(GraphicsPreset p);
+void        ResetDisplayDefaults();
 void        FormatFpsLimit(int v, char *buf, size_t cap);

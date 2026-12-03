@@ -270,49 +270,101 @@ float3 EvalRainRipples(float2 worldXY, float timeSec, float rainAmt, float distW
 	return float3(totalN * scale, saturate(rA.z + rB.z * 0.7f) * scale);
 }
 
-// Trilogy Water (MI_Water_SA — deep dark night water, crest-only foam, sharp close reflections!)
-float3 EvalTrilogyWater(float3 posW, float3 V, float dist, float3 baseLin, float csmVis, out float outSsrMask)
+// Crisp animated underwater/shallow caustics pattern (two counter-drifting warped wave lattices)
+float EvalWaterCaustics(float2 p, float t)
+{
+	float2 a = p * 0.55f + float2(t * 0.22f, t * 0.14f);
+	float2 b = p * 0.82f - float2(t * 0.18f, -t * 0.25f) + float2(3.7f, 8.1f);
+	float n1 = ValueNoise2D(a + float2(ValueNoise2D(a * 1.4f + t * 0.15f), ValueNoise2D(a * 1.4f - t * 0.12f)) * 0.65f);
+	float n2 = ValueNoise2D(b + float2(ValueNoise2D(b * 1.3f - t * 0.14f), ValueNoise2D(b * 1.3f + t * 0.16f)) * 0.65f);
+	float ridge1 = 1.0f - abs(n1 * 2.0f - 1.0f);
+	float ridge2 = 1.0f - abs(n2 * 2.0f - 1.0f);
+	return pow(saturate(ridge1 * ridge2 * 1.35f), 2.4f);
+}
+
+// Reworked GTA V / California Ocean Water:
+// - Evaluates waves on the TRUE horizontal water plane (Z = waterLevel), never stretched onto underwater walls!
+// - Preserves original water texture + transparent shallows with animated caustics & subtle shoreline foam
+// - Rich turquoise-to-deep-ocean Beer-Lambert depth absorption + crisp multi-scale normal waves + GGX sun sparkle
+float3 EvalTrilogyWater(float3 surfacePosW, float3 floorPosW, float3 V, float surfDist, float waterDepth,
+                        float3 baseLin, float csmVis, out float outSsrMask)
 {
 	float t = depthTime.z;
-	float2 uv1 = posW.xy * 0.16f + float2(t * 0.28f, t * 0.17f);
-	float2 uv2 = posW.xy * 0.42f - float2(t * 0.22f, -t * 0.31f);
-	float h0 = Fbm3(uv1) * 0.65f + Fbm3(uv2) * 0.35f;
-	float hx = Fbm3(uv1 + float2(0.08f, 0.0f)) * 0.65f + Fbm3(uv2 + float2(0.08f, 0.0f)) * 0.35f;
-	float hy = Fbm3(uv1 + float2(0.0f, 0.08f)) * 0.65f + Fbm3(uv2 + float2(0.0f, 0.08f)) * 0.35f;
+	// 3-layer directional wave heightfield on true horizontal surfacePosW.xy
+	float2 p0 = surfacePosW.xy * 0.11f + float2(t * 0.18f, t * 0.11f);
+	float2 p1 = float2(surfacePosW.x * 0.866f - surfacePosW.y * 0.500f,
+	                   surfacePosW.x * 0.500f + surfacePosW.y * 0.866f) * 0.29f - float2(t * 0.26f, -t * 0.19f);
+	float2 p2 = surfacePosW.xy * 0.72f + float2(-t * 0.34f, t * 0.28f);
 
-	float distAtten = exp(-dist * 0.0045f);
-	float2 grad = float2(hx - h0, hy - h0) * (1.25f * distAtten);
-	if (weatherParams.x > 0.05f && waterParams.w > 0.5f && ssrFlags.z < 0.5f && dist < 18.0f) {
-		grad += EvalRainRipples(posW.xy, t, weatherParams.x, dist).xy * 0.85f;
+	float h0 = Fbm3(p0) * 0.52f + Fbm3(p1) * 0.32f + ValueNoise2D(p2) * 0.16f;
+	float eps = 0.055f;
+	float hx = Fbm3(p0 + float2(eps, 0.0f)) * 0.52f + Fbm3(p1 + float2(eps * 1.6f, 0.0f)) * 0.32f + ValueNoise2D(p2 + float2(eps * 2.6f, 0.0f)) * 0.16f;
+	float hy = Fbm3(p0 + float2(0.0f, eps)) * 0.52f + Fbm3(p1 + float2(0.0f, eps * 1.6f)) * 0.32f + ValueNoise2D(p2 + float2(0.0f, eps * 2.6f)) * 0.16f;
+
+	float distAtten = exp(-surfDist * 0.0042f);
+	float microAtten = exp(-surfDist * 0.016f);
+	float2 grad = float2(hx - h0, hy - h0) * (2.85f * distAtten);
+	// Add gentle directional swell ribs so water reads unmistakably as moving liquid even from high altitude
+	float swell = sin(surfacePosW.x * 0.48f + surfacePosW.y * 0.31f + t * 1.55f) * 0.032f
+	            + sin(surfacePosW.x * 0.27f - surfacePosW.y * 0.62f - t * 1.15f) * 0.024f;
+	grad += float2(swell, swell * 0.75f) * distAtten;
+
+	if (weatherParams.x > 0.05f && waterParams.w > 0.5f && ssrFlags.z < 0.5f && surfDist < 22.0f) {
+		grad += EvalRainRipples(surfacePosW.xy, t, weatherParams.x, surfDist).xy * 0.90f;
 	}
 	float3 Nw = normalize(float3(-grad.x, -grad.y, 1.0f));
 
-	float3 waterBase    = float3(0.028f, 0.095f, 0.115f);
-	float3 waterShallow = float3(0.070f, 0.215f, 0.230f);
-	float3 waveCrest    = float3(0.680f, 0.945f, 1.000f);
-	float  roughness = clamp(0.06f + saturate(dist * 0.0009f) * 0.44f + (1.0f - distAtten) * 0.16f, 0.06f, 0.72f);
+	float dayFactor  = (sunDirW.w < 0.5f) ? saturate(sunDirW.z * 2.4f + 0.16f) : 0.0f;
+	float nightScale = lerp(0.18f, 1.0f, dayFactor);
+	float rainCloud  = saturate(weatherParams.x * 0.85f);
 
-	float dayFactor = (sunDirW.w < 0.5f) ? saturate(sunDirW.z * 2.5f + 0.18f) : 0.0f;
-	float nightScale = lerp(0.22f, 1.0f, dayFactor);
-	float3 deepTint = waterBase * nightScale * lerp(float3(1,1,1), skylightCol.rgb * 1.45f, 0.45f);
-	float3 col = lerp(baseLin * (0.45f * nightScale) + deepTint * 0.55f, deepTint, 0.60f);
+	// Physical Beer-Lambert depth absorption: crystal-clear shallows -> California turquoise -> deep ocean navy
+	float3 shallowCol = lerp(float3(0.045f, 0.235f, 0.265f), float3(0.035f, 0.095f, 0.115f), rainCloud) * nightScale;
+	float3 deepCol    = lerp(float3(0.008f, 0.052f, 0.095f), float3(0.012f, 0.032f, 0.048f), rainCloud) * nightScale;
+	deepCol *= lerp(float3(1.0f, 1.0f, 1.0f), saturate(skylightCol.rgb * 1.35f + 0.15f), 0.35f);
 
-	// Backlit turquoise wave subsurface scatter + crest-only white foam (zero fake open-ocean shoreline!)
-	float sssW = pow(saturate(dot(V, normalize(-sunDirW.xyz + Nw * 0.4f))), 3.0f) * dayFactor * csmVis;
-	float crestFoam = smoothstep(0.68f, 0.90f, h0) * distAtten * dayFactor;
-	col += waterShallow * (sssW * 0.22f) + waveCrest * (crestFoam * 0.14f);
+	// Preserve GTA:SA's original water texture & submerged geometry near shore, smoothly transitioning into deep water
+	float depthT = 1.0f - exp(-max(waterDepth, 0.0f) * 0.24f);
+	float3 bodyCol = lerp(shallowCol, deepCol, depthT);
 
+	// Subtle animated sunlight caustics visible through shallow water on floor/submerged objects
+	float causticsMask = (1.0f - smoothstep(0.4f, 9.5f, waterDepth)) * dayFactor * csmVis * (1.0f - rainCloud * 0.85f) * microAtten;
+	float caustics = (causticsMask > 0.01f) ? EvalWaterCaustics(floorPosW.xy, t) : 0.0f;
+	float3 refractedBase = baseLin * lerp(float3(0.92f, 0.98f, 1.00f), float3(0.48f, 0.78f, 0.86f), depthT);
+	refractedBase += refractedBase * sunColor.rgb * (caustics * causticsMask * 0.75f);
+
+	// Keep original texture/floor clearly readable in shallows & moderate depth, blend gently toward deep ocean color
+	float waterOpacity = lerp(0.28f, 0.76f, depthT);
+	float3 col = lerp(refractedBase, bodyCol, waterOpacity);
+
+	// Subtle wave trough/crest shading so waves have tangible volume
+	float waveShade = clamp((h0 - 0.50f) * 0.45f * distAtten, -0.14f, 0.18f);
+	col *= (1.0f + waveShade);
+
+	// Backlit turquoise subsurface scattering on wave crests + soft shoreline foam ONLY where waterDepth < 0.55m
+	float sssW = pow(saturate(dot(V, normalize(-sunDirW.xyz + Nw * 0.45f))), 3.2f) * dayFactor * csmVis;
+	col += shallowCol * (sssW * 0.34f);
+
+	float shoreNoise = ValueNoise2D(surfacePosW.xy * 1.35f + float2(t * 0.35f, -t * 0.25f));
+	float shoreFoam = (1.0f - smoothstep(0.02f, 0.55f, waterDepth)) * smoothstep(0.32f, 0.72f, shoreNoise + (0.35f - waterDepth)) * distAtten;
+	float crestFoam = smoothstep(0.74f, 0.92f, h0) * distAtten * dayFactor * 0.22f;
+	float3 foamCol = lerp(float3(0.32f, 0.38f, 0.44f), float3(0.88f, 0.93f, 0.96f), dayFactor) * lerp(1.0f, 0.65f, rainCloud);
+	col = lerp(col, foamCol, saturate((shoreFoam * 0.55f + crestFoam) * 0.75f));
+
+	// Physical Schlick Fresnel (F0 = 0.02): looking down sees clear water & floor, grazing angles reflect sky/world
 	float ndotv = saturate(dot(Nw, V));
-	float fresnel = 0.02f + 0.98f * pow(1.0f - ndotv, 5.0f);
+	float fresnel = 0.02f + 0.96f * pow(1.0f - ndotv, 5.0f);
 	float3 reflDir = reflect(-V, Nw);
-	float3 skyEnv = lerp(lerp(skyLower.rgb, skyUpper.rgb, saturate(reflDir.z * 1.6f)), skyReflCol.rgb, 0.45f);
-	float envAmt = (ssrFlags.x > 0.5f) ? max(fresnel * 0.45f, 0.08f) : max(fresnel * 0.85f, 0.14f);
-	col = lerp(col, skyEnv, saturate(envAmt));
+	float3 skyEnv = lerp(lerp(skyLower.rgb, skyUpper.rgb, pow(saturate(reflDir.z), 0.65f)), skyReflCol.rgb, 0.35f);
+	float envAmt = (ssrFlags.x > 0.5f) ? saturate(fresnel * 0.42f + 0.04f) : saturate(fresnel * 0.82f + 0.06f);
+	col = lerp(col, skyEnv, envAmt);
 
-	float spec = EvalGgxSpec(Nw, V, sunDirW.xyz, roughness) * csmVis * (1.0f - saturate(weatherParams.x * 0.90f));
-	col += sunColor.rgb * min(spec * (sunDirW.w < 0.5f ? 1.55f : 0.45f), 2.5f);
+	// Crisp sun/moon sparkle highlights across wave facets (anti-aliased with distance)
+	float roughness = clamp(0.045f + saturate(surfDist * 0.0012f) * 0.38f + (1.0f - distAtten) * 0.14f, 0.045f, 0.65f);
+	float spec = EvalGgxSpec(Nw, V, sunDirW.xyz, roughness) * csmVis * (1.0f - rainCloud * 0.90f);
+	col += sunColor.rgb * min(spec * (sunDirW.w < 0.5f ? 1.75f : 0.45f), 2.8f);
 
-	outSsrMask = saturate(fresnel * 0.94f * (1.0f - roughness * 0.45f));
+	outSsrMask = saturate(fresnel * 0.92f * (1.0f - roughness * 0.42f));
 	return col;
 }
 
@@ -584,8 +636,16 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 			lit += cAcc * (nightBoost * featureFlags2.y);
 		}
 		if (underW > 0.01f && waterParams.y > 0.5f) {
-			float3 uwShallow = float3(0.17f, 0.623f, 0.85f);
-			lit = lerp(lit, lit * uwShallow * 1.15f + uwShallow * 0.12f, underW * 0.65f);
+			float dayUW = (sunDirW.w < 0.5f) ? saturate(sunDirW.z * 2.2f + 0.18f) : 0.12f;
+			float3 uwDeepCol = float3(0.012f, 0.075f, 0.115f) * lerp(0.28f, 1.0f, dayUW);
+			float3 uwBright  = float3(0.055f, 0.245f, 0.305f) * lerp(0.25f, 1.0f, dayUW);
+			// Snell's window overhead when looking up through the water surface; seamless deep water at horizon (NO hard blue box!)
+			float snell = smoothstep(0.18f, 0.72f, rayDir.z);
+			float2 surfUv = camPosW.xy + rayDir.xy * (abs(waterParams.x - camPosW.z) / max(rayDir.z, 0.15f));
+			float ripple = ValueNoise2D(surfUv * 0.35f + float2(depthTime.z * 0.25f, -depthTime.z * 0.18f));
+			float3 skyFiltered = lit * float3(0.42f, 0.82f, 0.92f) * (0.75f + 0.35f * ripple);
+			float3 uwSky = lerp(uwDeepCol, lerp(uwBright, skyFiltered, 0.65f), snell);
+			lit = lerp(lit, uwSky, underW);
 		}
 		lit += EvalSunLightShafts(uv, pix, underW);
 		lit += EvalRainStreaks(rayDir, depthTime.y, weatherParams.x, lit, underW);
@@ -615,21 +675,36 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	float surfRough = (matTag == 1u) ? 0.18f : ((matTag == 4u || matTag == 7u) ? 0.10f : ((matTag == 6u) ? clamp(defaultR * 0.7f, 0.16f, 0.36f) : defaultR));
 	float rainDamp  = 1.0f - saturate(weatherParams.x * 0.90f);
 	bool  sheltered = (ssrFlags.z > 0.5f);
-	bool  isIndoor  = (camPosW.w > 0.5f) || sheltered || (camPosW.z > 450.0f);
+	bool  isIndoor  = (camPosW.w > 0.5f);
 
 	// Exact Water detection: pixel-exact CWaterLevel::RenderWater tag (matTag == 3) + flat ocean fallback
-	bool isWater = (matTag == 3u);
-	if (!isWater && waterParams.y > 0.5f && camPosW.w < 0.5f && matTag == 0u) {
+	bool isWater = (matTag == 3u) && (underW < 0.5f);
+	if (!isWater && waterParams.y > 0.5f && camPosW.w < 0.5f && matTag == 0u && underW < 0.5f) {
 		float origLuma = Luma(colorLin);
 		if (abs(posW.z - waterParams.x) < 1.25f && N.z > 0.96f && rawSrgb.b > rawSrgb.r * 1.08f && rawSrgb.g > rawSrgb.r * 0.98f && origLuma < 0.45f)
 			isWater = true;
 	}
 
-	// 1) Trilogy Water (MI_Water_SA — weighted by 4x MSAA tagCov*fgCov for razor-clean shorelines!)
+	// 1) Reworked Trilogy Water (true water-plane ray intersection + Beer-Lambert depth + caustics + waves!)
 	[branch]
 	if (isWater && waterParams.y > 0.5f) {
+		float3 surfPosW = posW;
+		float  surfDist = distW;
+		float  wDepth   = 2.2f;
+		// GTA:SA water renders with ZWRITEENABLE=0, so hwDepth holds the seabed/submerged object behind the water!
+		// Intersect the view ray with the horizontal water plane Z = waterParams.x to get exact surface pos & true water depth.
+		if (camPosW.z > waterParams.x + 0.02f && rayDir.z < -0.001f) {
+			float tPlane = (waterParams.x - camPosW.z) / rayDir.z;
+			if (tPlane > 0.1f && tPlane <= distW + 1.5f) {
+				surfDist = tPlane;
+				surfPosW = camPosW.xyz + rayDir * tPlane;
+				wDepth   = max(waterParams.x - posW.z, 0.0f);
+			}
+		} else {
+			wDepth = max(waterParams.x - posW.z, 0.0f);
+		}
 		float wSsr = 0.0f;
-		float3 waterCol = EvalTrilogyWater(posW, V, distW, colorLin, csmVis, wSsr);
+		float3 waterCol = EvalTrilogyWater(surfPosW, posW, V, surfDist, wDepth, colorLin, csmVis, wSsr);
 		float wBlend = tagCov * fgCov;
 		lit = lerp(lit, waterCol, wBlend);
 		ssrMask = wSsr * wBlend;
@@ -856,13 +931,22 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		}
 	}
 
-	// 5) Underwater Beer-Lambert Absorption (MI_Underwater_VGD)
+	// 5) Reworked Underwater Volumetric Absorption + Animated Caustics (matches underwater sky horizon seamlessly!)
 	if (underW > 0.01f && waterParams.y > 0.5f) {
-		float3 uwShallow = float3(0.17f, 0.623f, 0.85f);
-		float3 uwDeep    = float3(0.16f, 0.373f, 0.80f);
-		float uwFog = 1.0f - exp(-distW * 0.032f);
-		float3 uwCol = lerp(uwShallow, uwDeep, saturate(distW / 35.0f));
-		lit = lerp(lit * lerp(float3(1,1,1), uwShallow * 1.15f, underW * 0.55f), uwCol * 0.55f, uwFog * underW * 0.88f);
+		float dayUW = (sunDirW.w < 0.5f) ? saturate(sunDirW.z * 2.2f + 0.18f) : 0.12f;
+		// Animated sun caustics projected onto upward-facing seabed & submerged vehicles/peds
+		float caustVis = saturate(N.z * 0.85f + 0.15f) * exp(-distW * 0.038f) * dayUW * (1.0f - saturate(weatherParams.x * 0.85f));
+		if (caustVis > 0.01f) {
+			float cPat = EvalWaterCaustics(posW.xy, depthTime.z);
+			lit += lit * float3(0.45f, 0.92f, 1.00f) * (cPat * caustVis * 0.85f * underW);
+		}
+		// True Beer-Lambert spectral absorption (red attenuates fastest, leaving clear turquoise/aqua near camera)
+		float3 absorb = exp(-distW * float3(0.068f, 0.022f, 0.016f));
+		float3 uwTinted = lit * lerp(float3(1.0f, 1.0f, 1.0f), absorb, underW);
+		// Distance scatter into deep marine turquoise (exact match with uwDeepCol in sky pass -> zero hard horizon seam!)
+		float3 uwDeepCol = float3(0.012f, 0.075f, 0.115f) * lerp(0.28f, 1.0f, dayUW);
+		float uwFog = 1.0f - exp(-distW * 0.026f);
+		lit = lerp(uwTinted, uwDeepCol, uwFog * underW * 0.94f);
 		ssrMask = 0.0f;
 	}
 

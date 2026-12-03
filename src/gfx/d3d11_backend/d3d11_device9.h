@@ -537,6 +537,7 @@ private:
 	bool             m_frontEndFrame = false;
 	HANDLE           m_mmcssGame = nullptr;
 	bool             m_captured3dThisFrame = false;
+	uint32_t         m_scene3dDrawsThisFrame = 0;
 	bool             m_has3dMaskThisFrame = false;
 	bool             m_hasDepthThisFrame = false;
 	bool             m_hasCameraParamsThisFrame = false;

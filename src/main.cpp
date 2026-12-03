@@ -13,6 +13,7 @@
 #include "core/log.h"
 #include "core/patch.h"
 #include "gfx/d3d9_proxy.h"
+#include "ui/settings_menu.h"
 
 typedef HRESULT(WINAPI *Direct3DCreate9Ex_t)(UINT, IDirect3D9Ex **);
 typedef HMODULE(WINAPI *LoadLibraryA_t)(LPCSTR);
@@ -215,6 +216,19 @@ static bool IsValidUtf8WithHighBytes(const char *s, int len, bool &hasHigh)
 	return true;
 }
 
+static LONG CALLBACK VecModloaderExcGuard(PEXCEPTION_POINTERS ep)
+{
+	// Belt-and-suspenders guard alongside kernelbase!RaiseException hook:
+	// if a GPU driver worker calls ntdll!RtlRaiseException directly (or RaiseException hotpatch was blocked),
+	// swallow MS_VC_EXCEPTION (0x406D1388) at the head of the VEH chain before modloader.asi's VEH sees it.
+	if (ep && ep->ExceptionRecord &&
+	    ep->ExceptionRecord->ExceptionCode == 0x406D1388u &&
+	    !IsDebuggerPresent()) {
+		return EXCEPTION_CONTINUE_EXECUTION;
+	}
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void WINAPI hkRaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags,
                                     DWORD nNumberOfArguments, const ULONG_PTR *lpArguments)
 {
@@ -292,7 +306,7 @@ static LRESULT HandleDispatchMessage(const MSG *lpMsg, bool isWide)
 {
 	if (!lpMsg) return 0;
 	const HWND gameHwnd = GetActiveGameWindow();
-	if (gameHwnd && lpMsg->hwnd == gameHwnd && IsClientMouseMsg(lpMsg->message)) {
+	if (gameHwnd && lpMsg->hwnd == gameHwnd && IsClientMouseMsg(lpMsg->message) && !MenuIsOpen()) {
 		if (lpMsg->message == WM_MOUSEMOVE) {
 			// Zero-syscall 1000 Hz throttle for 4K/8K Hz mouse WM_MOUSEMOVE storms:
 			// never call PeekMessage here (avoids re-entering WH_GETMESSAGE / DINPUT8 hooks).
@@ -354,7 +368,7 @@ static LRESULT WINAPI hkDispatchMessageW(const MSG *lpMsg)
 static BOOL WINAPI hkSetCursorPos(int x, int y)
 {
 	HWND gw = GetActiveGameWindow();
-	if (gw && (IsGameFrontendOpen() || IsGameWindowDeactivating() || IsIconic(gw) || !IsPresentationForeground(gw)))
+	if (gw && (MenuIsOpen() || IsGameFrontendOpen() || IsGameWindowDeactivating() || IsIconic(gw) || !IsPresentationForeground(gw)))
 		return TRUE;
 	return g_origSetCursorPos ? g_origSetCursorPos(x, y) : TRUE;
 }
@@ -363,7 +377,7 @@ static BOOL WINAPI hkClipCursor(const RECT *lpRect)
 {
 	HWND gw = GetActiveGameWindow();
 	if (lpRect && gw) {
-		if (IsGameFrontendOpen() && IsPresentationForeground(gw))
+		if ((MenuIsOpen() || IsGameFrontendOpen()) && IsPresentationForeground(gw))
 			return g_origClipCursor ? g_origClipCursor(nullptr) : TRUE;
 		bool degenerate = (lpRect->right - lpRect->left <= 4) || (lpRect->bottom - lpRect->top <= 4);
 		if (degenerate || IsGameWindowDeactivating())
@@ -694,12 +708,15 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
 				    g_origDispatchMessageW ? 1 : 0);
 			}
 		}
+		AddVectoredExceptionHandler(1, VecModloaderExcGuard);
 		if (HMODULE kbRe = GetModuleHandleA("kernelbase.dll")) {
 			void *fnRe = (void *)GetProcAddress(kbRe, "RaiseException");
 			void *trampRe = nullptr;
 			if (fnRe && HookHotpatchFn(fnRe, (void *)hkRaiseException, &trampRe)) {
 				g_origRaiseException = (RaiseException_t)trampRe;
-				Log("Compatibility: kernelbase!RaiseException guard active (prevents modloader.asi 0x406D1388 shutdown)");
+				Log("Compatibility: kernelbase!RaiseException + VEH guard active (prevents modloader.asi 0x406D1388 shutdown)");
+			} else {
+				Log("Compatibility: VEH guard active for modloader.asi 0x406D1388 (RaiseException hotpatch unavailable)");
 			}
 		}
 		if (GetACP() == CP_UTF8) {

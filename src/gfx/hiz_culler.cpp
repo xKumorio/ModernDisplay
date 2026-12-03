@@ -365,7 +365,7 @@ static inline bool TestClipBoxAgainstHiZPyr(const HiZPyramid *pyr, const __m128 
 	const __m128 t67 = _mm_unpackhi_ps(corners[6], corners[7]); // [z6, z7, w6, w7]
 	const __m128 w4567 = _mm_movehl_ps(t67, t45);               // [w4, w5, w6, w7]
 
-	const __m128 vMinW = _mm_set1_ps(pyr->meta.nearZ + 0.15f);
+	const __m128 vMinW = _mm_set1_ps(pyr->meta.nearZ + 2.5f);
 	// Reject if any corner has w <= minW or NaN (cmpgt is false for NaN too)
 	const __m128 okMask = _mm_and_ps(_mm_cmpgt_ps(w0123, vMinW), _mm_cmpgt_ps(w4567, vMinW));
 	if (_mm_movemask_ps(okMask) != 0xF) {
@@ -412,7 +412,7 @@ static inline bool TestClipBoxAgainstHiZPyr(const HiZPyramid *pyr, const __m128 
 	if (v0 < 0.01f) { if (allowEdgeClamp && g_canClampTop)    v0 = 0.0f; else { ++g_skipNearEdge; return false; } }
 	if (v1 > 0.99f) { if (allowEdgeClamp && g_canClampBottom) v1 = 1.0f; else { ++g_skipNearEdge; return false; } }
 
-	const float testZ = mn[2] - 0.0005f;
+	const float testZ = mn[2] - 0.0020f;
 	if (testZ <= 0.0f) return false;
 
 	// Map UV footprint to base 128x72 grid and select coarsest mip covering <= 2x2 texels
@@ -493,7 +493,7 @@ static bool ShouldCullEntity(const void *entity)
 	const float dcz = pz - g_curCamPos[2];
 	const float distSq = dcx * dcx + dcy * dcy + dcz * dcz;
 	const bool isDynamic = (type == 2u || type == 3u);
-	const float minDist = isDynamic ? 6.0f : 5.0f;
+	const float minDist = isDynamic ? 16.0f : 14.0f;
 	if (distSq < minDist * minDist) {
 		++g_skipMinDist;
 		return false;
@@ -537,7 +537,9 @@ static bool ShouldCullEntity(const void *entity)
 
 	// Union with visual RpAtomic::boundingSphere (+0x1C: center.xyz, +0x28: radius) when valid,
 	// so tree crowns, overhanging signs, and meshes extending past their collision box are never clipped.
-	if ((rwObj[0x4C] & 2u) == 0u) {
+	// If the visual bounding sphere is marked dirty (bit 1), do not trust CColModel alone — keep visible!
+	if ((rwObj[0x4C] & 2u) != 0u) return false;
+	{
 		const float sx = *reinterpret_cast<const float *>(rwObj + 0x1C);
 		const float sy = *reinterpret_cast<const float *>(rwObj + 0x20);
 		const float sz = *reinterpret_cast<const float *>(rwObj + 0x24);
@@ -688,12 +690,12 @@ static bool ShouldCullAtomic(const void *atomicPtr)
 	if (!IsFiniteFloat(wx) || !IsFiniteFloat(wy) || !IsFiniteFloat(wz) || !(wr > 0.05f && wr < 140.0f))
 		return false;
 
-	// Closest surface point must be >= 5.0m from camera (protects local weapons, accessories, close props)
+	// Closest surface point must be >= 14.0m from camera (protects local weapons, accessories, close props)
 	const float dcx = wx - g_curCamPos[0];
 	const float dcy = wy - g_curCamPos[1];
 	const float dcz = wz - g_curCamPos[2];
 	const float distSq = dcx * dcx + dcy * dcy + dcz * dcz;
-	const float guardR = wr + 5.0f;
+	const float guardR = wr + 14.0f;
 	if (distSq < guardR * guardR) {
 		++g_skipMinDist;
 		return false;
@@ -950,6 +952,52 @@ static int __cdecl hkRwD3D9SetTexture(void *rwTex, uint32_t stage)
 	return g_origRwD3D9SetTexture ? g_origRwD3D9SetTexture(rwTex, stage) : 1;
 }
 
+// Suppress vanilla GTA:SA dynamic/RT/stencil shadows outdoors while Trilogy CSM is active
+// (eliminates double shadows under Hydra/vehicles/peds and lying-ped shadow quad artifacts,
+// while preserving CShadows::RenderStaticShadows for headlights and ground light pools!).
+using VoidCdecl_t     = void(__cdecl *)();
+using RtShadowUpd_t   = void(__thiscall *)(void *);
+static VoidCdecl_t   g_origRenderStoredShadows = nullptr;
+static BYTE         *g_storedShTrampoline      = nullptr;
+static bool          g_storedShHooked          = false;
+static RtShadowUpd_t g_origRtShadowUpdate      = nullptr;
+static BYTE         *g_rtShTrampoline          = nullptr;
+static bool          g_rtShHooked              = false;
+static VoidCdecl_t   g_origStencilShadows      = nullptr;
+static BYTE         *g_stencilShTrampoline     = nullptr;
+static bool          g_stencilShHooked         = false;
+
+static inline bool ShouldSuppressVanillaShadows()
+{
+	if (!g_cfg.trilogyEnabled || g_cfg.shadowsQuality <= 0) return false;
+	__try {
+		return (*reinterpret_cast<const int *>(0x00B72914) == 0);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
+static void __cdecl hkRenderStoredShadows()
+{
+	if (ShouldSuppressVanillaShadows()) {
+		__try { *reinterpret_cast<uint16_t *>(0x00C4035C) = 0; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+		return;
+	}
+	if (g_origRenderStoredShadows) g_origRenderStoredShadows();
+}
+
+static void __fastcall hkRealTimeShadowUpdate(void *self, void * /*edx*/)
+{
+	if (ShouldSuppressVanillaShadows()) return;
+	if (g_origRtShadowUpdate) g_origRtShadowUpdate(self);
+}
+
+static void __cdecl hkStencilShadowsRender()
+{
+	if (ShouldSuppressVanillaShadows()) return;
+	if (g_origStencilShadows) g_origStencilShadows();
+}
+
 static uint8_t ReadEntityMatTagSafe(const void *entity)
 {
 	if (!entity) return 0u;
@@ -1131,9 +1179,22 @@ void HiZInstallHook()
 	g_rwSetTexHooked = InstallHook5Byte(0x007FDE70, kExpectRwSetTex, (void *)hkRwD3D9SetTexture,
 	                                    reinterpret_cast<void **>(&g_origRwD3D9SetTexture), &g_rwSetTexTrampoline,
 	                                    "RwD3D9SetTexture");
-	Log("HiZ: vehTag=%d, waterTag=%d, weaponTag=%d, gunshot=%d, rwTexName=%d, rwSetTex=%d",
+	static const BYTE kExpectStoredSh[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8 };
+	g_storedShHooked = InstallHookNBytes(0x0070A960, kExpectStoredSh, sizeof(kExpectStoredSh), (void *)hkRenderStoredShadows,
+	                                     reinterpret_cast<void **>(&g_origRenderStoredShadows), &g_storedShTrampoline,
+	                                     "CShadows::RenderStoredShadows");
+	static const BYTE kExpectRtSh[5] = { 0x51, 0x53, 0x57, 0x8B, 0xF9 };
+	g_rtShHooked = InstallHook5Byte(0x00706AB0, kExpectRtSh, (void *)hkRealTimeShadowUpdate,
+	                                reinterpret_cast<void **>(&g_origRtShadowUpdate), &g_rtShTrampoline,
+	                                "CRealTimeShadowManager::Update");
+	static const BYTE kExpectStencilSh[8] = { 0x83, 0xEC, 0x18, 0xB9, 0x00, 0xAE, 0xA9, 0x00 };
+	g_stencilShHooked = InstallHookNBytes(0x007113B0, kExpectStencilSh, sizeof(kExpectStencilSh), (void *)hkStencilShadowsRender,
+	                                      reinterpret_cast<void **>(&g_origStencilShadows), &g_stencilShTrampoline,
+	                                      "CStencilShadows::Render");
+	Log("HiZ: vehTag=%d, waterTag=%d, weaponTag=%d, gunshot=%d, rwTexName=%d, rwSetTex=%d, shSuppress=%d/%d/%d",
 	    g_vehHooked ? 1 : 0, g_waterHooked ? 1 : 0, g_weaponHooked ? 1 : 0,
-	    g_gunshotHooked ? 1 : 0, g_rwTexNameHooked ? 1 : 0, g_rwSetTexHooked ? 1 : 0);
+	    g_gunshotHooked ? 1 : 0, g_rwTexNameHooked ? 1 : 0, g_rwSetTexHooked ? 1 : 0,
+	    g_storedShHooked ? 1 : 0, g_rtShHooked ? 1 : 0, g_stencilShHooked ? 1 : 0);
 }
 
 void HiZPublishBase(const float *srcRows, UINT rowPitchBytes, const HiZFrameMeta &meta)
@@ -1210,13 +1271,16 @@ void HiZBeginFrame(uint64_t curFrameId, const float curViewMat[16], const float 
 	g_curCamPos[2] = -(curViewMat[8] * curViewMat[12] + curViewMat[9] * curViewMat[13] + curViewMat[10] * curViewMat[14]);
 	const float fwdX = curViewMat[2], fwdY = curViewMat[6], fwdZ = curViewMat[10];
 
-	// Motion guard: bypass Hi-Z on camera cuts, teleports, or rapid flick turns (> ~10 deg) so pop-in is 0%
+	// Motion & FOV guard: bypass Hi-Z on camera cuts, teleports, rapid flick turns (> ~10 deg),
+	// or dynamic FOV shifts (e.g. Nitro / sniper zoom) so pop-in and false culling are 0%.
 	const float dmx = g_curCamPos[0] - pyr.meta.camPos[0];
 	const float dmy = g_curCamPos[1] - pyr.meta.camPos[1];
 	const float dmz = g_curCamPos[2] - pyr.meta.camPos[2];
 	const float moveDistSq = dmx * dmx + dmy * dmy + dmz * dmz;
 	const float cosAng = fwdX * pyr.meta.camFwd[0] + fwdY * pyr.meta.camFwd[1] + fwdZ * pyr.meta.camFwd[2];
-	if (moveDistSq > 4.0f /* > 2.0 m */ || cosAng < 0.985f /* > ~10 deg */) {
+	const bool fovChanged = curProjMat && pyr.meta.projScaleX > 0.01f && pyr.meta.projScaleY > 0.01f &&
+	    (fabsf(curProjMat[0] - pyr.meta.projScaleX) > 0.015f || fabsf(curProjMat[5] - pyr.meta.projScaleY) > 0.015f);
+	if (moveDistSq > 4.0f /* > 2.0 m */ || cosAng < 0.985f /* > ~10 deg */ || fovChanged) {
 		++g_skipMotion;
 		return;
 	}

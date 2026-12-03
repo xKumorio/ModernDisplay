@@ -634,7 +634,7 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 	const FormatInfo fi = GetFormatInfo(m_desc.Format, false, m_desc.Width, m_desc.Height);
 	const UINT pitch = CalcMipRowPitch(m_desc.Format, m_desc.Width);
 	const UINT bytes = CalcMipSliceSize(m_desc.Format, m_desc.Width, m_desc.Height);
-	const size_t keepLimit = fi.isBlockCompressed ? 262144u : (2u * 1024u * 1024u);
+	const size_t keepLimit = fi.isBlockCompressed ? 524288u : (2u * 1024u * 1024u);
 
 	// Fast path ONLY for large one-shot static textures whose CPU shadow would be discarded on UnlockRect
 	// (bytes > keepLimit). Surfaces <= keepLimit (ID3DXFont atlases, SA-MP material texts, car plates, UI,
@@ -682,7 +682,10 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 			if (m_cpuBuf.empty()) return D3DERR_INVALIDCALL;
 			// Read back from GPU ONLY when the surface was actually written on GPU (RT render/Clear/StretchRect)
 			// or when a previously uploaded surface whose CPU shadow was dropped is re-locked without DISCARD.
-			const bool needGpuRestore = !hadCpuBuf && m_uploadedOnce && !(Flags & D3DLOCK_DISCARD);
+			// Full-surface write locks of block-compressed DXT mips are always complete overwrites in D3D9 —
+			// skip GPU readback to eliminate Arizona RP streaming sync=rbSurf stalls!
+			const bool fullDxtOverwrite = fi.isBlockCompressed && !pRect && !(Flags & D3DLOCK_READONLY) && !m_gpuWritten;
+			const bool needGpuRestore = !hadCpuBuf && m_uploadedOnce && !(Flags & D3DLOCK_DISCARD) && !fullDxtOverwrite;
 			const bool needGpuReadback = (m_gpuWritten && !fullDiscard) || needGpuRestore;
 			if (m_dev && m_tex && needGpuReadback) {
 				m_dev->ReadbackSurfaceToCpu(this);
@@ -771,7 +774,7 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 	}
 
 	const FormatInfo fi = GetFormatInfo(m_desc.Format, (m_desc.Usage & D3DUSAGE_RENDERTARGET) != 0, m_desc.Width, m_desc.Height);
-	const size_t keepLimit = fi.isBlockCompressed ? 262144u : (2u * 1024u * 1024u);
+	const size_t keepLimit = fi.isBlockCompressed ? 524288u : (2u * 1024u * 1024u);
 
 	// Coalesce repeated LockRect/UnlockRect updates to resident uncompressed surfaces (e.g. d3dx9_25
 	// ID3DXFont locking a 256 KB glyph atlas 20-45 times in one frame for each new character) into
@@ -1388,7 +1391,8 @@ HRESULT STDMETHODCALLTYPE D11VertexBuffer9::Lock(UINT OffsetToLock, UINT SizeToL
 	if (!hadCpuBuf && m_uploadedOnce) m_keepCpuShadow = true;
 	if (!hadCpuBuf) m_cpuBuf.resize(m_length, 0);
 	uint8_t *cpu = m_cpuBuf.data();
-	if (!hadCpuBuf && m_uploadedOnce && !(Flags & D3DLOCK_DISCARD) && m_dev && m_buf) {
+	const bool fullWrite = !(Flags & D3DLOCK_READONLY) && OffsetToLock == 0 && (SizeToLock == 0 || SizeToLock >= m_length);
+	if (!hadCpuBuf && m_uploadedOnce && !(Flags & D3DLOCK_DISCARD) && !fullWrite && m_dev && m_buf) {
 		m_dev->ReadbackBufferToCpu(m_buf, cpu, m_length);
 	}
 	UINT maxSz = m_length - OffsetToLock;
@@ -1428,7 +1432,8 @@ HRESULT STDMETHODCALLTYPE D11VertexBuffer9::Unlock()
 		                          false, false, false);
 	}
 	m_uploadedOnce = true;
-	if (!m_keepCpuShadow && m_pool != D3DPOOL_SYSTEMMEM && m_lockOff == 0 && m_lockSize == m_length) {
+	// Keep CPU shadow for small static VBs (<= 64 KB) so partial re-locks never trigger sync=rbBuf GPU readbacks.
+	if (!m_keepCpuShadow && m_pool != D3DPOOL_SYSTEMMEM && m_length > 65536u && m_lockOff == 0 && m_lockSize == m_length) {
 		std::vector<uint8_t>().swap(m_cpuBuf);
 	}
 	m_lockSize = 0;

@@ -97,7 +97,7 @@ public:
 			// Keep expanded arena across periodic texture-streaming bursts (avoids repeated 8->16->32->64 MB
 			// realloc + OS page-fault spikes), shrinking back to 8 MB after sustained calm (~8-10 s) or >64 MB.
 			++m_arenaIdleFrames;
-			if (m_arenaCap > 64u * 1024u * 1024u || m_arenaIdleFrames >= 1200u) {
+			if (m_arenaCap > 96u * 1024u * 1024u || m_arenaIdleFrames >= 1200u) {
 				free(m_arena);
 				m_arenaCap = 8u * 1024u * 1024u;
 				m_arena = (uint8_t *)malloc(m_arenaCap);

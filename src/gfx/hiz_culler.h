@@ -17,6 +17,8 @@ struct HiZFrameMeta {
 	float    camFwd[3] = {};
 	float    nearZ = 0.3f;
 	float    farZ  = 1000.0f;
+	float    projScaleX = 0.0f;
+	float    projScaleY = 0.0f;
 	bool     inInterior = false;
 	bool     valid = false;
 };

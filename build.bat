@@ -81,11 +81,15 @@ if exist "%WindowsSdkVerBinPath%x64\fxc.exe" set "MD_FXC=%WindowsSdkVerBinPath%x
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_simple_blit /Vn kSimpleBlitPS /Fh build\obj\simple_blit_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_clear /Vn kUtilClearVS /Fh build\obj\util_clear_vs_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
 "%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_clear /Vn kUtilClearPS /Fh build\obj\util_clear_ps_bc.h src\gfx\shaders\d3d11_ffp.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T vs_4_0 /E vs_imgui /Vn kImGuiVS /Fh build\obj\imgui_vs_bc.h src\gfx\shaders\imgui.hlsl || exit /b 1
+"%MD_FXC%" /nologo /WX /O3 /T ps_4_0 /E ps_imgui /Vn kImGuiPS /Fh build\obj\imgui_ps_bc.h src\gfx\shaders\imgui.hlsl || exit /b 1
 
-cl /nologo /MP /c /O2 /GL /Gw /arch:SSE2 /fp:fast /Z7 /MT /EHsc /W4 /WX- /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX /Isrc /Ibuild\obj /Fobuild\obj\ ^
-	src\main.cpp src\core\*.cpp src\gfx\*.cpp src\gfx\trilogy\*.cpp src\gfx\d3d11_backend\*.cpp || exit /b 1
+cl /nologo /MP /c /O2 /GL /Gw /arch:SSE2 /fp:fast /Z7 /MT /EHsc /W4 /WX- /std:c++20 /utf-8 /DNDEBUG /DNOMINMAX /Isrc /Ithird_party\imgui /Ibuild\obj /Fobuild\obj\ ^
+	src\main.cpp src\core\*.cpp src\gfx\*.cpp src\gfx\trilogy\*.cpp src\gfx\d3d11_backend\*.cpp src\ui\*.cpp ^
+	third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp ^
+	third_party\imgui\backends\imgui_impl_win32.cpp third_party\imgui\backends\imgui_impl_dx11.cpp || exit /b 1
 
 link /nologo /DLL /LTCG /DEBUG:FULL /INCREMENTAL:NO /OPT:REF /OPT:ICF "/PDB:build\ModernDisplay.pdb" "/OUT:build\ModernDisplay.asi" build\obj\*.obj ^
-	user32.lib kernel32.lib ole32.lib windowscodecs.lib d3d11.lib dxgi.lib dxguid.lib || exit /b 1
+	user32.lib kernel32.lib ole32.lib shell32.lib windowscodecs.lib d3d11.lib dxgi.lib dxguid.lib || exit /b 1
 
 echo OK: "build\ModernDisplay.asi"

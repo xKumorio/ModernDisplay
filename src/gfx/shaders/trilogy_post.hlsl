@@ -365,11 +365,13 @@ void cs_tonemap(uint3 dtid : SV_DispatchThreadID)
 		if (abs(contrast - 1.0f) > 0.005f) {
 			col = saturate(pow(max(col / 0.18f, 1e-5f), contrast) * 0.18f);
 		}
-		float sat = gradeParams.y;
-		float l = Luma(col);
-		col = saturate(lerp(float3(l, l, l), col, sat));
 	} else {
 		col = saturate(hdr);
+	}
+	float sat = gradeParams.y;
+	if (abs(sat - 1.0f) > 0.005f) {
+		float l = Luma(col);
+		col = saturate(lerp(float3(l, l, l), col, sat));
 	}
 
 	// Exact IEC 61966-2-1 Linear -> sRGB OETF (eliminates +8/255 milky shadow lift from pow(1/2.2)!)

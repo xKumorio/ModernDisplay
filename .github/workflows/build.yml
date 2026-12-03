@@ -56,15 +56,29 @@ jobs:
           $sha = "${{ steps.hash.outputs.sha256 }}"
           $size = "${{ steps.hash.outputs.size }}"
           $bt = [char]96
-          $notes = @(
-            "Automated release build of **ModernDisplay** ($tag) compiled directly from repository sources via GitHub Actions (MSVC x86).",
-            "",
-            "- **File:** ${bt}ModernDisplay.asi${bt}",
-            "- **Size:** $size bytes",
-            "- **SHA-256:** ${bt}$sha${bt}",
-            "- **Commit:** ${bt}${{ github.sha }}${bt}"
-          )
-          [System.IO.File]::WriteAllLines("release_notes.md", $notes)
-          gh release create $tag --title "ModernDisplay $tag" --notes-file release_notes.md --draft
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          $customNotesPath = ".github/release-notes/$tag.md"
+          if (Test-Path $customNotesPath) {
+            $body = [System.IO.File]::ReadAllText($customNotesPath, $utf8).TrimEnd()
+            $footer = @(
+              ""
+              ""
+              "**Файл:** ${bt}ModernDisplay.asi${bt} ($size байт)"
+              "**SHA-256:** ${bt}$sha${bt}"
+              "**Коммит:** ${bt}${{ github.sha }}${bt}"
+            ) -join "`n"
+            [System.IO.File]::WriteAllText("release_notes.md", "$body$footer`n", $utf8)
+          } else {
+            $notes = @(
+              "Automated release build of **ModernDisplay** ($tag) compiled directly from repository sources via GitHub Actions (MSVC x86).",
+              "",
+              "- **File:** ${bt}ModernDisplay.asi${bt}",
+              "- **Size:** $size bytes",
+              "- **SHA-256:** ${bt}$sha${bt}",
+              "- **Commit:** ${bt}${{ github.sha }}${bt}"
+            )
+            [System.IO.File]::WriteAllLines("release_notes.md", $notes, $utf8)
+          }
+          gh release create $tag --title "ModernDisplay $tag" --notes-file release_notes.md --draft --verify-tag
           gh release upload $tag "build\ModernDisplay.asi"
           gh release edit $tag --draft=false
