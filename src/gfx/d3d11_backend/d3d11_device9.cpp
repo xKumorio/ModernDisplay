@@ -321,8 +321,12 @@ static void BringGameWindowToFront(HWND hwnd)
 	HWND fg = GetForegroundWindow();
 	if (fg == hwnd) return;
 	DWORD curTid = GetCurrentThreadId();
-	DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-	bool attached = (fgTid != 0 && fgTid != curTid && AttachThreadInput(fgTid, curTid, TRUE) != FALSE);
+	DWORD fgPid = 0;
+	DWORD fgTid = fg ? GetWindowThreadProcessId(fg, &fgPid) : 0;
+	// Never AttachThreadInput cross-process (e.g. to an external launcher UI thread on Win10):
+	// if that external launcher is busy/waiting on gta_sa.exe, cross-process AttachThreadInput deadlocks.
+	bool attached = (fgTid != 0 && fgTid != curTid && fgPid == GetCurrentProcessId() &&
+	                 AttachThreadInput(fgTid, curTid, TRUE) != FALSE);
 	SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
 	SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
 	BringWindowToTop(hwnd);
@@ -5408,9 +5412,22 @@ HRESULT D3D11Device9::FinishPresent()
 		RecoverTaskbarPresence(!wasMinimized && m_isMinimized);
 	}
 	if (m_deactivating && !m_isMinimized && m_isForeground) m_deactivating = false;
+	if (m_pendingActivateRefresh) {
+		m_pendingActivateRefresh = false;
+		if (m_borderless) {
+			m_presenter.DrainAsync();
+			if (IsIconic(m_gameHwnd)) {
+				m_inOwnResize = true;
+				ShowWindow(m_gameHwnd, SW_RESTORE);
+				m_inOwnResize = false;
+			}
+			if (!IsIconic(m_gameHwnd))
+				ApplyBorderless(false);
+		}
+	}
 	if (m_startupFrames < 30) {
 		++m_startupFrames;
-		if (m_borderless) {
+		if (m_borderless && (m_startupFrames == 1 || m_startupFrames == 10 || m_startupFrames == 25)) {
 			m_presenter.DrainAsync();
 			ApplyBorderless(m_startupFrames == 1);
 		}
@@ -5985,6 +6002,7 @@ void D3D11Device9::RecoverTaskbarPresence(bool forceAddTab)
 	const bool popupNoMin = ((st & WS_POPUP) != 0) &&
 	                        ((st & (WS_MINIMIZEBOX | WS_SYSMENU)) != (WS_MINIMIZEBOX | WS_SYSMENU));
 	if (lostVis || badEx || popupNoMin) {
+		if (m_presenter.IsPresentInFlight()) return;
 		const bool iconic = (IsIconic(m_gameHwnd) != FALSE);
 		const bool fg     = (GetForegroundWindow() == m_gameHwnd);
 		m_inOwnResize = true;
@@ -6256,15 +6274,16 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 						self->m_desktopCursor = cur; self->m_hasDesktopCursor = true;
 					}
 					self->m_presenter.Pacer().Reset();
-					if (self->m_borderless && IsIconic(hwnd)) {
-						self->m_presenter.DrainAsync();
-						self->m_inOwnResize = true; ShowWindow(hwnd, SW_RESTORE); self->m_inOwnResize = false;
+					if (self->m_borderless) {
+						// Never call DrainAsync() synchronously inside WM_ACTIVATEAPP: on Win10,
+						// DXGI Present() on the async RenderThread can wait on Win32k activation
+						// locks held by this WndProc, causing a permanent deadlock. Defer to FinishPresent().
+						self->m_pendingActivateRefresh = true;
+						if (IsIconic(hwnd) && !self->m_presenter.IsPresentInFlight()) {
+							self->m_inOwnResize = true; ShowWindow(hwnd, SW_RESTORE); self->m_inOwnResize = false;
+						}
 					}
 					LRESULT res = callPrev(hwnd, msg, wp, lp);
-					if (self->m_borderless && !IsIconic(hwnd)) {
-						self->m_presenter.DrainAsync();
-						self->ApplyBorderless(false);
-					}
 					self->ApplyD3DCursor(false);
 					s_inActivate = false;
 					return res;

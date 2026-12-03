@@ -514,6 +514,7 @@ private:
 	UINT             m_startupFrames = 0;
 	DWORD            m_initTick = 0;
 	bool             m_pendingForceWindowed = false;
+	bool             m_pendingActivateRefresh = false;
 	bool             m_forceWinInverted = false;
 	bool             m_startupBorderlessInvert = false;
 	bool             m_lastCallerWindowed = false;

@@ -804,15 +804,38 @@ bool D3D11Presenter::UploadGammaIfDirty()
 	return !identity;
 }
 
+static inline void PumpSentMessagesIfOwner(HWND hwnd)
+{
+	if (hwnd && GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) {
+		MSG msg;
+		// Deliver incoming cross-thread SendMessage() calls (e.g. DXGI Present() on Win10)
+		// without removing queued input or re-entering the game's message loop.
+		PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+	}
+}
+
+static inline void WaitCvPumpSent(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, HWND hwnd)
+{
+	if (!SleepConditionVariableCS(cv, cs, 2)) {
+		if (hwnd && GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) {
+			LeaveCriticalSection(cs);
+			MSG msg;
+			PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+			EnterCriticalSection(cs);
+		}
+	}
+}
+
 void D3D11Presenter::WaitForSlot(int slot)
 {
 	if (!m_asyncCsInit || slot < 0 || slot >= kNumSlots) return;
 	EnterCriticalSection(&m_asyncCs);
 	while (m_slotBusy[slot] && !m_stopThread)
-		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+		WaitCvPumpSent(&m_cvDone, &m_asyncCs, m_hwnd);
 	LeaveCriticalSection(&m_asyncCs);
 	if (m_queueDevice) {
-		while (WaitForSingleObject(m_slotReady[slot], 100) == WAIT_TIMEOUT) {
+		while (WaitForSingleObject(m_slotReady[slot], 10) == WAIT_TIMEOUT) {
+			PumpSentMessagesIfOwner(m_hwnd);
 			if (FAILED(m_dev->GetDeviceRemovedReason())) break;
 		}
 	}
@@ -823,7 +846,7 @@ void D3D11Presenter::WaitForSlotCpu(int slot)
 	if (!m_asyncCsInit || slot < 0 || slot >= kNumSlots) return;
 	EnterCriticalSection(&m_asyncCs);
 	while (m_slotBusy[slot] && !m_stopThread)
-		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+		WaitCvPumpSent(&m_cvDone, &m_asyncCs, m_hwnd);
 	LeaveCriticalSection(&m_asyncCs);
 }
 
@@ -837,7 +860,7 @@ void D3D11Presenter::WaitSubmitIdle()
 	if (!m_asyncCsInit || !m_thread) return;
 	EnterCriticalSection(&m_asyncCs);
 	while ((m_queued.slot >= 0 || m_inFlight || m_syncPending) && !m_stopThread)
-		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+		WaitCvPumpSent(&m_cvDone, &m_asyncCs, m_hwnd);
 	LeaveCriticalSection(&m_asyncCs);
 }
 
@@ -846,7 +869,7 @@ void D3D11Presenter::DrainAsync()
 	if (!m_asyncCsInit) return;
 	EnterCriticalSection(&m_asyncCs);
 	while ((m_queued.slot >= 0 || m_inFlight || m_syncPending) && !m_stopThread)
-		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+		WaitCvPumpSent(&m_cvDone, &m_asyncCs, m_hwnd);
 	LeaveCriticalSection(&m_asyncCs);
 	if (m_queueDevice)
 		for (int slot = 0; slot < kNumSlots; ++slot) WaitForSlot(slot);
@@ -861,7 +884,7 @@ void D3D11Presenter::RunOnRenderThread(RenderThreadFn fn, void *user)
 	}
 	EnterCriticalSection(&m_asyncCs);
 	while ((m_queued.slot >= 0 || m_inFlight || m_syncPending) && !m_stopThread)
-		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+		WaitCvPumpSent(&m_cvDone, &m_asyncCs, m_hwnd);
 	if (m_stopThread) {
 		LeaveCriticalSection(&m_asyncCs);
 		return;
@@ -871,7 +894,7 @@ void D3D11Presenter::RunOnRenderThread(RenderThreadFn fn, void *user)
 	m_syncPending = true;
 	WakeConditionVariable(&m_cvWork);
 	while (m_syncPending && !m_stopThread)
-		SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+		WaitCvPumpSent(&m_cvDone, &m_asyncCs, m_hwnd);
 	LeaveCriticalSection(&m_asyncCs);
 }
 
@@ -911,7 +934,7 @@ void D3D11Presenter::SubmitFrame(int slot, uint64_t frameId, bool async, bool is
 	if (async && m_thread) {
 		EnterCriticalSection(&m_asyncCs);
 		while ((m_queued.slot >= 0 || m_syncPending) && !m_stopThread)
-			SleepConditionVariableCS(&m_cvDone, &m_asyncCs, 50);
+			WaitCvPumpSent(&m_cvDone, &m_asyncCs, m_hwnd);
 		if (m_stopThread) {
 			LeaveCriticalSection(&m_asyncCs);
 			return;
