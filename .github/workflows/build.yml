@@ -2,10 +2,10 @@ name: Build
 
 on:
   push:
-    branches: [ main ]
+    branches: [ trilogy ]
     tags: [ 'v*' ]
   pull_request:
-    branches: [ main ]
+    branches: [ trilogy ]
   workflow_dispatch:
 
 permissions:

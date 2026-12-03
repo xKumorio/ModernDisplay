@@ -1,0 +1,117 @@
+name: Notify Discord on Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty for latest)"
+        required: false
+        default: ""
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Release Embed to Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          EVENT_PATH: ${{ github.event_path }}
+        run: |
+          python3 - << 'PYEOF'
+          import hashlib, json, os, re, urllib.request
+
+          webhook = os.environ.get("DISCORD_WEBHOOK", "").strip()
+          if not webhook:
+              raise SystemExit("DISCORD_RELEASE_WEBHOOK secret is not set")
+
+          repo = os.environ["REPO"]
+          repo_short = repo.split("/")[-1]
+          token = os.environ["GH_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "ModernReleaseNotifier",
+          }
+
+          def gh_get(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read().decode("utf-8"))
+
+          if os.environ["EVENT_NAME"] == "release":
+              ev = json.load(open(os.environ["EVENT_PATH"], encoding="utf-8"))
+              rel = ev["release"]
+          else:
+              tag = os.environ.get("INPUT_TAG", "").strip()
+              if tag:
+                  rel = gh_get(f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+              else:
+                  rel = gh_get(f"https://api.github.com/repos/{repo}/releases/latest")
+
+          tag = rel.get("tag_name") or ""
+          html_url = rel.get("html_url") or f"https://github.com/{repo}/releases/latest"
+          raw_body = (rel.get("body") or "").strip()
+
+          # Clean em-dashes / en-dashes
+          clean_body = raw_body.replace("—", "-").replace("–", "-")
+          if len(clean_body) > 1600:
+              clean_body = clean_body[:1600].rstrip() + "\n..."
+
+          # Find primary .asi asset (fallback to first asset)
+          assets = rel.get("assets") or []
+          asi = next((a for a in assets if a["name"].lower().endswith(".asi")), assets[0] if assets else None)
+
+          dl_value = f"[Открыть релиз на GitHub]({html_url})"
+          sha256 = ""
+          m_sha = re.search(r"\b([a-fA-F0-9]{64})\b", raw_body)
+          if m_sha:
+              sha256 = m_sha.group(1).lower()
+
+          if asi:
+              a_name = asi["name"]
+              a_url = asi["browser_download_url"]
+              a_size = asi.get("size", 0)
+              size_str = f"{a_size / (1024 * 1024):.2f} МБ" if a_size >= 1024 * 1024 else f"{a_size / 1024:.1f} КБ"
+              dl_value = f"[{a_name}]({a_url}) ({size_str})"
+              if not sha256:
+                  try:
+                      req = urllib.request.Request(a_url, headers={"User-Agent": "ModernReleaseNotifier"})
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          sha256 = hashlib.sha256(r.read()).hexdigest()
+                  except Exception:
+                      pass
+
+          fields = [
+              {"name": "Скачать (.asi)", "value": dl_value, "inline": False},
+          ]
+          if sha256:
+              fields.append({"name": "SHA-256", "value": f"`{sha256}`", "inline": False})
+
+          embed = {
+              "title": f"{repo_short} {tag} - вышла новая версия",
+              "url": html_url,
+              "description": clean_body if clean_body else "Вышла новая версия плагина.",
+              "color": 0x2ECC71,
+              "fields": fields,
+              "footer": {"text": f"{repo} | GitHub Releases"},
+          }
+
+          payload = json.dumps({"embeds": [embed]}, ensure_ascii=False).encode("utf-8")
+          req = urllib.request.Request(
+              webhook,
+              data=payload,
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "ModernReleaseNotifier",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              print("Discord webhook response:", resp.status)
+          PYEOF
