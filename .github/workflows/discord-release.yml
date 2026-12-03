@@ -21,7 +21,6 @@ jobs:
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
-          EVENT_PATH: ${{ github.event_path }}
         run: |
           python3 - << 'PYEOF'
           import hashlib, json, os, re, urllib.request
@@ -45,7 +44,7 @@ jobs:
                   return json.loads(r.read().decode("utf-8"))
 
           if os.environ["EVENT_NAME"] == "release":
-              ev = json.load(open(os.environ["EVENT_PATH"], encoding="utf-8"))
+              ev = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))
               rel = ev["release"]
           else:
               tag = os.environ.get("INPUT_TAG", "").strip()
