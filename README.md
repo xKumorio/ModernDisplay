@@ -1,4 +1,4 @@
-# ModernDisplay 2.0
+# ModernDisplay 3.0 (Trilogy Engine)
 
 **English** | [Русский](README_RU.md)
 
@@ -6,11 +6,11 @@ Native **D3D9Ex -> D3D11 DXGI Flip Model** rendering bridge for **GTA: San Andre
 
 Removes 2004 DirectX 9 bottlenecks (doubles FPS in player crowds and cuts input lag via NVIDIA Reflex / ULL-DX11) and adds a modern 3D graphics pipeline on top of the stock engine without touching 2D chat, nametags, dialogs, or HUD.
 
-![ModernDisplay 2.0 - Las Venturas Strip](docs/media/hero_lv_strip.jpg)
+![ModernDisplay 3.0 - Las Venturas Strip](docs/media/hero_lv_strip.jpg)
 
 **[Watch the 1440p60 showcase video on YouTube](https://www.youtube.com/watch?v=uHZbIHgrq50)**
 
-> **By default (without an `.ini` file)** the plugin **does not change graphics at all** - only FPS optimizations, instant Alt-Tab, and low-latency pacing are active. All visual effects can be toggled live anytime with `/md on` in-game or via `ModernDisplay.ini`.
+> **By default (without an `.ini` file)** the plugin **does not change graphics at all** - only FPS optimizations, instant Alt-Tab, and low-latency pacing are active. Press **F11** (or type `/md`) in-game to open the settings menu and switch to the **Trilogy Remaster** preset anytime.
 
 ---
 
@@ -40,33 +40,47 @@ Where the speedup comes from:
 
 All effects run strictly on the 3D mask and Z-buffer - chat, nametags, dialogs, radar, and third-party ImGui overlays remain 100% untouched.
 
-### 1. XeGTAO Contact Shadows, SSGI Bounce Lighting & SMAA + SSAA
-Real Z-buffer Ambient Occlusion (works on NVIDIA, AMD, and Intel without NVIDIA Inspector), live color bounce from surfaces, and clean anti-aliasing without blur.
+### 1. Golden Hour Downtown - CSM Shadows, ClearCoat PBR & 360 Cubemap
+3-cascade dynamic sun shadows, hardware 4x MSAA, GTAO + SSGI, and live 360-degree cubemap reflections on vehicles.
 
-| Stock DirectX 9 | ModernDisplay 2.0 (`XeGTAO + SSGI + SMAA + 1.5x SSAA`) |
+| Stock GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
 | :---: | :---: |
 | ![Downtown Before](docs/media/cmp_downtown_before.jpg) | ![Downtown After](docs/media/cmp_downtown_after.jpg) |
 
-### 2. Sky, Volumetric Aerial Fog & ACES Tonemapping
-Smoothly blends GTA SA's hard draw-distance edge and distant LODs into the sky color (automatically off in interiors), preventing clipped skies.
+### 2. Grove Street - Natural Sky, Contact Shadows & Car Reflections
+Classic Los Santos without flat cyan skies or jagged edges, preserving the original atmosphere.
 
-| Stock DirectX 9 | ModernDisplay 2.0 (`Aerial Fog + ACES + HDR Bloom`) |
+| Stock GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
+| :---: | :---: |
+| ![Grove Street Before](docs/media/cmp_grove_before.jpg) | ![Grove Street After](docs/media/cmp_grove_after.jpg) |
+
+### 3. Vinewood Sunset - Volumetric Clouds, Aerial Fog & ACES Tonemapping
+Smoothly blends GTA SA's hard draw-distance edge and distant LODs into volumetric clouds and warm sunset haze (automatically off in interiors).
+
+| Stock GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
 | :---: | :---: |
 | ![Sunset Before](docs/media/cmp_sunset_before.jpg) | ![Sunset After](docs/media/cmp_sunset_after.jpg) |
 
-### 3. World-Space SSR Reflections & Wet Rain FX
-Reads `CWeather::Rain` and `CWeather::WetRoads` directly from game memory - wet roads and puddles reflect lamps, signs, and headlights with animated rain ripples.
+### 4. Wet Roads, World-Space SSR & 3D Volumetric Rain
+Reads `CWeather::Rain` and `CWeather::WetRoads` directly from game memory - wet roads and puddles reflect lamps, signs, and headlights with animated rain ripples and 3D rain streaks.
 
-| Stock DirectX 9 | ModernDisplay 2.0 (`World-Space SSR + Rain FX`) |
+| Stock GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
 | :---: | :---: |
 | ![Rain SSR Before](docs/media/cmp_rain_ssr_before.jpg) | ![Rain SSR After](docs/media/cmp_rain_ssr_after.jpg) |
 
-### 4. Night City - Full Stack (SSR + HDR Bloom + Anamorphic Flares + SSGI)
-5-level Dual-Kawase HDR Bloom and subtle anamorphic flares apply exclusively to bright 3D world lights without bleeding onto UI.
+### 5. Night City - Las Venturas Strip (SSR + HDR Bloom + Neon Puddles)
+5-level HDR Bloom and wet-asphalt reflections apply exclusively to bright 3D world lights without bleeding onto UI.
 
-| Stock DirectX 9 | ModernDisplay 2.0 (`All FX`) |
+| Stock GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
 | :---: | :---: |
 | ![LV Night Before](docs/media/cmp_lv_night_before.jpg) | ![LV Night After](docs/media/cmp_lv_night_after.jpg) |
+
+### 6. Reworked Water & Reflections (Santa Maria Beach)
+Preserves shallow water texture while adding depth absorption, caustics, shore foam, and crisp pier reflections.
+
+| Stock GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
+| :---: | :---: |
+| ![Water Before](docs/media/cmp_water_before.jpg) | ![Water After](docs/media/cmp_water_after.jpg) |
 
 ---
 

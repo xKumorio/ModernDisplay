@@ -1,4 +1,4 @@
-# ModernDisplay 2.0
+# ModernDisplay 3.0 (Trilogy Engine)
 
 [English](README.md) | **Русский**
 
@@ -6,11 +6,11 @@
 
 Убирает узкие места DirectX 9 2004 года (удваивает FPS в толпе игроков и срезает инпут-лаг через NVIDIA Reflex / ULL-DX11) и добавляет современный 3D-пайплайн графики поверх оригинального движка — без влияния на 2D-чат, ники, диалоги и HUD.
 
-![ModernDisplay 2.0 — Las Venturas Strip](docs/media/hero_lv_strip.jpg)
+![ModernDisplay 3.0 - Las Venturas Strip](docs/media/hero_lv_strip.jpg)
 
 **[Смотреть видео-демонстрацию на YouTube (1440p60)](https://www.youtube.com/watch?v=uHZbIHgrq50)**
 
-> **По умолчанию (без `.ini`-файла)** плагин **не меняет графику вообще** — работают только оптимизации FPS, мгновенный Alt-Tab и снижение задержки. Все визуальные эффекты включаются по желанию одной командой `/md on` прямо в игре или через `ModernDisplay.ini`.
+> **По умолчанию (без `.ini`-файла)** плагин **не меняет графику вообще**, работают только оптимизации FPS, мгновенный Alt-Tab и снижение задержки. Нажмите **F11** (или `/md`) в игре, чтобы открыть меню настроек и переключиться на пресет **Trilogy Remaster**.
 
 ---
 
@@ -41,33 +41,47 @@
 
 Все эффекты работают строго по 3D-маске и Z-буферу — чат, ники, диалоги, радар и ImGui других плагинов остаются на 100% оригинальными.
 
-### 1. Контактные тени XeGTAO, освещение SSGI и сглаживание SMAA + SSAA
-Реальный Z-буферный Ambient Occlusion (работает на NVIDIA, AMD и Intel без NVIDIA Inspector), живой отскок цвета от поверхностей и чистое сглаживание без мыла.
+### 1. Даунтаун на закате: тени CSM, отражения на транспорте и 4x MSAA
+3-каскадные динамические тени от солнца, аппаратное 4x MSAA без мыла, GTAO + SSGI и живой 360-градусный cubemap на машинах.
 
-| Оригинал DirectX 9 | ModernDisplay 2.0 (`XeGTAO + SSGI + SMAA + 1.5x SSAA`) |
+| Оригинал GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
 | :---: | :---: |
 | ![Downtown Before](docs/media/cmp_downtown_before.jpg) | ![Downtown After](docs/media/cmp_downtown_after.jpg) |
 
-### 2. Небо, объёмный туман (Aerial Perspective) и тонмаппинг ACES
-Мягко растворяет резкую границу прорисовки и дальние LOD-ы в цвет неба (автоматически отключается в интерьерах), небо не выбивается в плоский белый.
+### 2. Гроув-стрит: естественное небо, контактные тени и четкие текстуры
+Классический Лос-Сантос без кислотно-голубого неба и лесенок, с сохранением оригинальной атмосферы.
 
-| Оригинал DirectX 9 | ModernDisplay 2.0 (`Aerial Fog + ACES + HDR Bloom`) |
+| Оригинал GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
+| :---: | :---: |
+| ![Grove Street Before](docs/media/cmp_grove_before.jpg) | ![Grove Street After](docs/media/cmp_grove_after.jpg) |
+
+### 3. Вайнвуд на закате: объемные облака, дымка и тонмаппинг ACES
+Мягко растворяет резкую границу прорисовки и дальние LOD-ы в цвет неба (автоматически отключается в интерьерах).
+
+| Оригинал GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
 | :---: | :---: |
 | ![Sunset Before](docs/media/cmp_sunset_before.jpg) | ![Sunset After](docs/media/cmp_sunset_after.jpg) |
 
-### 3. Отражения SSR и эффекты дождя на мокром асфальте
-Читает `CWeather::Rain` и `CWeather::WetRoads` напрямую из памяти игры — в дождь мокрый асфальт и лужи отражают фонари, светофоры, вывески и фары машин, по воде расходятся круги от капель.
+### 4. Мокрый асфальт, отражения SSR и объемный 3D-дождь
+Читает `CWeather::Rain` и `CWeather::WetRoads` напрямую из памяти игры: в дождь лужи и асфальт отражают фонари, светофоры, вывески и фары машин, по воде расходятся круги от капель.
 
-| Оригинал DirectX 9 | ModernDisplay 2.0 (`World-Space SSR + Rain FX`) |
+| Оригинал GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
 | :---: | :---: |
 | ![Rain SSR Before](docs/media/cmp_rain_ssr_before.jpg) | ![Rain SSR After](docs/media/cmp_rain_ssr_after.jpg) |
 
-### 4. Ночной город — все эффекты вместе (SSR + HDR Bloom + Anamorphic Flares + SSGI)
-5-уровневый Dual-Kawase HDR Bloom и тонкие анаморфные блики работают только на ярких источниках 3D-мира (фары, неон, фонари), без засветов на интерфейсе.
+### 5. Ночной Лас-Вентурас: неон, лужи и HDR Bloom
+5-уровневый HDR Bloom и отражения в лужах работают только на 3D-мире (фары, неон, фонари), без засветов на чате и HUD.
 
-| Оригинал DirectX 9 | ModernDisplay 2.0 (`Все эффекты`) |
+| Оригинал GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
 | :---: | :---: |
 | ![LV Night Before](docs/media/cmp_lv_night_before.jpg) | ![LV Night After](docs/media/cmp_lv_night_after.jpg) |
+
+### 6. Переработанная вода и отражения (пирс Санта-Мария)
+Сохраняет оригинальную текстуру на мелководье, добавляет поглощение света с глубиной, каустику, пену у берега и четкие отражения.
+
+| Оригинал GTA:SA | ModernDisplay 3.0 (`Trilogy Remaster`) |
+| :---: | :---: |
+| ![Water Before](docs/media/cmp_water_before.jpg) | ![Water After](docs/media/cmp_water_after.jpg) |
 
 ---
 
