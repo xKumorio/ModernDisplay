@@ -1051,12 +1051,16 @@ public:
 			}
 			if (MenuHandleWndProc(hwnd, msg, wp, lp))
 				return (msg == WM_SETCURSOR) ? TRUE : 0;
+			if (msg == WM_SYSKEYUP && wp == VK_RETURN) {
+				self->m_lastAltEnterTick = GetTickCount() | 1u;
+			}
 			// Singleplayer Alt+Enter toggle between borderless fullscreen and native 1:1 windowed mode
-			// (when SA-MP is loaded, let SA-MP's own Alt+Enter -> Reset(Windowed) path handle it).
+			// (when SA-MP is loaded, SA-MP handles Alt+Enter on WM_SYSKEYUP -> Reset(Windowed);
+			// swallow WM_SYSKEYDOWN so DXGI/DefWindowProc can never hijack Alt+Enter into exclusive fullscreen).
 			if (msg == WM_SYSKEYDOWN && wp == VK_RETURN && !(lp & 0x40000000)) {
 				self->m_lastAltEnterTick = GetTickCount() | 1u;
+				s_swallowSysMenu = true;
 				if (!GetModuleHandleA("samp.dll")) {
-					s_swallowSysMenu = true;
 					self->m_presenter.DrainAsync();
 					self->m_borderless = !self->m_borderless;
 					self->m_pp.Windowed = self->m_borderless ? FALSE : TRUE;
@@ -1092,6 +1096,7 @@ public:
 					}
 					return 0;
 				}
+				return 0;
 			}
 		}
 
@@ -1543,6 +1548,8 @@ public:
 			ApplyWindowed(m_fullscreenW ? m_fullscreenW : newW, m_fullscreenH ? m_fullscreenH : newH,
 			              wasBorderless || m_forceWinInverted);
 		}
+		m_deactivating = false;
+		m_isMinimized = (IsIconic(m_gameHwnd) != FALSE);
 
 		RECT clientRc = {};
 		GetRealClientRect(m_gameHwnd, &clientRc);

@@ -35,6 +35,7 @@ struct FrameCameraParams {
 	float projA         = 0.0f;
 	float projB         = 0.0f;
 	float viewMat[16]        = {};
+	float projMat[16]        = {};
 	float viewProj[16]       = {};
 	float invViewProjRel[16] = {}; // Camera-relative inv(V_rot * P) in double -> ZERO float32 cancellation stripes!
 	float camPos[3]          = {};

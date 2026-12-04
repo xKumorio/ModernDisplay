@@ -677,7 +677,9 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 		}
 	}
 	if (!basePtr) {
-		const bool fullDiscard = !pRect && ((Flags & D3DLOCK_DISCARD) != 0);
+		const bool coversFull = !pRect || (pRect->left <= 0 && pRect->top <= 0 &&
+		                                   pRect->right >= (LONG)m_desc.Width && pRect->bottom >= (LONG)m_desc.Height);
+		const bool fullDiscard = coversFull && ((Flags & D3DLOCK_DISCARD) != 0);
 		bool recoveredFromScratch = false;
 		if (!hadCpuBuf && m_uploadedOnce && !m_gpuWritten && !(Flags & D3DLOCK_DISCARD) &&
 		    m_dev && m_dev->TryClaimTexLockScratch(this, m_cpuBuf, bytes)) {
@@ -693,7 +695,7 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 			// or when a previously uploaded surface whose CPU shadow was dropped is re-locked without DISCARD.
 			// Full-surface write locks of block-compressed DXT mips are always complete overwrites in D3D9 —
 			// skip GPU readback to eliminate Arizona RP streaming sync=rbSurf stalls!
-			const bool fullDxtOverwrite = fi.isBlockCompressed && !pRect && !(Flags & D3DLOCK_READONLY) && !m_gpuWritten;
+			const bool fullDxtOverwrite = fi.isBlockCompressed && coversFull && !(Flags & D3DLOCK_READONLY) && !m_gpuWritten;
 			const bool needGpuRestore = !hadCpuBuf && m_uploadedOnce && !(Flags & D3DLOCK_DISCARD) && !fullDxtOverwrite;
 			const bool needGpuReadback = (m_gpuWritten && !fullDiscard) || needGpuRestore;
 			if (m_dev && m_tex && needGpuReadback) {

@@ -2370,8 +2370,9 @@ HRESULT STDMETHODCALLTYPE D3D11Device9::UpdateSurface(IDirect3DSurface9 *pSrc, C
 	LONG rh = std::min(sr.bottom - sr.top, dstH - dy);
 	if (rw <= 0 || rh <= 0) return S_OK;
 	D3DLOCKED_RECT lr = {};
+	const bool fullDst = (dx == 0 && dy == 0 && rw == dstW && rh == dstH);
 	RECT dr = { dx, dy, dx + rw, dy + rh };
-	if (FAILED(d->LockRect(&lr, &dr, 0))) return D3DERR_INVALIDCALL;
+	if (FAILED(d->LockRect(&lr, fullDst ? nullptr : &dr, fullDst ? D3DLOCK_DISCARD : 0))) return D3DERR_INVALIDCALL;
 	FormatInfo fi = GetFormatInfo(s->Desc().Format, false, s->Desc().Width, s->Desc().Height);
 	UINT rowBytes = fi.isBlockCompressed ? ((((UINT)rw + 3u) / 4u) * fi.bytesPerPixel) : ((UINT)rw * fi.bytesPerPixel);
 	UINT rows = fi.isBlockCompressed ? (((UINT)rh + 3u) / 4u) : (UINT)rh;
@@ -4384,6 +4385,12 @@ void D3D11Device9::CaptureMainSceneCameraOnDraw(bool isRhw)
 		return;
 	if (!IsRigidSceneView(m_transforms[0]) || !IsSceneProjection(m_transforms[1]))
 		return;
+	const float bbAspect = (m_pp.BackBufferHeight > 0)
+	                     ? ((float)m_pp.BackBufferWidth / (float)m_pp.BackBufferHeight) : 1.0f;
+	const float projAspect = (fabsf(m_transforms[1]._11) > 1e-4f)
+	                       ? fabsf(m_transforms[1]._22 / m_transforms[1]._11) : 1.0f;
+	if (bbAspect > 1.15f && fabsf(projAspect - 1.0f) <= 0.05f)
+		return;
 	const bool changed = !m_hasSceneMats ||
 	                     memcmp(&m_sceneViewMat, &m_transforms[0], sizeof(D3DMATRIX)) != 0 ||
 	                     memcmp(&m_sceneProjMat, &m_transforms[1], sizeof(D3DMATRIX)) != 0;
@@ -4649,6 +4656,7 @@ PrePresentResult D3D11Device9::ExecuteFrameCallback(void *user, int slot, ID3D11
 		csmIn.sunDirWorld[0] = cam.sunDir[0]; csmIn.sunDirWorld[1] = cam.sunDir[1]; csmIn.sunDirWorld[2] = cam.sunDir[2];
 	}
 	memcpy(csmIn.viewMat, cam.viewMat, sizeof(csmIn.viewMat));
+	memcpy(csmIn.projMat, cam.projMat, sizeof(csmIn.projMat));
 	memcpy(csmIn.viewProj, cam.viewProj, sizeof(csmIn.viewProj));
 
 	self->m_execCam = &cam;
@@ -4927,6 +4935,7 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 		out.projA      = m_sceneProjMat._33;
 		out.projB      = m_sceneProjMat._43;
 		memcpy(out.viewMat, v, 64);
+		memcpy(out.projMat, p, 64);
 		out.camPos[0]  = -(v[0] * v[12] + v[1] * v[13] + v[2] * v[14]);
 		out.camPos[1]  = -(v[4] * v[12] + v[5] * v[13] + v[6] * v[14]);
 		out.camPos[2]  = -(v[8] * v[12] + v[9] * v[13] + v[10] * v[14]);
@@ -5844,6 +5853,8 @@ HRESULT D3D11Device9::ResetInternal(D3DPRESENT_PARAMETERS *pPP)
 	else              ApplyWindowed(windowedResChanged ? baseW : (m_fullscreenW ? m_fullscreenW : baseW),
 	                                windowedResChanged ? baseH : (m_fullscreenH ? m_fullscreenH : baseH),
 	                                wasBorderless || windowedResChanged || m_forceWinInverted);
+	m_deactivating = false;
+	m_isMinimized = (IsIconic(m_gameHwnd) != FALSE);
 
 	RECT cr = {};
 	UINT swapW = monW, swapH = monH;
@@ -6287,10 +6298,13 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 		}
 		if (MenuHandleWndProc(hwnd, msg, wp, lp))
 			return (msg == WM_SETCURSOR) ? TRUE : 0;
+		if (msg == WM_SYSKEYUP && wp == VK_RETURN) {
+			self->m_lastAltEnterTick = GetTickCount() | 1u;
+		}
 		if (msg == WM_SYSKEYDOWN && wp == VK_RETURN && !(lp & 0x40000000)) {
 			self->m_lastAltEnterTick = GetTickCount() | 1u;
+			s_swallowSysMenu = true;
 			if (!GetModuleHandleA("samp.dll")) {
-				s_swallowSysMenu = true;
 				// Drain render thread & commit pending uploads BEFORE any SetWindowLong/SetWindowPos:
 				// concurrent DXGI FLIP_DISCARD Present + Win32k style/size changes deadlock DWM!
 				ApiLockGuard apiLock(self);
@@ -6343,6 +6357,9 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 				}
 				return 0;
 			}
+			// SA-MP handles Alt+Enter on WM_SYSKEYUP (0x105); swallow WM_SYSKEYDOWN so DXGI/DefWindowProc
+			// can never hijack Alt+Enter into exclusive fullscreen or beep!
+			return 0;
 		}
 		if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT && !self->m_isMinimized && !self->m_deactivating &&
 		    (self->m_isForeground || GetForegroundWindow() == hwnd)) {

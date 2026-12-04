@@ -268,8 +268,6 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	if (SUCCEEDED(m_factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear))))
 		m_tearingSupported = (tear != FALSE);
 
-	m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
-
 	DXGI_SWAP_CHAIN_DESC1 scd = {};
 	scd.Width = m_swapW;
 	scd.Height = m_swapH;
@@ -286,6 +284,15 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 		Log("DXGI: CreateSwapChainForHwnd(FLIP_DISCARD) failed (0x%08lX)", hr);
 		Shutdown();
 		return false;
+	}
+	// MakeWindowAssociation MUST be called AFTER CreateSwapChainForHwnd on the swapchain's parent factory;
+	// calling it before CreateSwapChainForHwnd is ignored by DXGI, causing DXGI to hijack Alt+Enter into
+	// exclusive fullscreen on a FLIP_DISCARD|ALLOW_TEARING swapchain (black screen / frozen frame on SA-MP/Arizona!).
+	m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+	IDXGIFactory *scFactory = nullptr;
+	if (SUCCEEDED(m_swapChain->GetParent(__uuidof(IDXGIFactory), (void **)&scFactory)) && scFactory) {
+		scFactory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+		scFactory->Release();
 	}
 	m_swapFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 	m_noTearFrames = 2;
@@ -734,10 +741,17 @@ bool D3D11Presenter::ResizeSwapChain(UINT swapW, UINT swapH)
 
 	DrainAsync();
 	ReleaseBackBuffer();
+	BOOL isFs = FALSE;
+	if (SUCCEEDED(m_swapChain->GetFullscreenState(&isFs, nullptr)) && isFs) {
+		m_swapChain->SetFullscreenState(FALSE, nullptr);
+	}
 	UINT flags = m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
 	HRESULT hr = m_swapChain->ResizeBuffers(0, swapW, swapH, DXGI_FORMAT_UNKNOWN, flags);
 	if (FAILED(hr)) {
 		hr = m_swapChain->ResizeBuffers(4, swapW, swapH, m_swapFormat, flags);
+	}
+	if (FAILED(hr) && flags != 0) {
+		hr = m_swapChain->ResizeBuffers(0, swapW, swapH, DXGI_FORMAT_UNKNOWN, 0u);
 	}
 	if (FAILED(hr)) {
 		Log("DXGI: ResizeBuffers(%ux%u) failed (0x%08lX)", swapW, swapH, hr);
@@ -1309,7 +1323,7 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	if (hr == DXGI_STATUS_OCCLUDED && !g_cfg.vsync) {
 		Sleep(16);
 	}
-	if (hr == S_OK && m_lastSyncInterval != syncInterval) {
+	if (hr == S_OK && !suppressTear && m_lastSyncInterval != syncInterval) {
 		m_lastSyncInterval = syncInterval;
 		Log("DXGI: Present sync interval=%u tearing=%d", syncInterval, flags != 0 ? 1 : 0);
 	}

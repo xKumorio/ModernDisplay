@@ -193,23 +193,74 @@ static inline void MatMul4x4_DoubleToFloat(const float a[16], const float b[16],
 	}
 }
 
-// Recover and validate a 3D affine World matrix from custom VS c0..c3 = transpose(WVP) using inv(View * Proj).
-// Rejects non-WVP shaders (skyboxes, fullscreen post-effects, custom param layouts) via strict 4th-column & scale checks.
-static inline bool RecoverCustomVsWorldMatrix(const float vsConstF[256][4], const float invVP[16], float outWorld[16])
+static inline void MatMul4x4_Double(const double a[16], const double b[16], double out[16])
 {
-	float wvp[16];
+	for (int r = 0; r < 4; ++r) {
+		const double a0 = a[r * 4 + 0];
+		const double a1 = a[r * 4 + 1];
+		const double a2 = a[r * 4 + 2];
+		const double a3 = a[r * 4 + 3];
+		for (int c = 0; c < 4; ++c) {
+			out[r * 4 + c] = a0 * b[0 + c] + a1 * b[4 + c] + a2 * b[8 + c] + a3 * b[12 + c];
+		}
+	}
+}
+
+static inline bool InvertSeparatedVP(const float viewF[16], const float projF[16],
+                                     double outInvP[16], double outInvV[16])
+{
+	double vD[16], pD[16];
+	for (int k = 0; k < 16; ++k) {
+		if (!std::isfinite(viewF[k]) || !std::isfinite(projF[k])) return false;
+		vD[k] = (double)viewF[k];
+		pD[k] = (double)projF[k];
+	}
+	return Invert4x4DoubleCsm(pD, outInvP) && Invert4x4DoubleCsm(vD, outInvV);
+}
+
+// Recover and validate a 3D affine World matrix from custom VS c0..c3 = transpose(WVP) in camera-relative
+// double precision: WV = WVP * inv(P) -> validate affine view-space WV -> enforce exact WV.col3 = [0,0,0,1]
+// -> W = WV * inv(V). Eliminates both float32(V*P) catastrophic cancellation at large GTA:SA coordinates
+// (e.g. |camPos| > 2500m) and any nearZ/farZ clip-plane mismatch between scene projection and custom VS!
+static inline bool RecoverCustomVsWorldMatrix(const float vsConstF[256][4],
+                                              const double invP[16], const double invV[16],
+                                              float outWorld[16])
+{
+	double wvp[16];
 	for (int r = 0; r < 4; ++r) {
 		for (int c = 0; c < 4; ++c) {
 			const float v = vsConstF[c][r];
 			if (!std::isfinite(v)) return false;
-			wvp[r * 4 + c] = v;
+			wvp[r * 4 + c] = (double)v;
 		}
 	}
-	MatMul4x4_DoubleToFloat(wvp, invVP, outWorld);
+	double wv[16];
+	MatMul4x4_Double(wvp, invP, wv);
 	for (int i = 0; i < 16; ++i)
-		if (!std::isfinite(outWorld[i])) return false;
-	const float colErr = fabsf(outWorld[3]) + fabsf(outWorld[7]) + fabsf(outWorld[11]) + fabsf(outWorld[15] - 1.0f);
-	if (colErr > 0.08f) return false;
+		if (!std::isfinite(wv[i])) return false;
+	// For any 3D perspective WVP (even with a different nearZ/farZ clip range), WV.col0..2 are exact
+	// view-space basis + translation while WV[3,3] scales by the nearZ ratio (reject zero/negative/garbage).
+	if (wv[15] <= 0.05 || wv[15] >= 20.0) return false;
+	for (int r = 0; r < 3; ++r) {
+		const double len2 = wv[r * 4 + 0] * wv[r * 4 + 0] +
+		                    wv[r * 4 + 1] * wv[r * 4 + 1] +
+		                    wv[r * 4 + 2] * wv[r * 4 + 2];
+		if (len2 < 1e-6 || len2 > 4e6) return false;
+		const double len = sqrt(len2);
+		const double scaleRef = (len > 1.0) ? len : 1.0;
+		if (fabs(wv[r * 4 + 3]) > 0.08 * scaleRef) return false;
+	}
+	// Exact affine view-space 4th column BEFORE multiplying by inv(V), so tiny WV.col3 rounding or
+	// clip-plane differences are NEVER multiplied by |camPos| (~2500m)!
+	wv[3] = wv[7] = wv[11] = 0.0;
+	wv[15] = 1.0;
+
+	double wD[16];
+	MatMul4x4_Double(wv, invV, wD);
+	for (int i = 0; i < 16; ++i) {
+		if (!std::isfinite(wD[i])) return false;
+		outWorld[i] = (float)wD[i];
+	}
 	const float sx = outWorld[0] * outWorld[0] + outWorld[1] * outWorld[1] + outWorld[2] * outWorld[2];
 	const float sy = outWorld[4] * outWorld[4] + outWorld[5] * outWorld[5] + outWorld[6] * outWorld[6];
 	const float sz = outWorld[8] * outWorld[8] + outWorld[9] * outWorld[9] + outWorld[10] * outWorld[10];
@@ -2101,6 +2152,18 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, bool isRhw, uint32_t 
 	m_curFfpPsSlice = AllocCbSliceDedup(&cb, sizeof(cb));
 }
 
+void D3D11Executor::EnsureCachedInvVP()
+{
+	if (!m_dirtyInvVP) return;
+	m_dirtyInvVP = false;
+	m_hasCachedInvVP = InvertSeparatedVP(m_matView, m_matProj, m_cachedInvP, m_cachedInvV);
+	if (m_hasCachedInvVP) {
+		double invVpD[16];
+		MatMul4x4_Double(m_cachedInvP, m_cachedInvV, invVpD);
+		for (int k = 0; k < 16; ++k) m_cachedInvVP[k] = (float)invVpD[k];
+	}
+}
+
 void D3D11Executor::EnsureCustomVsCbSlices()
 {
 	const uint32_t maxConsts = m_vs ? m_vs->Compiled().maxConstF : 256u;
@@ -2128,17 +2191,7 @@ void D3D11Executor::EnsureCustomVsCbSlices()
 	}
 	if (m_dirtyVsMeta || !m_curVsMetaSlice.Valid()) {
 		m_dirtyVsMeta = false;
-		if (m_dirtyInvVP) {
-			m_dirtyInvVP = false;
-			float vpF[16];
-			MatMul4x4_DoubleToFloat(m_matView, m_matProj, vpF);
-			double vpD[16], invD[16];
-			for (int k = 0; k < 16; ++k) vpD[k] = (double)vpF[k];
-			m_hasCachedInvVP = Invert4x4DoubleCsm(vpD, invD);
-			if (m_hasCachedInvVP) {
-				for (int k = 0; k < 16; ++k) m_cachedInvVP[k] = (float)invD[k];
-			}
-		}
+		EnsureCachedInvVP();
 		VsMetaCBData cb = {};
 		cb.vsMeta[0] = (m_vdecl && m_vs) ? m_vdecl->ComputeUbyte4Mask(m_vs->Compiled().vsInputs) : 0u;
 		cb.vsMeta[1] = (m_vdecl && m_vs) ? m_vdecl->ComputeShortMask(m_vs->Compiled().vsInputs) : 0u;
@@ -4096,13 +4149,24 @@ void D3D11Executor::RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceCo
 		memcpy(outRes.csmLightVP[c], m, 64);
 	}
 
-	// Precompute T[c] = inv(sceneViewProj) * lightVP[c] for exact algebraic skinned-ped shadow reprojection
+	// Precompute T[c] = (inv(P) * inv(V)) * lightVP[c] in double precision for exact skinned-ped shadow reprojection
 	bool hasSkinTransform = false;
 	float skinT[3][16] = {};
 	if (!m_csmSkinConsts.empty()) {
-		double vpD[16], invVpD[16];
-		for (int k = 0; k < 16; ++k) vpD[k] = (double)cam.viewProj[k];
-		if (Invert4x4DoubleCsm(vpD, invVpD)) {
+		double invP[16], invV[16], invVpD[16];
+		bool okInv = false;
+		if (m_hasExecSceneInvVP) {
+			MatMul4x4_Double(m_execSceneInvP, m_execSceneInvV, invVpD);
+			okInv = true;
+		} else if (InvertSeparatedVP(cam.viewMat, cam.projMat, invP, invV)) {
+			MatMul4x4_Double(invP, invV, invVpD);
+			okInv = true;
+		} else {
+			double vpD[16];
+			for (int k = 0; k < 16; ++k) vpD[k] = (double)cam.viewProj[k];
+			okInv = Invert4x4DoubleCsm(vpD, invVpD);
+		}
+		if (okInv) {
 			hasSkinTransform = true;
 			for (int c = 0; c < numCasc; ++c) {
 				for (int r = 0; r < 4; ++r) {
@@ -5015,12 +5079,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	m_execFrontEnd = (csmCam != nullptr && csmCam->frontEnd);
 	m_hasExecSceneInvVP = false;
 	if (csmCam && csmCam->hasViewProj) {
-		double vpD[16], invD[16];
-		for (int k = 0; k < 16; ++k) vpD[k] = (double)csmCam->viewProj[k];
-		if (Invert4x4DoubleCsm(vpD, invD)) {
-			for (int k = 0; k < 16; ++k) m_execSceneInvVP[k] = (float)invD[k];
-			m_hasExecSceneInvVP = true;
-		}
+		m_hasExecSceneInvVP = InvertSeparatedVP(csmCam->viewMat, csmCam->projMat, m_execSceneInvP, m_execSceneInvV);
 	}
 
 	if (!isContinuation) {
@@ -5733,22 +5792,15 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				    m_rs[D3DRS_FILLMODE] == D3DFILL_SOLID &&
 				    (m_rs[D3DRS_COLORWRITEENABLE] & 0x07u) == 0x07u &&
 				    m_csmDraws.size() < kCsmDrawCbMax && pkt.streamCount >= 1 && pkt.vbs[0]) {
-					if (hasCustomVs4 && !m_hasExecSceneInvVP && m_dirtyInvVP) {
-						m_dirtyInvVP = false;
-						float vpF[16];
-						MatMul4x4_DoubleToFloat(m_matView, m_matProj, vpF);
-						double vpD[16], invD[16];
-						for (int k = 0; k < 16; ++k) vpD[k] = (double)vpF[k];
-						m_hasCachedInvVP = Invert4x4DoubleCsm(vpD, invD);
-						if (m_hasCachedInvVP) {
-							for (int k = 0; k < 16; ++k) m_cachedInvVP[k] = (float)invD[k];
-						}
+					if (hasCustomVs4 && !m_hasExecSceneInvVP) {
+						EnsureCachedInvVP();
 					}
 					const bool hasInvVP = m_hasExecSceneInvVP || m_hasCachedInvVP;
-					const float *invVP = m_hasExecSceneInvVP ? m_execSceneInvVP : m_cachedInvVP;
+					const double *invP = m_hasExecSceneInvVP ? m_execSceneInvP : m_cachedInvP;
+					const double *invV = m_hasExecSceneInvVP ? m_execSceneInvV : m_cachedInvV;
 					float recWorld[16];
 					if (isSkinnedDraw) {
-						const bool validSkinWorld = !hasInvVP || RecoverCustomVsWorldMatrix(m_vsConstF, invVP, recWorld);
+						const bool validSkinWorld = !hasInvVP || RecoverCustomVsWorldMatrix(m_vsConstF, invP, invV, recWorld);
 						const bool needInline = (m_vs->Compiled().usesRelativeConst && !m_vs->Compiled().inlineConsts.empty());
 						const UINT nConst = needInline ? 256u : m_vs->Compiled().maxConstF;
 						const UINT offF4 = (UINT)(m_csmSkinConsts.size() / 4u);
@@ -5788,7 +5840,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 							cd.skinShortMask  = m_vdecl ? m_vdecl->ComputeShortMask(m_vs->Compiled().vsInputs) : 0u;
 							m_csmDraws.push_back(cd);
 						}
-					} else if ((m_vs == nullptr || (isStaticCustomVs && hasInvVP && RecoverCustomVsWorldMatrix(m_vsConstF, invVP, recWorld))) &&
+					} else if ((m_vs == nullptr || (isStaticCustomVs && hasInvVP && RecoverCustomVsWorldMatrix(m_vsConstF, invP, invV, recWorld))) &&
 					           m_vdecl && !m_vdecl->IsRhw() && m_vdecl->IsSingleStream0() &&
 					           (m_csmWorlds.size() / 16u) + 1u <= kCsmMaxWorlds) {
 						ID3D11InputLayout *csmIl = isStaticCustomVs ? ResolveInputLayout(false, true) : pkt.il;

@@ -948,7 +948,7 @@ static void *__cdecl hkRwTextureSetName(void *rwTex, const char *name)
 
 static int __cdecl hkRwD3D9SetTexture(void *rwTex, uint32_t stage)
 {
-	if (rwTex && stage == 0u) TagRwTextureSafe(rwTex, nullptr);
+	if (g_cfg.trilogyEnabled && rwTex && stage == 0u) TagRwTextureSafe(rwTex, nullptr);
 	return g_origRwD3D9SetTexture ? g_origRwD3D9SetTexture(rwTex, stage) : 1;
 }
 
@@ -1049,8 +1049,18 @@ static uint8_t ReadEntityMatTagSafe(const void *entity)
 
 static void __cdecl hkRenderOneNonRoad(void *entity)
 {
+	if (!g_frameActive && !g_cfg.trilogyEnabled) {
+		g_origRenderOneNonRoad(entity);
+		return;
+	}
 	if (g_frameActive && !g_paused && ShouldCullEntitySafe(entity))
 		return;
+	if (!g_cfg.trilogyEnabled) {
+		++g_inRenderOneDepth;
+		g_origRenderOneNonRoad(entity);
+		--g_inRenderOneDepth;
+		return;
+	}
 	const uint8_t newTag = ReadEntityMatTagSafe(entity);
 	const uint8_t prevTag = d11::GetD11EntityMaterialTag();
 	d11::SetD11EntityMaterialTag(newTag);

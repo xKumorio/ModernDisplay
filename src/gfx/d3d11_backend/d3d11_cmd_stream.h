@@ -392,6 +392,7 @@ struct PaySetMaterialTag {
 
 struct CsmCameraInput {
 	float viewMat[16]    = {};
+	float projMat[16]    = {};
 	float viewProj[16]   = {};
 	float sunDirWorld[3] = {};
 	float skyTop[3]      = { 0.35f, 0.55f, 0.85f };
@@ -759,6 +760,7 @@ private:
 		uint32_t                  skinUbyte4Mask = 0;
 		uint32_t                  skinShortMask = 0;
 	};
+	void EnsureCachedInvVP();
 	bool EnsureCsmTargets(UINT res);
 	void ReleaseCsmTargets();
 	void RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *ctx1,
@@ -1027,11 +1029,14 @@ private:
 	bool m_dirtyCustomPsB = true;
 	bool m_dirtyVsMeta    = true;
 	bool m_dirtyPsMeta    = true;
-	bool m_dirtyInvVP     = true;
-	bool m_hasCachedInvVP = false;
-	float m_cachedInvVP[16] = {};
-	bool m_hasExecSceneInvVP = false;
-	float m_execSceneInvVP[16] = {};
+	bool   m_dirtyInvVP       = true;
+	bool   m_hasCachedInvVP   = false;
+	double m_cachedInvP[16]   = {};
+	double m_cachedInvV[16]   = {};
+	float  m_cachedInvVP[16]  = {};
+	bool   m_hasExecSceneInvVP = false;
+	double m_execSceneInvP[16] = {};
+	double m_execSceneInvV[16] = {};
 
 	CbSlice  m_curFfpFrameSlice;
 	CbSlice  m_curFfpDrawSlice;
