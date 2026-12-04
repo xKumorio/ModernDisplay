@@ -89,6 +89,23 @@ struct DisplayConfig {
 	float         ssgiStrength        = 0.85f; // 0.0..1.5 SSGI color bounce strength
 	bool          vehicleLights       = true;  // live CVehicle dual IES headlights, brake lights, sirens & weapon muzzle flashes
 
+	// [World] Optional authoritative GTA:SA world & camera overrides (ALL OFF by default — 0% conflict!)
+	bool          drawDistOverride    = false; // override CTimeCycle farClip + RwCamera far plane
+	float         drawDist            = 1200.0f; // 100..3600 m
+	bool          fogDistOverride     = false; // override CTimeCycle fogStart
+	float         fogDist             = 150.0f; // 0..3600 m
+	bool          lodDistOverride     = false; // override LOD distance multiplier
+	float         lodDistMult         = 1.50f; // 0.50..5.00x
+	bool          timeOverride        = false; // lock GTA clock (hours/minutes)
+	int           timeHour            = 12;    // 0..23
+	int           timeMinute          = 0;     // 0..59
+	bool          weatherOverride     = false; // lock GTA weather ID
+	int           weatherId           = 0;     // 0..45
+	bool          aspectOverride      = false; // override 3D camera aspect ratio (screen stretch)
+	float         aspectRatio         = 1.33f; // 0.75..2.50 (4:3 = 1.33, 5:4 = 1.25, 16:9 = 1.78)
+	bool          fovOverride         = false; // override base camera FOV (preserves sniper zoom)
+	float         fovValue            = 70.0f; // 50..115 deg
+
 	// Runtime-only live renderer debug toggles (/md debug ...)
 	bool          dbgOpaqueBatch      = true;
 	bool          dbgBucketSort       = false;

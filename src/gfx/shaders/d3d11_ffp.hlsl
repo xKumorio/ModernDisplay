@@ -684,13 +684,16 @@ FfpPixelOutput ps_ffp(VsToPs inp)
 	uint alphaFunc = psFlags.x & 0xFu;
 	if (alphaFunc != 0u) {
 		if (psFlags.x & (1u << 12u)) {
-			// Hardware MSAA Alpha-to-Coverage: sharpen alpha around alphaRef using bounded screen-space derivative
-			// so cutout fences, railings, palm leaves, and trees stay solid inside and anti-aliased on edges
-			// without lifting transparent fence gaps into dithered stipple dots.
+			// Hardware MSAA Alpha-to-Coverage for binary cutouts: clip strictly at aRef so transparent
+			// black-padded DXT borders are never expanded outward, ramp coverage over [aRef .. aRef + fw],
+			// and gently un-darken bilinear DXT black-padding bleed on edge texels.
 			float aRef = asfloat(psFlags.y);
-			float fw = clamp(fwidth(cur.a), 0.02f, 0.18f);
-			cur.a = saturate((cur.a - aRef) / fw + 0.5f);
-			clip(cur.a - 0.05f);
+			float rawA = cur.a;
+			clip(rawA - aRef);
+			float fw = clamp(fwidth(rawA), 0.04f, 0.22f);
+			cur.a = saturate((rawA - aRef) / fw + 0.25f);
+			if (rawA < 0.96f)
+				cur.rgb = min(cur.rgb / lerp(1.0f, max(rawA, 0.50f), 0.55f), 1.0f);
 		} else {
 			DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
 		}
@@ -734,9 +737,12 @@ FfpPixelOutput ps_ffp_1tex_fog_at(VsToPs inp)
 	if (alphaFunc != 0u) {
 		if (psFlags.x & (1u << 12u)) {
 			float aRef = asfloat(psFlags.y);
-			float fw = clamp(fwidth(cur.a), 0.02f, 0.18f);
-			cur.a = saturate((cur.a - aRef) / fw + 0.5f);
-			clip(cur.a - 0.05f);
+			float rawA = cur.a;
+			clip(rawA - aRef);
+			float fw = clamp(fwidth(rawA), 0.04f, 0.22f);
+			cur.a = saturate((rawA - aRef) / fw + 0.25f);
+			if (rawA < 0.96f)
+				cur.rgb = min(cur.rgb / lerp(1.0f, max(rawA, 0.50f), 0.55f), 1.0f);
 		} else {
 			DoAlphaTest(cur.a, alphaFunc, asfloat(psFlags.y));
 		}

@@ -67,7 +67,7 @@ ImFont                 *g_fontTitle = nullptr;
 ImFont                 *g_fontSmall = nullptr;
 float                   g_fontBuiltScale = 0.0f;
 float                   g_uiScale = 1.0f;
-int                     g_activeTab = 0; // 0 = Graphics, 1 = Display & FPS, 2 = Compare
+int                     g_activeTab = 0; // 0 = Graphics, 1 = Display & FPS, 2 = World, 3 = Compare
 DWORD                   g_savedNoticeUntil = 0;
 bool                    g_compareHoldingVanilla = false;
 bool                    g_compareSavedTrilogy = false;
@@ -525,13 +525,13 @@ static bool RowToggle(const char *id, const char *label, bool &value,
 
 static bool RowSliderFloat(const char *id, const char *label, float &value,
                            float minV, float maxV, const char *fmt,
-                           const char *desc, bool isGraphics = true)
+                           const char *desc, bool isGraphics = true, float customStep = 0.0f)
 {
 	const float rowH = Sc(38.0f);
 	const float availW = ImGui::GetContentRegionAvail().x;
 	ImVec2 pos = ImGui::GetCursorScreenPos();
 
-	const float valW = Sc(50.0f);
+	const float valW = Sc(64.0f);
 	const float trackW = Sc(168.0f);
 	const float trackX = pos.x + availW - valW - trackW - Sc(22.0f);
 	const float trackH = Sc(8.0f);
@@ -552,7 +552,7 @@ static bool RowSliderFloat(const char *id, const char *label, float &value,
 		if (t < 0.0f) t = 0.0f;
 		if (t > 1.0f) t = 1.0f;
 		float nv = minV + t * (maxV - minV);
-		float step = (maxV - minV <= 0.5f) ? 0.01f : 0.05f;
+		float step = (customStep > 0.0f) ? customStep : ((maxV - minV <= 0.5f) ? 0.01f : 0.05f);
 		nv = roundf(nv / step) * step;
 		if (nv < minV) nv = minV;
 		if (nv > maxV) nv = maxV;
@@ -598,6 +598,74 @@ static bool RowSliderFloat(const char *id, const char *label, float &value,
 		if (isGraphics) MarkGraphicsEdited();
 		else            MarkSettingEdited();
 	}
+	return changed;
+}
+
+static bool RowSliderInt(const char *id, const char *label, int &value,
+                         int minV, int maxV, const char *valText,
+                         const char *desc)
+{
+	const float rowH = Sc(38.0f);
+	const float availW = ImGui::GetContentRegionAvail().x;
+	ImVec2 pos = ImGui::GetCursorScreenPos();
+
+	ImVec2 vSz = ImGui::CalcTextSize(valText);
+	const float valW = (std::max)(Sc(64.0f), vSz.x + Sc(8.0f));
+	const float trackW = Sc(156.0f);
+	const float trackX = pos.x + availW - valW - trackW - Sc(22.0f);
+	const float trackH = Sc(8.0f);
+	const float trackY = pos.y + floorf((rowH - trackH) * 0.5f);
+
+	ImGui::PushID(id);
+	ImGui::InvisibleButton("##row", ImVec2(availW, rowH));
+	const bool hovered = ImGui::IsItemHovered();
+	const bool active  = ImGui::IsItemActive();
+	ImGui::PopID();
+
+	if (hovered || active) SetHoverInfo(label, desc);
+
+	bool changed = false;
+	if (active) {
+		float mx = ImGui::GetIO().MousePos.x;
+		float t = (mx - trackX) / trackW;
+		if (t < 0.0f) t = 0.0f;
+		if (t > 1.0f) t = 1.0f;
+		int nv = minV + (int)roundf(t * (float)(maxV - minV));
+		if (nv < minV) nv = minV;
+		if (nv > maxV) nv = maxV;
+		if (nv != value) {
+			value = nv;
+			changed = true;
+		}
+	}
+
+	const bool lit = hovered || active;
+	ImDrawList *dl = ImGui::GetWindowDrawList();
+	if (lit) {
+		dl->AddRectFilled(pos, ImVec2(pos.x + availW, pos.y + rowH), kColActiveFill);
+	}
+
+	ImU32 labelCol = lit ? kColActiveText : kColTextPrimary;
+	ImVec2 textSz = ImGui::CalcTextSize(label);
+	dl->AddText(ImVec2(pos.x + Sc(12.0f), pos.y + floorf((rowH - textSz.y) * 0.5f)), labelCol, label);
+
+	float frac = (maxV > minV) ? ((float)(value - minV) / (float)(maxV - minV)) : 0.0f;
+	if (frac < 0.0f) frac = 0.0f;
+	if (frac > 1.0f) frac = 1.0f;
+
+	dl->AddRectFilled(ImVec2(trackX, trackY), ImVec2(trackX + trackW, trackY + trackH),
+	                  lit ? kColBarTrackInv : kColBarTrack);
+	ImU32 fillCol = lit ? kColActiveText : kColTextPrimary;
+	if (frac > 0.001f) {
+		dl->AddRectFilled(ImVec2(trackX, trackY), ImVec2(trackX + floorf(trackW * frac + 0.5f), trackY + trackH), fillCol);
+	}
+	float tickX = trackX + floorf(trackW * frac);
+	dl->AddRectFilled(ImVec2(tickX - 1.0f, trackY - Sc(3.0f)), ImVec2(tickX + 1.0f, trackY + trackH + Sc(3.0f)), fillCol);
+
+	dl->AddText(ImVec2(pos.x + availW - vSz.x - Sc(12.0f), pos.y + floorf((rowH - vSz.y) * 0.5f)),
+	            lit ? kColActiveText : kColTextSecondary, valText);
+
+	if (changed) MarkSettingEdited();
 	return changed;
 }
 
@@ -1094,6 +1162,195 @@ static bool FlatActionButton(const char *id, const char *label, float w, float h
 	return clicked;
 }
 
+static const char *WeatherShortName(int id)
+{
+	switch (id) {
+	case 0:  return Tr("Ясно LS", "ExtraSunny LA");
+	case 1:  return Tr("Солнечно LS", "Sunny LA");
+	case 2:  return Tr("Смог LS", "Smog LA");
+	case 3:  return Tr("Солн. смог", "Sunny Smog");
+	case 4:  return Tr("Облачно LS", "Cloudy LA");
+	case 5:  return Tr("Солнечно SF", "Sunny SF");
+	case 6:  return Tr("Ясно SF", "ExtraSunny SF");
+	case 7:  return Tr("Облачно SF", "Cloudy SF");
+	case 8:  return Tr("Дождь SF", "Rainy SF");
+	case 9:  return Tr("Туман SF", "Foggy SF");
+	case 10: return Tr("Солнечно LV", "Sunny Vegas");
+	case 11: return Tr("Ясно LV", "ExtraSunny LV");
+	case 12: return Tr("Облачно LV", "Cloudy LV");
+	case 13: return Tr("Ясно село", "ExtraSunny Ctry");
+	case 14: return Tr("Солн. село", "Sunny Ctry");
+	case 15: return Tr("Обл. село", "Cloudy Ctry");
+	case 16: return Tr("Гроза", "Storm");
+	case 17: return Tr("Жара пуст.", "Hot Desert");
+	case 18: return Tr("Солн. пуст.", "Sunny Desert");
+	case 19: return Tr("Песч. буря", "Sandstorm");
+	case 20: return Tr("Под водой", "Underwater");
+	case 21: return Tr("Фиолет.", "ExtraCol 1");
+	case 22: return Tr("Оранж.", "ExtraCol 2");
+	default: return Tr("Кастом", "Custom");
+	}
+}
+
+static void DrawWorldTab()
+{
+	DrawSectionHeader(Tr("ПРОРИСОВКА И ТУМАН", "DRAW DISTANCE & FOG"), true);
+
+	RowToggle("w_dd_on",
+		Tr("Своя дальность прорисовки", "Custom Draw Distance"),
+		g_cfg.drawDistOverride,
+		Tr("Переопределяет дальность прорисовки GTA:SA (farClip) с высшим приоритетом. Выкл по умолчанию — не конфликтует с другими скриптами.",
+		   "Overrides GTA:SA farClip draw distance with top priority. Off by default — zero conflict with other mods."),
+		false);
+	if (g_cfg.drawDistOverride) {
+		RowSliderFloat("w_dd_val",
+			Tr("Дистанция прорисовки", "Draw Distance"),
+			g_cfg.drawDist, 100.0f, 3600.0f, "%.0f m",
+			Tr("Дальность видимости мира в метрах (100..3600 м). Меньше — выше FPS, больше — видна вся карта.",
+			   "World far clip plane in meters (100..3600 m). Lower boosts FPS; higher reveals the entire map."),
+			false, 25.0f);
+	}
+
+	RowToggle("w_fog_on",
+		Tr("Своя дальность тумана", "Custom Fog Distance"),
+		g_cfg.fogDistOverride,
+		Tr("Управляет дистанцией начала тумана (fogStart) в ванильной игре и Trilogy. Выкл по умолчанию.",
+		   "Overrides fog start distance (fogStart) in both vanilla and Trilogy modes. Off by default."),
+		false);
+	if (g_cfg.fogDistOverride) {
+		RowSliderFloat("w_fog_val",
+			Tr("Начало тумана", "Fog Start"),
+			g_cfg.fogDist, 0.0f, 3600.0f, "%.0f m",
+			Tr("Дистанция начала тумана: 0–150 м — густой туман, 300–800 м — дымка, 3600 м — полностью убрать туман.",
+			   "Fog start distance: 0–150 m = dense fog, 300–800 m = light haze, 3600 m = disable fog completely."),
+			false, 10.0f);
+	}
+
+	RowToggle("w_lod_on",
+		Tr("Свой множитель LOD", "Custom LOD Distance"),
+		g_cfg.lodDistOverride,
+		Tr("Масштабирует дистанцию переключения моделей на низкополигональные LOD. Выкл по умолчанию.",
+		   "Scales building and object LOD switch distance. Off by default."),
+		false);
+	if (g_cfg.lodDistOverride) {
+		RowSliderFloat("w_lod_val",
+			Tr("Множитель LOD", "LOD Multiplier"),
+			g_cfg.lodDistMult, 0.50f, 5.00f, "%.2fx",
+			Tr("0.50x — быстрее переходит на LOD (+FPS), 2.00x–5.00x — здания остаются детальными вдалеке.",
+			   "0.50x switches to LODs earlier (+FPS); 2.00x–5.00x keeps high-detail models farther out."),
+			false, 0.10f);
+	}
+
+	DrawSectionHeader(Tr("ВРЕМЯ И ПОГОДА", "TIME & WEATHER"));
+
+	RowToggle("w_time_on",
+		Tr("Зафиксировать время", "Lock Time of Day"),
+		g_cfg.timeOverride,
+		Tr("Фиксирует внутриигровое время поверх сервера SA-MP и других скриптов. При выключении время снова управляется сервером.",
+		   "Locks in-game clock with priority over SA-MP server and other scripts. When off, server time resumes."),
+		false);
+	if (g_cfg.timeOverride) {
+		char hBuf[24], mBuf[24];
+		snprintf(hBuf, sizeof(hBuf), "%02d:%02d", g_cfg.timeHour, g_cfg.timeMinute);
+		RowSliderInt("w_time_h",
+			Tr("Часы", "Hour"),
+			g_cfg.timeHour, 0, 23, hBuf,
+			Tr("Выбор часа суток (00..23).", "Select hour of day (00..23)."));
+		snprintf(mBuf, sizeof(mBuf), "%02d %s", g_cfg.timeMinute, Tr("мин", "min"));
+		RowSliderInt("w_time_m",
+			Tr("Минуты", "Minute"),
+			g_cfg.timeMinute, 0, 59, mBuf,
+			Tr("Точная настройка минут (00..59).", "Fine-tune minutes (00..59)."));
+	}
+
+	RowToggle("w_weather_on",
+		Tr("Зафиксировать погоду", "Lock Weather"),
+		g_cfg.weatherOverride,
+		Tr("Фиксирует ID погоды поверх сервера SA-MP и других скриптов. При выключении погода освобождается без перезахода.",
+		   "Locks weather ID with priority over SA-MP server and other scripts. Releases cleanly when turned off."),
+		false);
+	if (g_cfg.weatherOverride) {
+		char wBuf[48];
+		snprintf(wBuf, sizeof(wBuf), "#%d %s", g_cfg.weatherId, WeatherShortName(g_cfg.weatherId));
+		RowSliderInt("w_weather_id",
+			Tr("Погода (ID)", "Weather ID"),
+			g_cfg.weatherId, 0, 45, wBuf,
+			Tr("0..22 — стандартные погоды GTA:SA, 23..45 — кастомные SA-MP погоды.",
+			   "0..22 are standard GTA:SA weathers, 23..45 are custom SA-MP weather IDs."));
+	}
+
+	DrawSectionHeader(Tr("КАМЕРА И РАСТЯГ ЭКРАНА", "CAMERA & SCREEN STRETCH"));
+
+	RowToggle("w_asp_on",
+		Tr("Растяг экрана (Aspect Ratio)", "Screen Stretch (Aspect Ratio)"),
+		g_cfg.aspectOverride,
+		Tr("Меняет соотношение сторон 3D-камеры (как 4:3 / 5:4 растяг) без конфликтов с WidescreenFix и AspectRatioFixes. Выкл по умолчанию.",
+		   "Overrides 3D camera aspect ratio (4:3 / 5:4 stretch) without conflicting with WidescreenFix or AspectRatioFixes. Off by default."),
+		false);
+	if (g_cfg.aspectOverride) {
+		static const int aspVals[] = { 133, 125, 160, 178, 239, 0 };
+		const char *aspLbls[] = { "4:3", "5:4", "16:10", "16:9", "21:9", Tr("Свой", "Custom") };
+		int curPreset = 0;
+		const int arCent = (int)roundf(g_cfg.aspectRatio * 100.0f);
+		if (arCent == 133)      curPreset = 133;
+		else if (arCent == 125) curPreset = 125;
+		else if (arCent == 160) curPreset = 160;
+		else if (arCent == 178) curPreset = 178;
+		else if (arCent == 239) curPreset = 239;
+		if (RowCycleInt("w_asp_pre",
+			Tr("Пресет растяга", "Stretch Preset"),
+			curPreset, aspVals, aspLbls, 6,
+			Tr("Быстрый выбор популярных пропорций: 4:3, 5:4, 16:10, 16:9 или 21:9.",
+			   "Quick presets for common aspect ratios: 4:3, 5:4, 16:10, 16:9 or 21:9."),
+			false) && curPreset > 0) {
+			g_cfg.aspectRatio = (float)curPreset * 0.01f;
+		}
+		RowSliderFloat("w_asp_val",
+			Tr("Пропорции (точнее)", "Aspect Ratio"),
+			g_cfg.aspectRatio, 0.75f, 2.50f, "%.2f",
+			Tr("Точное значение растяга (меньше значение — шире модельки, 1.33 = 4:3, 1.25 = 5:4, 1.78 = 16:9).",
+			   "Exact aspect value (lower = wider stretched models; 1.33 = 4:3, 1.25 = 5:4, 1.78 = 16:9)."),
+			false, 0.01f);
+	}
+
+	RowToggle("w_fov_on",
+		Tr("Свой угол обзора (FOV)", "Custom Field of View (FOV)"),
+		g_cfg.fovOverride,
+		Tr("Изменяет базовый угол обзора камеры (сохраняет динамику скорости в авто и не ломает прицел снайперки). Выкл по умолчанию.",
+		   "Overrides base camera FOV while preserving driving speed zoom and sniper rifle scoping. Off by default."),
+		false);
+	if (g_cfg.fovOverride) {
+		RowSliderFloat("w_fov_val",
+			Tr("Угол обзора", "Field of View"),
+			g_cfg.fovValue, 50.0f, 115.0f, "%.0f deg",
+			Tr("Базовый угол обзора в градусах (70 — стандарт GTA:SA, 80–95 — шире обзор).",
+			   "Base camera FOV in degrees (70 = vanilla GTA:SA, 80–95 = wider view)."),
+			false, 1.0f);
+	}
+
+	ImGui::Dummy(ImVec2(0.0f, Sc(12.0f)));
+	const float availW = ImGui::GetContentRegionAvail().x;
+	const float btnXPad = Sc(12.0f);
+	const float btnW = availW - btnXPad * 2.0f;
+	ImGui::SetCursorPosX(ImGui::GetCursorPosX() + btnXPad);
+	if (FlatActionButton("rst_world", Tr("Отключить все переопределения мира", "Disable All World Overrides"), btnW, Sc(36.0f))) {
+		g_cfg.drawDistOverride = false;
+		g_cfg.fogDistOverride  = false;
+		g_cfg.lodDistOverride  = false;
+		g_cfg.timeOverride     = false;
+		g_cfg.weatherOverride  = false;
+		g_cfg.aspectOverride   = false;
+		g_cfg.fovOverride      = false;
+		MarkSettingEdited();
+	}
+	if (ImGui::IsItemHovered()) {
+		SetHoverInfo(
+			Tr("Сброс мира и камеры", "Reset World & Camera"),
+			Tr("Выключает прорисовку, туман, время, погоду, растяг и FOV — игра полностью возвращается к стандартному состоянию.",
+			   "Turns off draw distance, fog, time, weather, stretch and FOV overrides cleanly."));
+	}
+}
+
 static void DrawCompareTab()
 {
 	DrawSectionHeader(Tr("СРАВНЕНИЕ ДО / ПОСЛЕ", "BEFORE / AFTER COMPARISON"), true);
@@ -1176,7 +1433,7 @@ static void DrawSettingsPanel(UINT swapW, UINT swapH, float fps, float frameTime
 	g_hoverDesc  = nullptr;
 
 	// If user released mouse outside Compare tab, restore trilogy state safely
-	if (g_compareHoldingVanilla && (g_activeTab != 2 || !ImGui::IsMouseDown(ImGuiMouseButton_Left))) {
+	if (g_compareHoldingVanilla && (g_activeTab != 3 || !ImGui::IsMouseDown(ImGuiMouseButton_Left))) {
 		g_compareHoldingVanilla = false;
 		g_cfg.trilogyEnabled = g_compareSavedTrilogy;
 		ConfigNotifyChanged();
@@ -1322,16 +1579,17 @@ static void DrawSettingsPanel(UINT swapW, UINT swapH, float fps, float frameTime
 	const float tabY = segY + segH + Sc(10.0f);
 	const float tabH = Sc(38.0f);
 	{
-		const char *tabNames[3] = {
+		const char *tabNames[4] = {
 			Tr("ГРАФИКА", "GRAPHICS"),
 			Tr("ЭКРАН И FPS", "DISPLAY & FPS"),
+			Tr("МИР", "WORLD"),
 			Tr("СРАВНЕНИЕ", "COMPARE")
 		};
 		float curX = winPos.x + padX;
 		if (g_fontSmall) ImGui::PushFont(g_fontSmall);
-		for (int i = 0; i < 3; ++i) {
+		for (int i = 0; i < 4; ++i) {
 			ImVec2 tSz = ImGui::CalcTextSize(tabNames[i]);
-			float tw = tSz.x + Sc(24.0f);
+			float tw = tSz.x + Sc(20.0f);
 			ImGui::SetCursorScreenPos(ImVec2(curX, winPos.y + tabY));
 			ImGui::PushID(200 + i);
 			bool clicked = ImGui::InvisibleButton("##tab", ImVec2(tw, tabH));
@@ -1340,14 +1598,14 @@ static void DrawSettingsPanel(UINT swapW, UINT swapH, float fps, float frameTime
 
 			bool active = (g_activeTab == i);
 			ImU32 tCol = active ? kColTextPrimary : (hovered ? kColTextPrimary : kColTextSecondary);
-			dl->AddText(ImVec2(curX + Sc(12.0f), winPos.y + tabY + floorf((tabH - tSz.y) * 0.5f)), tCol, tabNames[i]);
+			dl->AddText(ImVec2(curX + Sc(10.0f), winPos.y + tabY + floorf((tabH - tSz.y) * 0.5f)), tCol, tabNames[i]);
 			if (active) {
 				dl->AddRectFilled(ImVec2(curX, winPos.y + tabY + tabH - 2.0f),
 				                  ImVec2(curX + tw, winPos.y + tabY + tabH),
 				                  kColTextPrimary);
 			}
 			if (clicked) g_activeTab = i;
-			curX += tw + Sc(6.0f);
+			curX += tw + Sc(4.0f);
 		}
 		if (g_fontSmall) ImGui::PopFont();
 		dl->AddLine(ImVec2(winPos.x, winPos.y + tabY + tabH),
@@ -1364,6 +1622,7 @@ static void DrawSettingsPanel(UINT swapW, UINT swapH, float fps, float frameTime
 	ImGui::BeginChild("##SettingsScroll", ImVec2(panelW - Sc(20.0f), contentH), false, ImGuiWindowFlags_None);
 	if (g_activeTab == 0)      DrawGraphicsTab();
 	else if (g_activeTab == 1) DrawDisplayTab();
+	else if (g_activeTab == 2) DrawWorldTab();
 	else                       DrawCompareTab();
 	ImGui::Dummy(ImVec2(0.0f, Sc(12.0f)));
 	ImGui::EndChild();

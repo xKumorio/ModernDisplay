@@ -69,12 +69,17 @@ float4 ps_envcube_sky(SkyVsOut inp) : SV_TARGET0
 // ----------------------------------------------------------------------------
 // Pass B: World Geometry Replay into Active Cubemap Face (instanced via g_csmWorlds)
 // ----------------------------------------------------------------------------
+// Must match the FULL FfpVsIn signature (v0..v7) so SV_InstanceID lands on v8,
+// never colliding with v5 (TEXCOORD1) in FFP InputLayouts on strict/AMD D3D11 drivers!
 struct EnvVsIn {
 	float4 pos      : POSITION0;
 	float3 normal   : NORMAL0;
 	float4 diffuse  : COLOR0;
 	float4 specular : COLOR1;
 	float4 tex0     : TEXCOORD0;
+	float4 tex1     : TEXCOORD1;
+	float4 tex2     : TEXCOORD2;
+	float4 tex3     : TEXCOORD3;
 };
 
 struct EnvPsIn {

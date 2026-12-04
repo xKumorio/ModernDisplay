@@ -889,7 +889,7 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	[branch]
 	if (fogColor.w > 0.001f && camPosW.w < 0.5f && camPosW.z <= 950.0f && underW < 0.99f) {
 		float farZ = max(depthTime.y, 120.0f);
-		float dFog = max(distW - max(fogParams.z, 22.0f), 0.0f);
+		float dFog = max(distW - max(fogParams.z, 0.0f), 0.0f);
 
 		// A) Physically-based mid-range aerial perspective (smooth exponential height-integrated haze)
 		float aerialFog = 0.0f;
@@ -909,8 +909,8 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		}
 
 		// B) Seamless Far-Clip Horizon Dissolve along viewZ (exact hardware clip-plane axis)
-		float farStart = farZ * 0.56f;
-		float farEnd   = farZ * 0.985f;
+		float farStart = max(farZ * 0.56f, fogParams.z);
+		float farEnd   = max(farZ * 0.985f, farStart + 40.0f);
 		float farT     = saturate((viewZ - farStart) / max(farEnd - farStart, 1.0f));
 		float farDissolve = farT * farT * farT * (farT * (farT * 6.0f - 15.0f) + 10.0f);
 		farDissolve *= saturate(fogColor.w * 2.5f);

@@ -1072,12 +1072,11 @@ bool D3D11Executor::ShouldUseA2c() const
 	if (m_rs[D3DRS_ALPHATESTENABLE] == 0) return false;
 	if (m_rs[D3DRS_ZWRITEENABLE] == 0) return false;
 	if (m_vdecl && m_vdecl->IsRhw()) return false;
-	// Exclude additive glows/flares, coplanar depth-biased wall decals, translucent material-alpha glass
-	// (GTA:SA car windshields/windows set ALPHABLEND=1 + ALPHATEST=1 + aRef=100 + Material.Diffuse.a=0.50!),
-	// vehicles/building glass, and envmap/specular draws; INCLUDE GTA:SA cutout trees, palms, bushes & fences!
-	const bool blendEn = (m_rs[D3DRS_ALPHABLENDENABLE] != 0);
-	if (blendEn && m_rs[D3DRS_DESTBLEND] == D3DBLEND_ONE) return false;
-	if (blendEn && m_mat.Diffuse.a < 0.99f) return false;
+	// Only use hardware A2C for true non-blended binary alpha-test cutouts (ALPHABLENDENABLE=0):
+	// GTA:SA palm trees, bushes, grass, and tree-top sprites set ALPHABLENDENABLE=1 with soft alpha
+	// gradients over pure-black (0,0,0) DXT padding; disabling alpha blending for A2C turns their
+	// transparent margins into thick solid black outlines (especially at 2x MSAA).
+	if (m_rs[D3DRS_ALPHABLENDENABLE] != 0) return false;
 	if ((m_matTag & 3u) == 1u) return false;
 	if (m_rs[D3DRS_SPECULARENABLE] != 0 || m_tss[1][D3DTSS_COLOROP] > D3DTOP_DISABLE) return false;
 	if (m_rs[D3DRS_DEPTHBIAS] != 0 || m_rs[D3DRS_SLOPESCALEDEPTHBIAS] != 0) return false;
@@ -1874,8 +1873,18 @@ void D3D11Executor::EnsureFfpFrameCbSlice()
 		cb.globalAmbient[3] = 0.0f;
 	}
 
-	const float fStart = DwordToFloat(m_rs[D3DRS_FOGSTART]);
-	const float fEnd   = DwordToFloat(m_rs[D3DRS_FOGEND]);
+	float fStart = DwordToFloat(m_rs[D3DRS_FOGSTART]);
+	float fEnd   = DwordToFloat(m_rs[D3DRS_FOGEND]);
+	if (g_cfg.fogDistOverride && !m_sawSnapshot && !m_execFrontEnd && (!m_execCsmCam || !m_execCsmCam->inInterior)) {
+		const float fd = (g_cfg.fogDist < 0.0f) ? 0.0f : (g_cfg.fogDist > 3600.0f ? 3600.0f : g_cfg.fogDist);
+		if (fd >= 3500.0f) {
+			fStart = 1e6f; fEnd = 2e6f;
+		} else {
+			fStart = fd;
+			const float targetEnd = fd + (fd * 2.2f + 120.0f);
+			if (fEnd <= fd + 10.0f || fEnd > targetEnd) fEnd = targetEnd;
+		}
+	}
 	const float fDens  = DwordToFloat(m_rs[D3DRS_FOGDENSITY]);
 	cb.fogParams[0] = fStart;
 	cb.fogParams[1] = fEnd;
@@ -2123,7 +2132,7 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, bool isRhw, uint32_t 
 	const bool suppressVanillaFog =
 		isRhw ||
 		(g_cfg.trilogyEnabled && !m_sawSnapshot && !m_execFrontEnd &&
-		 m_execCsmCam && !m_execCsmCam->inInterior && (g_cfg.fogIntensity > 0.01f));
+		 m_execCsmCam && !m_execCsmCam->inInterior && (g_cfg.fogIntensity > 0.01f || g_cfg.fogDistOverride));
 	if (m_rs[D3DRS_FOGENABLE] && !suppressVanillaFog) {
 		f |= (1u << 9);
 		const DWORD tblFog = m_rs[D3DRS_FOGTABLEMODE] & 3u;
@@ -2140,6 +2149,16 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, bool isRhw, uint32_t 
 
 	float fStart = DwordToFloat(m_rs[D3DRS_FOGSTART]);
 	float fEnd   = DwordToFloat(m_rs[D3DRS_FOGEND]);
+	if (g_cfg.fogDistOverride && !isRhw && !m_sawSnapshot && !m_execFrontEnd && (!m_execCsmCam || !m_execCsmCam->inInterior)) {
+		const float fd = (g_cfg.fogDist < 0.0f) ? 0.0f : (g_cfg.fogDist > 3600.0f ? 3600.0f : g_cfg.fogDist);
+		if (fd >= 3500.0f) {
+			fStart = 1e6f; fEnd = 2e6f;
+		} else {
+			fStart = fd;
+			const float targetEnd = fd + (fd * 2.2f + 120.0f);
+			if (fEnd <= fd + 10.0f || fEnd > targetEnd) fEnd = targetEnd;
+		}
+	}
 	cb.psFogParams[0] = fStart;
 	cb.psFogParams[1] = fEnd;
 	cb.psFogParams[2] = DwordToFloat(m_rs[D3DRS_FOGDENSITY]);
@@ -2200,6 +2219,16 @@ void D3D11Executor::EnsureCustomVsCbSlices()
 		cb.vsMeta[3] = (!m_sawSnapshot && m_hasCachedInvVP) ? 1u : 0u;
 		float fStart = DwordToFloat(m_rs[D3DRS_FOGSTART]);
 		float fEnd   = DwordToFloat(m_rs[D3DRS_FOGEND]);
+		if (g_cfg.fogDistOverride && !m_sawSnapshot && !m_execFrontEnd && (!m_execCsmCam || !m_execCsmCam->inInterior)) {
+			const float fd = (g_cfg.fogDist < 0.0f) ? 0.0f : (g_cfg.fogDist > 3600.0f ? 3600.0f : g_cfg.fogDist);
+			if (fd >= 3500.0f) {
+				fStart = 1e6f; fEnd = 2e6f;
+			} else {
+				fStart = fd;
+				const float targetEnd = fd + (fd * 2.2f + 120.0f);
+				if (fEnd <= fd + 10.0f || fEnd > targetEnd) fEnd = targetEnd;
+			}
+		}
 		cb.vsFogParams[0] = fStart;
 		cb.vsFogParams[1] = fEnd;
 		cb.vsFogParams[2] = DwordToFloat(m_rs[D3DRS_FOGDENSITY]);
@@ -4242,8 +4271,25 @@ void D3D11Executor::RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceCo
 	UINT dummyStride = 16, dummyOff = 0;
 	ctx->IASetVertexBuffers(15, 1, &m_dummyVB, &dummyStride, &dummyOff);
 	ctx->VSSetShaderResources(0, 1, &m_csmWorldSrv);
+	// Explicitly clear VS/PS/GS before the cascade loop so local curVS/curPS==nullptr caches always
+	// match GPU state (when MSAA is OFF, ResolveMsaaTargets does not run and GTA:SA's last alpha-tested
+	// FFP PS stayed bound, discarding all non-cutout/ped shadows against unbound null SRVs!).
+	ctx->VSSetShader(nullptr, nullptr, 0);
+	ctx->PSSetShader(nullptr, nullptr, 0);
+	ctx->GSSetShader(nullptr, nullptr, 0);
 
 	float skinScratch[256 * 4];
+
+	ID3D11VertexShader       *curVS   = nullptr;
+	ID3D11PixelShader        *curPS   = nullptr;
+	ID3D11InputLayout        *curIL   = nullptr;
+	ID3D11Buffer             *curVB   = nullptr;
+	UINT                      curStr  = 0, curOff = 0xFFFFFFFFu;
+	ID3D11Buffer             *curIB   = nullptr;
+	DXGI_FORMAT               curIbF  = DXGI_FORMAT_UNKNOWN;
+	D3D11_PRIMITIVE_TOPOLOGY  curTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	ID3D11ShaderResourceView *curSrv  = nullptr;
+	ID3D11SamplerState       *curSmp  = nullptr;
 
 	for (int c = 0; c < numCasc; ++c) {
 		ctx->ClearDepthStencilView(m_csmDsv[c], D3D11_CLEAR_DEPTH, 1.0f, 0);
@@ -4255,18 +4301,7 @@ void D3D11Executor::RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceCo
 			ctx->Unmap(m_csmFrameCB, 0);
 		}
 		ctx->VSSetConstantBuffers(0, 1, &m_csmFrameCB);
-
-		ID3D11VertexShader       *curVS   = nullptr;
-		ID3D11PixelShader        *curPS   = nullptr;
-		ID3D11InputLayout        *curIL   = nullptr;
-		ID3D11Buffer             *curVB   = nullptr;
-		UINT                      curStr  = 0, curOff = 0xFFFFFFFFu;
-		ID3D11Buffer             *curIB   = nullptr;
-		DXGI_FORMAT               curIbF  = DXGI_FORMAT_UNKNOWN;
-		D3D11_PRIMITIVE_TOPOLOGY  curTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-		ID3D11ShaderResourceView *curSrv  = nullptr;
-		ID3D11SamplerState       *curSmp  = nullptr;
-		bool                      curVsIsSkin = false;
+		bool curVsIsSkin = false;
 
 		for (UINT di = 0; di < drawCount; ++di) {
 			const CsmDrawItem &d = m_csmDraws[di];
@@ -4344,8 +4379,8 @@ void D3D11Executor::RenderCsmShadowMaps(ID3D11DeviceContext *ctx, ID3D11DeviceCo
 			}
 			if (curTopo != d.topo) { ctx->IASetPrimitiveTopology(d.topo); curTopo = d.topo; }
 
-			if (!d.isSkinned && d.instCount > 1u)
-				ctx->DrawIndexedInstanced(d.indexCount, d.instCount, d.startIndex, d.baseVertex, 0);
+			if (!d.isSkinned)
+				ctx->DrawIndexedInstanced(d.indexCount, d.instCount > 0u ? d.instCount : 1u, d.startIndex, d.baseVertex, 0);
 			else
 				ctx->DrawIndexed(d.indexCount, d.startIndex, d.baseVertex);
 		}
@@ -4929,10 +4964,7 @@ void D3D11Executor::RenderEnvCubemapFace(ID3D11DeviceContext *ctx, ID3D11DeviceC
 				curIB = d.ib; curIbF = d.ibFmt;
 			}
 			if (curTopo != d.topo) { ctx->IASetPrimitiveTopology(d.topo); curTopo = d.topo; }
-			if (d.instCount > 1u)
-				ctx->DrawIndexedInstanced(d.indexCount, d.instCount, d.startIndex, d.baseVertex, 0);
-			else
-				ctx->DrawIndexed(d.indexCount, d.startIndex, d.baseVertex);
+			ctx->DrawIndexedInstanced(d.indexCount, d.instCount > 0u ? d.instCount : 1u, d.startIndex, d.baseVertex, 0);
 		}
 	}
 
@@ -5771,24 +5803,30 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				m_drawStates.push_back(pkt);
 				m_ops.push_back(op);
 
-				// Record skinned peds / static custom-VS world meshes / non-batched opaque 3D draws + alpha-tested cutout foliage into CSM!
+				// Record skinned peds / static custom-VS world meshes / non-batched opaque 3D draws + alpha-blended/cutout world objects into CSM!
 				// Always include truly skinned meshes (usesRelativeConst) even if custom HD ped skins enable ALPHABLEND without ALPHATEST.
+				// Note: GTA:SA DefinedState() sets ALPHAREF=2 and CVisibilityPlugins::RenderFadingEntities sets ALPHAREF=0 (and mods like
+				// vsettings/DualPass keep ALPHAREF=0..2), while CCustomBuildingDNPipeline enables ALPHABLEND on any mesh with vertexAlpha
+				// or texture alpha (lamp posts, palm trees, trees, fences, sign boards). Never require ALPHAREF >= 16 here — ps_csm_cutout
+				// and envcube clip at >= 0.25 so transparent edges/decals discard cleanly while solid trunks/poles/foliage cast crisp shadows!
 				const bool hasCustomVs4 = (m_vs != nullptr && m_vs->Compiled().vs &&
 				                           m_vs->Compiled().maxConstF >= 4u &&
 				                           m_rs[D3DRS_DESTBLEND] != D3DBLEND_ONE);
 				const bool isSkinnedDraw = hasCustomVs4 && m_vs->Compiled().usesRelativeConst;
 				const bool isStaticCustomVs = hasCustomVs4 && !m_vs->Compiled().usesRelativeConst;
-				const bool isCutoutFoliage = (m_rs[D3DRS_ALPHABLENDENABLE] != 0 &&
-				                              m_rs[D3DRS_ALPHATESTENABLE] != 0 &&
-				                              m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS &&
-				                              m_rs[D3DRS_DESTBLEND] != D3DBLEND_ONE &&
-				                              m_mat.Diffuse.a >= 0.99f &&
-				                              (m_matTag & 3u) != 1u);
+				const bool usesMatAlpha = (m_rs[D3DRS_LIGHTING] != 0) &&
+				                          (m_rs[D3DRS_COLORVERTEX] == 0 || (m_rs[D3DRS_DIFFUSEMATERIALSOURCE] & 3u) == D3DMCS_MATERIAL);
+				const bool isAlphaBlendCaster = (m_rs[D3DRS_ALPHABLENDENABLE] != 0 &&
+				                                 m_rs[D3DRS_DESTBLEND] != D3DBLEND_ONE &&
+				                                 m_rs[D3DRS_SRCBLEND] != D3DBLEND_ZERO &&
+				                                 m_rs[D3DRS_DESTBLEND] != D3DBLEND_SRCCOLOR &&
+				                                 (!usesMatAlpha || m_mat.Diffuse.a >= 0.65f) &&
+				                                 (m_matTag & 3u) != 1u);
 				if (m_worldRecActive && !m_sawSnapshot && m_csmSlot >= 0 && m_csmSlot < 2 &&
 				    m_curRtTex[0] == m_slotColorTex[m_csmSlot] && m_curDsv && iCnt > 0 &&
 				    (m_matTag & 3u) != 3u &&
 				    m_rs[D3DRS_ZENABLE] != D3DZB_FALSE && m_rs[D3DRS_ZWRITEENABLE] != 0 &&
-				    (m_rs[D3DRS_ALPHABLENDENABLE] == 0 || isCutoutFoliage || isSkinnedDraw) &&
+				    (m_rs[D3DRS_ALPHABLENDENABLE] == 0 || isAlphaBlendCaster || isSkinnedDraw) &&
 				    m_rs[D3DRS_FILLMODE] == D3DFILL_SOLID &&
 				    (m_rs[D3DRS_COLORWRITEENABLE] & 0x07u) == 0x07u &&
 				    m_csmDraws.size() < kCsmDrawCbMax && pkt.streamCount >= 1 && pkt.vbs[0]) {
@@ -5813,8 +5851,10 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 									if (ic.regIndex < nConst) memcpy(dstC + (size_t)ic.regIndex * 4u, ic.val, 16);
 								}
 							}
-							const bool isCut = (m_rs[D3DRS_ALPHATESTENABLE] != 0 && m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS && pkt.srv[0] != nullptr);
-							const float aRefF = (float)(m_rs[D3DRS_ALPHAREF] & 0xFFu) * (1.0f / 255.0f);
+							const bool hasAlphaTest = (m_rs[D3DRS_ALPHATESTENABLE] != 0 && m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS);
+							const bool isCut = ((m_rs[D3DRS_ALPHABLENDENABLE] != 0 || hasAlphaTest) && pkt.srv[0] != nullptr);
+							float aRefF = hasAlphaTest ? ((float)(m_rs[D3DRS_ALPHAREF] & 0xFFu) * (1.0f / 255.0f)) : 0.25f;
+							if (m_rs[D3DRS_ALPHABLENDENABLE] != 0 && aRefF < 0.25f) aRefF = 0.25f;
 							uint32_t aRefBits = 0; memcpy(&aRefBits, &aRefF, 4);
 							CsmDrawItem cd = {};
 							cd.il             = pkt.il;
@@ -5848,8 +5888,10 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 							const UINT baseW = (UINT)(m_csmWorlds.size() / 16u);
 							m_csmWorlds.resize((size_t)(baseW + 1u) * 16u);
 							memcpy(m_csmWorlds.data() + (size_t)baseW * 16u, isStaticCustomVs ? recWorld : m_matWorld, 64);
-							const bool isCut = (m_rs[D3DRS_ALPHATESTENABLE] != 0 && m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS && pkt.srv[0] != nullptr);
-							const float aRefF = (float)(m_rs[D3DRS_ALPHAREF] & 0xFFu) * (1.0f / 255.0f);
+							const bool hasAlphaTest = (m_rs[D3DRS_ALPHATESTENABLE] != 0 && m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS);
+							const bool isCut = ((m_rs[D3DRS_ALPHABLENDENABLE] != 0 || hasAlphaTest) && pkt.srv[0] != nullptr);
+							float aRefF = hasAlphaTest ? ((float)(m_rs[D3DRS_ALPHAREF] & 0xFFu) * (1.0f / 255.0f)) : 0.25f;
+							if (m_rs[D3DRS_ALPHABLENDENABLE] != 0 && aRefF < 0.25f) aRefF = 0.25f;
 							uint32_t aRefBits = 0; memcpy(&aRefBits, &aRefF, 4);
 							CsmDrawItem cd = {};
 							cd.il           = csmIl;

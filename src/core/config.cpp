@@ -545,6 +545,23 @@ void ConfigSave()
 			"windowed=%d\n"
 			"; Virtual UI/mouse projection for windowed and 4:3 modes (/md uifix)\n"
 			"window_ui_fix=%d\n\n"
+			"[World]\n"
+			"; Optional GTA:SA world & camera overrides (all OFF by default — 0%% conflict with other mods)\n"
+			"draw_dist_override=%d\n"
+			"draw_dist=%.1f\n"
+			"fog_dist_override=%d\n"
+			"fog_dist=%.1f\n"
+			"lod_dist_override=%d\n"
+			"lod_dist_mult=%.2f\n"
+			"time_override=%d\n"
+			"time_hour=%d\n"
+			"time_minute=%d\n"
+			"weather_override=%d\n"
+			"weather_id=%d\n"
+			"aspect_override=%d\n"
+			"aspect_ratio=%.2f\n"
+			"fov_override=%d\n"
+			"fov=%.1f\n\n"
 			"[Language]\n"
 			"; 0 = Russian, 1 = English (/md lang <ru|en>)\n"
 			"english=1\n",
@@ -605,7 +622,22 @@ void ConfigSave()
 			ScalingModeName(g_cfg.scaling),
 			g_cfg.overlay ? 1 : 0,
 			g_cfg.forceWindowed ? 1 : 0,
-			g_cfg.windowUiFix ? 1 : 0);
+			g_cfg.windowUiFix ? 1 : 0,
+			g_cfg.drawDistOverride ? 1 : 0,
+			g_cfg.drawDist,
+			g_cfg.fogDistOverride ? 1 : 0,
+			g_cfg.fogDist,
+			g_cfg.lodDistOverride ? 1 : 0,
+			g_cfg.lodDistMult,
+			g_cfg.timeOverride ? 1 : 0,
+			g_cfg.timeHour,
+			g_cfg.timeMinute,
+			g_cfg.weatherOverride ? 1 : 0,
+			g_cfg.weatherId,
+			g_cfg.aspectOverride ? 1 : 0,
+			g_cfg.aspectRatio,
+			g_cfg.fovOverride ? 1 : 0,
+			g_cfg.fovValue);
 	} else {
 		fprintf(f,
 			"; ============================================================================\n"
@@ -721,6 +753,23 @@ void ConfigSave()
 			"windowed=%d\n"
 			"; Виртуальная проекция UI и мыши в окне и 4:3 (/md uifix)\n"
 			"window_ui_fix=%d\n\n"
+			"[World]\n"
+			"; Прорисовка, туман, время, погода, растяг экрана и FOV (по умолчанию всё выкл — 0%% конфликтов)\n"
+			"draw_dist_override=%d\n"
+			"draw_dist=%.1f\n"
+			"fog_dist_override=%d\n"
+			"fog_dist=%.1f\n"
+			"lod_dist_override=%d\n"
+			"lod_dist_mult=%.2f\n"
+			"time_override=%d\n"
+			"time_hour=%d\n"
+			"time_minute=%d\n"
+			"weather_override=%d\n"
+			"weather_id=%d\n"
+			"aspect_override=%d\n"
+			"aspect_ratio=%.2f\n"
+			"fov_override=%d\n"
+			"fov=%.1f\n\n"
 			"[Language]\n"
 			"; 0 = Русский, 1 = English (/md lang <ru|en>)\n"
 			"english=0\n",
@@ -781,7 +830,22 @@ void ConfigSave()
 			ScalingModeName(g_cfg.scaling),
 			g_cfg.overlay ? 1 : 0,
 			g_cfg.forceWindowed ? 1 : 0,
-			g_cfg.windowUiFix ? 1 : 0);
+			g_cfg.windowUiFix ? 1 : 0,
+			g_cfg.drawDistOverride ? 1 : 0,
+			g_cfg.drawDist,
+			g_cfg.fogDistOverride ? 1 : 0,
+			g_cfg.fogDist,
+			g_cfg.lodDistOverride ? 1 : 0,
+			g_cfg.lodDistMult,
+			g_cfg.timeOverride ? 1 : 0,
+			g_cfg.timeHour,
+			g_cfg.timeMinute,
+			g_cfg.weatherOverride ? 1 : 0,
+			g_cfg.weatherId,
+			g_cfg.aspectOverride ? 1 : 0,
+			g_cfg.aspectRatio,
+			g_cfg.fovOverride ? 1 : 0,
+			g_cfg.fovValue);
 	}
 	if (g_cfg.preset == GraphicsPreset::Custom) {
 		SaveCustomGraphicsSnapshot();
@@ -1106,6 +1170,39 @@ void ConfigLoad()
 			g_cfg.ssgiStrength = clampF((float)atof(val), 0.0f, 1.5f);
 		} else if (_stricmp(key, "vehicle_lights") == 0) {
 			g_cfg.vehicleLights = parseBool(val);
+		} else if (_stricmp(key, "draw_dist_override") == 0) {
+			g_cfg.drawDistOverride = parseBool(val);
+		} else if (_stricmp(key, "draw_dist") == 0) {
+			g_cfg.drawDist = clampF((float)atof(val), 100.0f, 3600.0f);
+		} else if (_stricmp(key, "fog_dist_override") == 0) {
+			g_cfg.fogDistOverride = parseBool(val);
+		} else if (_stricmp(key, "fog_dist") == 0) {
+			g_cfg.fogDist = clampF((float)atof(val), 0.0f, 3600.0f);
+		} else if (_stricmp(key, "lod_dist_override") == 0) {
+			g_cfg.lodDistOverride = parseBool(val);
+		} else if (_stricmp(key, "lod_dist_mult") == 0) {
+			g_cfg.lodDistMult = clampF((float)atof(val), 0.50f, 5.00f);
+		} else if (_stricmp(key, "time_override") == 0) {
+			g_cfg.timeOverride = parseBool(val);
+		} else if (_stricmp(key, "time_hour") == 0) {
+			int n = atoi(val);
+			g_cfg.timeHour = (n < 0) ? 0 : (n > 23 ? 23 : n);
+		} else if (_stricmp(key, "time_minute") == 0) {
+			int n = atoi(val);
+			g_cfg.timeMinute = (n < 0) ? 0 : (n > 59 ? 59 : n);
+		} else if (_stricmp(key, "weather_override") == 0) {
+			g_cfg.weatherOverride = parseBool(val);
+		} else if (_stricmp(key, "weather_id") == 0) {
+			int n = atoi(val);
+			g_cfg.weatherId = (n < 0) ? 0 : (n > 45 ? 45 : n);
+		} else if (_stricmp(key, "aspect_override") == 0) {
+			g_cfg.aspectOverride = parseBool(val);
+		} else if (_stricmp(key, "aspect_ratio") == 0) {
+			g_cfg.aspectRatio = clampF((float)atof(val), 0.75f, 2.50f);
+		} else if (_stricmp(key, "fov_override") == 0) {
+			g_cfg.fovOverride = parseBool(val);
+		} else if (_stricmp(key, "fov") == 0) {
+			g_cfg.fovValue = clampF((float)atof(val), 50.0f, 115.0f);
 		}
 	}
 	fclose(f);

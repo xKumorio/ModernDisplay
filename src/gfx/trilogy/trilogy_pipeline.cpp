@@ -719,9 +719,26 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	sunC[2] = LerpF(sunC[2], 0.72f, nightClock) * stormSunFade;
 
 	// Clean, crisp rain visibility (NO grey fog wall in rain! Only weather 9/19 get dense fog)
-	float fogDens  = LerpF(0.00080f + rainC * 0.00035f, 0.0028f, foggyBlend);
-	float fogStart = LerpF(LerpF(95.0f, 85.0f, rainC), 38.0f, foggyBlend);
-	float fogMaxOp = LerpF(0.28f + rainC * 0.06f, 0.56f, foggyBlend);
+	float fogDens   = LerpF(0.00080f + rainC * 0.00035f, 0.0028f, foggyBlend);
+	float fogStart  = LerpF(LerpF(95.0f, 85.0f, rainC), 38.0f, foggyBlend);
+	float fogMaxOp  = LerpF(0.28f + rainC * 0.06f, 0.56f, foggyBlend);
+	float fogIntEff = g_cfg.fogIntensity;
+	if (g_cfg.fogDistOverride) {
+		fogStart = ClampF(g_cfg.fogDist, 0.0f, 3600.0f);
+		if (fogStart >= 3500.0f) {
+			fogMaxOp  = 0.0f;
+			fogIntEff = 0.0f;
+		} else {
+			// Scale density & opacity smoothly with fogStart so low values (0..200m) produce unmistakable
+			// thick atmospheric fog even on clear weather or when Trilogy Height Fog slider was 0.
+			const float fogSpan    = fogStart * 2.2f + 120.0f;
+			const float customDens = 2.4f / fogSpan;
+			const float customOp   = ClampF(1.0f - (fogStart / 1400.0f), 0.25f, 0.94f);
+			if (customDens > fogDens) fogDens  = customDens;
+			if (customOp   > fogMaxOp) fogMaxOp = customOp;
+			if (fogIntEff < 0.85f) fogIntEff = 0.85f;
+		}
+	}
 
 	// Stars strictly gated by dark night sky & clear weather (never leak onto sunset or rain clouds!)
 	const float skyUpLuma = skyUp[0] * 0.2126f + skyUp[1] * 0.7152f + skyUp[2] * 0.0722f;
@@ -785,7 +802,7 @@ void TrilogyPipeline::Execute(ID3D11DeviceContext *ctx,
 	wcb.fogColor[0]      = fogCol[0] > 0.01f ? fogCol[0] : skyLow[0];
 	wcb.fogColor[1]      = fogCol[1] > 0.01f ? fogCol[1] : skyLow[1];
 	wcb.fogColor[2]      = fogCol[2] > 0.01f ? fogCol[2] : skyLow[2];
-	wcb.fogColor[3]      = g_cfg.fogIntensity;
+	wcb.fogColor[3]      = fogIntEff;
 	wcb.fogParams[0]     = fogDens;
 	wcb.fogParams[1]     = 0.55f;
 	wcb.fogParams[2]     = fogStart;

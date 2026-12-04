@@ -5058,8 +5058,8 @@ void D3D11Device9::ReadGtaCameraParams(FrameCameraParams &out) const
 			}
 		}
 
-		// CTimeCycle::m_CurrentColours
-		const float fStart = *(const float *)0x00B7C500;
+		// CTimeCycle::m_CurrentColours.m_fFogStart (0x00B7C4A0 + 0x54 = 0x00B7C4F4)
+		const float fStart = *(const float *)0x00B7C4F4;
 		if (fStart == fStart && fStart > 0.0f && fStart < 5000.0f) out.fogStart = fStart;
 
 		// Live local player / vehicle position for centering the 360 HDR dynamic cubemap probe
@@ -5709,7 +5709,7 @@ HRESULT D3D11Device9::FinishPresent()
 			const int nextSlot = slot ^ 1;
 			const int64_t tWait0 = prof ? ProfQpcNow() : 0;
 			m_presenter.WaitForSlotCpu(nextSlot);
-			m_profLastWaitSlotMs = prof ? ((g_cfg.asyncPresent ? subMs : 0.0f) + ProfTicksToMs(ProfQpcNow() - tWait0)) : 0.0f;
+			m_profLastWaitSlotMs = prof ? ((useAsyncPresent ? subMs : 0.0f) + ProfTicksToMs(ProfQpcNow() - tWait0)) : 0.0f;
 			if (prof) ProfResetSlotMain(nextSlot);
 			m_writeSlot = nextSlot;
 			m_cmdBuf[nextSlot].Reset(++m_frameSeq);
@@ -5849,7 +5849,9 @@ HRESULT D3D11Device9::ResetInternal(D3DPRESENT_PARAMETERS *pPP)
 	m_pp.BackBufferWidth = baseW;
 	m_pp.BackBufferHeight = baseH;
 
-	if (m_borderless) ApplyBorderless(!wasBorderless || borderlessWindowedReset);
+	const bool startupBorderlessReset = m_borderless && !IsIconic(m_gameHwnd) &&
+	                                    (!m_hasPresented || (GetTickCount() - m_initTick) < 15000u);
+	if (m_borderless) ApplyBorderless(!wasBorderless || borderlessWindowedReset || startupBorderlessReset);
 	else              ApplyWindowed(windowedResChanged ? baseW : (m_fullscreenW ? m_fullscreenW : baseW),
 	                                windowedResChanged ? baseH : (m_fullscreenH ? m_fullscreenH : baseH),
 	                                wasBorderless || windowedResChanged || m_forceWinInverted);
@@ -5886,7 +5888,7 @@ HRESULT D3D11Device9::ResetInternal(D3DPRESENT_PARAMETERS *pPP)
 	m_curTargetPresentQpc = 0;
 	m_presenter.Pacer().Reset();
 
-	m_presenter.ResizeSwapChain(swapW, swapH);
+	m_presenter.ResizeSwapChain(swapW, swapH, true);
 	CreateGameTargets(gameW, gameH);
 	SyncGtaRenderResolution(gameW, gameH, !m_borderless);
 

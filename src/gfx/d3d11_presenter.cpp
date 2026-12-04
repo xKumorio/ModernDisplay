@@ -262,7 +262,11 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 		}
 		dxgiDev->Release();
 	}
-	const UINT initMaxLat = (vendorId != 0x10DE && g_cfg.reflex != ReflexMode::Off) ? 1u : 2u;
+	// Keep DXGI MaxFrameLatency=3 + 5 swapchain buffers so FLIP_DISCARD|ALLOW_TEARING never hits a
+	// 1.5x refresh VBlank ceiling (e.g. 90 FPS on 60 Hz) when ShadowPlay Instant Replay / OBS Desktop Capture
+	// forces DWM Composed Flip and holds 1 buffer across VBlank. Native Reflex / PreInputSync() fences
+	// already bound actual PC latency cleanly to <1 frame without VBlank coupling.
+	const UINT initMaxLat = 3u;
 
 	BOOL tear = FALSE;
 	if (SUCCEEDED(m_factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear))))
@@ -274,7 +278,7 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 	scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
 	scd.SampleDesc.Count = 1;
 	scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-	scd.BufferCount = 4;
+	scd.BufferCount = 5;
 	scd.Scaling = DXGI_SCALING_STRETCH;
 	scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 	scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -562,6 +566,9 @@ void D3D11Presenter::DispatchHiZCapture(uint64_t frameId, const FrameCameraParam
 		meta.camFwd[0] = vm[2];
 		meta.camFwd[1] = vm[6];
 		meta.camFwd[2] = vm[10];
+		meta.camRight[0] = vm[0];
+		meta.camRight[1] = vm[4];
+		meta.camRight[2] = vm[8];
 		meta.nearZ = cam.nearZ;
 		meta.farZ  = cam.farZ;
 		meta.projScaleX = cam.projScaleX;
@@ -734,10 +741,10 @@ bool D3D11Presenter::BindNativeTextures(ID3D11Texture2D *const colorTex[kNumSlot
 	return true;
 }
 
-bool D3D11Presenter::ResizeSwapChain(UINT swapW, UINT swapH)
+bool D3D11Presenter::ResizeSwapChain(UINT swapW, UINT swapH, bool forceResize)
 {
 	if (!m_swapChain || swapW == 0 || swapH == 0) return false;
-	if (swapW == m_swapW && swapH == m_swapH && m_backBuffer && m_backBufferRtv) return true;
+	if (!forceResize && swapW == m_swapW && swapH == m_swapH && m_backBuffer && m_backBufferRtv) return true;
 
 	DrainAsync();
 	ReleaseBackBuffer();
@@ -748,7 +755,7 @@ bool D3D11Presenter::ResizeSwapChain(UINT swapW, UINT swapH)
 	UINT flags = m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
 	HRESULT hr = m_swapChain->ResizeBuffers(0, swapW, swapH, DXGI_FORMAT_UNKNOWN, flags);
 	if (FAILED(hr)) {
-		hr = m_swapChain->ResizeBuffers(4, swapW, swapH, m_swapFormat, flags);
+		hr = m_swapChain->ResizeBuffers(5, swapW, swapH, m_swapFormat, flags);
 	}
 	if (FAILED(hr) && flags != 0) {
 		hr = m_swapChain->ResizeBuffers(0, swapW, swapH, DXGI_FORMAT_UNKNOWN, 0u);

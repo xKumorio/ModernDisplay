@@ -448,6 +448,8 @@ static inline bool TestClipBoxAgainstHiZPyr(const HiZPyramid *pyr, const __m128 
 			if (row[x] > occZ) occZ = row[x];
 		}
 	}
+	// Guard against poisoned near-plane Hi-Z depth (e.g. fullscreen flash / explosion drawn before Snapshot3D)
+	if (occZ < 0.01f) return false;
 	return testZ > occZ;
 }
 
@@ -561,6 +563,18 @@ static bool ShouldCullEntity(const void *entity)
 	const float minExt = (extX < extY) ? ((extX < extZ) ? extX : extZ) : ((extY < extZ) ? extY : extZ);
 	if (minExt < 0.08f || extX > 220.0f || extY > 220.0f || extZ > 220.0f)
 		return false;
+
+	// Never cull large meshes whose origin is > 14m away while their geometry extends near/under the camera
+	// (e.g. Grove Street ground slabs and wide buildings during top-down / overhead cameras).
+	const float maxAbsX = (fabsf(minX) > fabsf(maxX)) ? fabsf(minX) : fabsf(maxX);
+	const float maxAbsY = (fabsf(minY) > fabsf(maxY)) ? fabsf(minY) : fabsf(maxY);
+	const float maxAbsZ = (fabsf(minZ) > fabsf(maxZ)) ? fabsf(minZ) : fabsf(maxZ);
+	const float boundR = sqrtf(maxAbsX * maxAbsX + maxAbsY * maxAbsY + maxAbsZ * maxAbsZ);
+	const float safeDist = minDist + boundR;
+	if (distSq < safeDist * safeDist) {
+		++g_skipMinDist;
+		return false;
+	}
 
 	// Conservative world-space padding (covers SA-MP ped accessories, vehicle motion, and 2-frame latency)
 	const float pad = (isDynamic ? 1.10f : 0.35f) + g_frameExtraPad;
@@ -782,9 +796,11 @@ static bool ShouldCullFxSphere(const FxSphere *s)
 	const BYTE *frame = *reinterpret_cast<const BYTE *const *>(rwCam + 0x04);
 	if (!frame) return false;
 	const float *ltm = reinterpret_cast<const float *>(frame + 0x50);
+	const float camRightX = ltm[0], camRightY = ltm[1], camRightZ = ltm[2];
 	const float camFwdX = ltm[8],  camFwdY = ltm[9],  camFwdZ = ltm[10];
 	const float camPosX = ltm[12], camPosY = ltm[13], camPosZ = ltm[14];
 	if (!IsFiniteFloat(camPosX) || !IsFiniteFloat(camPosY) || !IsFiniteFloat(camPosZ)) return false;
+	if (fabsf(camFwdZ) > 0.85f) return false;
 
 	const float dcx = cx - camPosX, dcy = cy - camPosY, dcz = cz - camPosZ;
 	const float minDist = r + 9.0f;
@@ -802,7 +818,8 @@ static bool ShouldCullFxSphere(const FxSphere *s)
 			const float dmz = camPosZ - pyr.meta.camPos[2];
 			const float moveDistSq = dmx * dmx + dmy * dmy + dmz * dmz;
 			const float cosAng = camFwdX * pyr.meta.camFwd[0] + camFwdY * pyr.meta.camFwd[1] + camFwdZ * pyr.meta.camFwd[2];
-			if (moveDistSq <= 4.0f && cosAng >= 0.985f) {
+			const float cosRight = fabsf(camRightX * pyr.meta.camRight[0] + camRightY * pyr.meta.camRight[1] + camRightZ * pyr.meta.camRight[2]);
+			if (moveDistSq <= 4.0f && cosAng >= 0.985f && cosRight >= 0.985f) {
 				++g_testedFx;
 				const float padR = r + 2.5f + sqrtf(moveDistSq) * 0.75f;
 				const float x0 = cx - padR, y0 = cy - padR, z0 = cz - padR;
@@ -1299,24 +1316,29 @@ void HiZBeginFrame(uint64_t curFrameId, const float curViewMat[16], const float 
 	g_curCamPos[0] = -(curViewMat[0] * curViewMat[12] + curViewMat[1] * curViewMat[13] + curViewMat[2] * curViewMat[14]);
 	g_curCamPos[1] = -(curViewMat[4] * curViewMat[12] + curViewMat[5] * curViewMat[13] + curViewMat[6] * curViewMat[14]);
 	g_curCamPos[2] = -(curViewMat[8] * curViewMat[12] + curViewMat[9] * curViewMat[13] + curViewMat[10] * curViewMat[14]);
-	const float fwdX = curViewMat[2], fwdY = curViewMat[6], fwdZ = curViewMat[10];
+	const float rightX = curViewMat[0], rightY = curViewMat[4], rightZ = curViewMat[8];
+	const float fwdX   = curViewMat[2], fwdY   = curViewMat[6], fwdZ   = curViewMat[10];
 
-	// Motion & FOV guard: bypass Hi-Z on camera cuts, teleports, rapid flick turns (> ~10 deg),
-	// or dynamic FOV shifts (e.g. Nitro / sniper zoom) so pop-in and false culling are 0%.
+	// Motion, roll, steep-pitch & FOV guard: bypass Hi-Z on camera cuts, teleports, rapid flick turns (> ~10 deg),
+	// view-axis roll/spin (e.g. GTA:SA MODE_PED_DEAD_BABY spinning top-down death camera where fwd stays (0,0,-1)
+	// while Right/Up spin continuously), steep vertical overhead cameras, or dynamic FOV shifts (Nitro / sniper zoom).
 	const float dmx = g_curCamPos[0] - pyr.meta.camPos[0];
 	const float dmy = g_curCamPos[1] - pyr.meta.camPos[1];
 	const float dmz = g_curCamPos[2] - pyr.meta.camPos[2];
 	const float moveDistSq = dmx * dmx + dmy * dmy + dmz * dmz;
-	const float cosAng = fwdX * pyr.meta.camFwd[0] + fwdY * pyr.meta.camFwd[1] + fwdZ * pyr.meta.camFwd[2];
+	const float cosAng   = fwdX   * pyr.meta.camFwd[0]   + fwdY   * pyr.meta.camFwd[1]   + fwdZ   * pyr.meta.camFwd[2];
+	const float cosRight = rightX * pyr.meta.camRight[0] + rightY * pyr.meta.camRight[1] + rightZ * pyr.meta.camRight[2];
+	const bool steepPitch = (fabsf(fwdZ) > 0.85f);
 	const bool fovChanged = curProjMat && pyr.meta.projScaleX > 0.01f && pyr.meta.projScaleY > 0.01f &&
 	    (fabsf(curProjMat[0] - pyr.meta.projScaleX) > 0.015f || fabsf(curProjMat[5] - pyr.meta.projScaleY) > 0.015f);
-	if (moveDistSq > 4.0f /* > 2.0 m */ || cosAng < 0.985f /* > ~10 deg */ || fovChanged) {
+	if (moveDistSq > 4.0f /* > 2.0 m */ || cosAng < 0.985f /* > ~10 deg */ || cosRight < 0.985f || steepPitch || fovChanged) {
 		++g_skipMotion;
 		return;
 	}
 
-	// Add both translation AND rotational parallax padding (pure camera rotation shifts 3rd-person orbit parallax)
-	const float rotPad = (cosAng < 0.9999f) ? sqrtf(1.0f - cosAng * cosAng) * 4.0f : 0.0f;
+	// Add both translation AND rotational/roll parallax padding
+	const float minCos = (cosAng < cosRight) ? cosAng : cosRight;
+	const float rotPad = (minCos < 0.9999f) ? sqrtf(1.0f - minCos * minCos) * 4.0f : 0.0f;
 	g_frameExtraPad = sqrtf(moveDistSq) * 0.65f + rotPad;
 
 	// Compute exact per-edge reprojection coverage of the current frustum (z >= 4.5m) inside the Hi-Z viewport.

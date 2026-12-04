@@ -90,7 +90,7 @@ public:
 	                        UINT gameW, UINT gameH,
 	                        ID3D11ShaderResourceView *const depthDirectSrv[kNumSlots] = nullptr);
 	void UnbindSharedTextures();
-	bool ResizeSwapChain(UINT swapW, UINT swapH);
+	bool ResizeSwapChain(UINT swapW, UINT swapH, bool forceResize = false);
 
 	void WaitForSlot(int slot);
 	void WaitForSlotCpu(int slot);

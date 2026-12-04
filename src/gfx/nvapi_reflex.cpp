@@ -202,9 +202,10 @@ bool NvReflex::InitNvidiaReflex(ReflexMode initialMode)
 	}
 
 	// On NVIDIA with native Reflex, NvAPI_D3D_Sleep() is the queue-depth limiter (<1 frame PC latency).
-	// Keep DXGI MaxFrameLatency=2 so Present(0, ALLOW_TEARING) doesn't stall for a full VBlank (~8-9ms)
-	// whenever DWM momentarily interrupts Independent Flip.
-	UINT maxLat = 2u;
+	// Keep DXGI MaxFrameLatency=3 (or 4 when Reflex is Off/paused) so Present(0, ALLOW_TEARING) never
+	// stalls for a full VBlank (~16.6ms on 60 Hz -> 90 FPS lock) when ShadowPlay Instant Replay / OBS
+	// Desktop Capture forces DWM Composed Flip and holds 1 swapchain buffer across VBlank.
+	UINT maxLat = (initialMode != ReflexMode::Off) ? 3u : 4u;
 	ApplyDxgiMaxLatency(maxLat);
 
 	m_backend = LowLatencyBackend::NvidiaReflex;
@@ -235,7 +236,10 @@ bool NvReflex::InitUniversalDx11(ReflexMode initialMode)
 		ReleaseUllQueries();
 	m_ullQueriesReady = allOk;
 
-	UINT maxLat = (initialMode != ReflexMode::Off) ? 1u : 2u;
+	// Keep DXGI MaxFrameLatency=4 on AMD/Intel so Polaris/RDNA drivers never VBlank-stall
+	// FLIP_DISCARD|ALLOW_TEARING inside Map/Execute when DWM Composed Flip or ReLive/OBS is active;
+	// PreInputSync() Frame N-2 EnqueueSetEvent fence already bounds real PC latency to <1 frame.
+	UINT maxLat = 4u;
 	ApplyDxgiMaxLatency(maxLat);
 
 	// 4-slot hardware GPU completion fence ring via IDXGIDevice2::EnqueueSetEvent for race-free pre-input pacing
@@ -311,12 +315,12 @@ void NvReflex::ApplyMode(ReflexMode mode)
 		sm.minimumIntervalUs = 0;
 		sm.bUseMarkersToOptimize = useOptMarkers ? 1 : 0;
 		g_fnSetSM(m_dev, &sm);
-		UINT maxLat = 2u;
+		UINT maxLat = wantLowLat ? 3u : 4u;
 		ApplyDxgiMaxLatency(maxLat);
 		Log("NVAPI: NVIDIA Reflex switched to %s (optMarkers=%d, maxLat=%u)",
 		    ReflexModeName(mode), useOptMarkers ? 1 : 0, maxLat);
 	} else if (m_backend == LowLatencyBackend::UniversalDx11) {
-		UINT maxLat = (mode != ReflexMode::Off) ? 1u : 2u;
+		UINT maxLat = 4u;
 		ApplyDxgiMaxLatency(maxLat);
 		if (mode == ReflexMode::Off && m_paceReady) {
 			for (int i = 0; i < kPaceSlots; ++i)
@@ -348,7 +352,11 @@ void NvReflex::SetExternalSubtickPause(bool paused)
 		sm.minimumIntervalUs = 0;
 		sm.bUseMarkersToOptimize = useOptMarkers ? 1 : 0;
 		g_fnSetSM(m_dev, &sm);
-		Log("NVAPI: Reflex %s for external subtick driver", paused ? "paused" : "resumed");
+		const UINT maxLat = wantLowLat ? 3u : 4u;
+		ApplyDxgiMaxLatency(maxLat);
+		Log("NVAPI: Reflex %s for external subtick driver (maxLat=%u)", paused ? "paused" : "resumed", maxLat);
+	} else if (m_backend == LowLatencyBackend::UniversalDx11) {
+		ApplyDxgiMaxLatency(4u);
 	}
 }
 
@@ -576,7 +584,7 @@ void NvReflex::PollUllTelemetry()
 		m_verifiedLogged = true;
 		const ReflexMode mode = GetMode();
 		Log("LowLatency: %s ULL-DX11 verified (mode=%s, MaxLat=%u | pcLat=%.2fms, osQueue=%.2fms, gpu=%.2fms)",
-		    VendorLabel(m_vendorId), ReflexModeName(mode), (mode != ReflexMode::Off) ? 1u : 2u,
+		    VendorLabel(m_vendorId), ReflexModeName(mode), 4u,
 		    m_emaPcLat, m_emaOsQ, m_emaGpu);
 	}
 }

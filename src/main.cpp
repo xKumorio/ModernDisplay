@@ -390,6 +390,8 @@ static BOOL WINAPI hkClipCursor(const RECT *lpRect)
 
 static DWORD g_origGameProcess = 0;
 static DWORD g_origRenderEffects = 0;
+static DWORD g_origCameraSizeHorizon = 0;
+static DWORD g_origCameraSizeStart = 0;
 
 bool IsGameFrontendOpen()
 {
@@ -437,16 +439,169 @@ void PollGameFrontendMouse()
 	}
 }
 
+static bool  g_worldWeatherWasForced = false;
+static int   g_worldLastForcedWeather = -1;
+static bool  g_worldLodWasForced = false;
+static float g_worldOrigLodScale = 1.2f;
+
+static void ApplyWorldOverridesPre()
+{
+	if (!g_origGameProcess || IsGameFrontendOpen()) return;
+	if (!g_cfg.timeOverride && !g_cfg.weatherOverride && !g_worldWeatherWasForced) return;
+
+	__try {
+		if (g_cfg.timeOverride) {
+			const uint8_t h = (uint8_t)((g_cfg.timeHour < 0) ? 0 : (g_cfg.timeHour > 23 ? 23 : g_cfg.timeHour));
+			const uint8_t m = (uint8_t)((g_cfg.timeMinute < 0) ? 0 : (g_cfg.timeMinute > 59 ? 59 : g_cfg.timeMinute));
+			*reinterpret_cast<uint8_t *>(0x00B70153)  = h; // CClock::ms_nGameClockHours
+			*reinterpret_cast<uint8_t *>(0x00B70152)  = m; // CClock::ms_nGameClockMinutes
+			*reinterpret_cast<uint16_t *>(0x00B70150) = 0; // CClock::ms_nGameClockSeconds
+		}
+		if (g_cfg.weatherOverride) {
+			const int16_t wid = (int16_t)((g_cfg.weatherId < 0) ? 0 : (g_cfg.weatherId > 45 ? 45 : g_cfg.weatherId));
+			*reinterpret_cast<int16_t *>(0x00C81318) = wid;  // CWeather::ForcedWeatherType
+			*reinterpret_cast<int16_t *>(0x00C81320) = wid;  // CWeather::OldWeatherType
+			*reinterpret_cast<int16_t *>(0x00C8131C) = wid;  // CWeather::NewWeatherType
+			*reinterpret_cast<float *>(0x00C8130C)   = 0.0f; // CWeather::InterpolationValue
+			if (g_worldLastForcedWeather != (int)wid && wid != 8 && wid != 16) {
+				*reinterpret_cast<float *>(0x00C81324) = 0.0f; // CWeather::Rain (stop lingering rain immediately)
+			}
+			g_worldLastForcedWeather = (int)wid;
+			g_worldWeatherWasForced = true;
+		} else if (g_worldWeatherWasForced) {
+			*reinterpret_cast<int16_t *>(0x00C81318) = -1; // release CWeather::ForcedWeatherType cleanly
+			g_worldWeatherWasForced = false;
+			g_worldLastForcedWeather = -1;
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
+}
+
+static void ApplyWorldOverridesPost()
+{
+	if (!g_origGameProcess || IsGameFrontendOpen()) return;
+	const bool anyPost = g_cfg.timeOverride || g_cfg.weatherOverride ||
+	                     g_cfg.drawDistOverride || g_cfg.fogDistOverride ||
+	                     g_cfg.lodDistOverride || g_worldLodWasForced || g_cfg.fovOverride;
+	if (!anyPost) return;
+
+	__try {
+		// Authoritative priority pass AFTER CClock/CWeather/CTheScripts/CCamera/CTimeCycle::Update:
+		// if SA-MP server or another script mutated time/weather during CGame::Process, enforce ours
+		// and refresh CTimeCycle::Update() immediately on the same frame (zero 1-frame flicker).
+		bool needTcRefresh = false;
+		if (g_cfg.timeOverride) {
+			const uint8_t h = (uint8_t)((g_cfg.timeHour < 0) ? 0 : (g_cfg.timeHour > 23 ? 23 : g_cfg.timeHour));
+			const uint8_t m = (uint8_t)((g_cfg.timeMinute < 0) ? 0 : (g_cfg.timeMinute > 59 ? 59 : g_cfg.timeMinute));
+			if (*reinterpret_cast<uint8_t *>(0x00B70153) != h ||
+			    *reinterpret_cast<uint8_t *>(0x00B70152) != m) {
+				*reinterpret_cast<uint8_t *>(0x00B70153) = h;
+				*reinterpret_cast<uint8_t *>(0x00B70152) = m;
+				needTcRefresh = true;
+			}
+			*reinterpret_cast<uint16_t *>(0x00B70150) = 0;
+		}
+		if (g_cfg.weatherOverride) {
+			const int16_t wid = (int16_t)((g_cfg.weatherId < 0) ? 0 : (g_cfg.weatherId > 45 ? 45 : g_cfg.weatherId));
+			if (*reinterpret_cast<int16_t *>(0x00C81320) != wid ||
+			    *reinterpret_cast<int16_t *>(0x00C8131C) != wid ||
+			    *reinterpret_cast<int16_t *>(0x00C81318) != wid ||
+			    *reinterpret_cast<float *>(0x00C8130C) != 0.0f) {
+				*reinterpret_cast<int16_t *>(0x00C81318) = wid;
+				*reinterpret_cast<int16_t *>(0x00C81320) = wid;
+				*reinterpret_cast<int16_t *>(0x00C8131C) = wid;
+				*reinterpret_cast<float *>(0x00C8130C)   = 0.0f;
+				needTcRefresh = true;
+			}
+		}
+		if (needTcRefresh) {
+			((void(__cdecl *)())0x00561760)(); // CTimeCycle::Update()
+		}
+
+		if (g_cfg.drawDistOverride) {
+			float fc = g_cfg.drawDist;
+			if (fc < 100.0f) fc = 100.0f;
+			if (fc > 3600.0f) fc = 3600.0f;
+			*reinterpret_cast<float *>(0x00B7C4F0) = fc; // CTimeCycle::m_CurrentColours.m_fFarClip
+			void *rwCam = *reinterpret_cast<void *const *>(0x00C1703C);
+			if (rwCam) ((void(__cdecl *)(void *, float))0x007EE2A0)(rwCam, fc); // RwCameraSetFarClipPlane
+		}
+		if (g_cfg.fogDistOverride) {
+			float fg = g_cfg.fogDist;
+			if (fg < 0.0f) fg = 0.0f;
+			if (fg > 3600.0f) fg = 3600.0f;
+			*reinterpret_cast<float *>(0x00B7C4F4) = fg; // CTimeCycle::m_CurrentColours.m_fFogStart
+		}
+		if (g_cfg.lodDistOverride) {
+			float lm = g_cfg.lodDistMult;
+			if (lm < 0.50f) lm = 0.50f;
+			if (lm > 5.00f) lm = 5.00f;
+			if (!g_worldLodWasForced) {
+				float cur = *reinterpret_cast<const float *>(0x008CD800);
+				g_worldOrigLodScale = (cur >= 0.25f && cur <= 10.0f) ? cur : 1.2f;
+				g_worldLodWasForced = true;
+			}
+			*reinterpret_cast<float *>(0x00B7C548) = lm;                        // CTimeCycle::m_CurrentColours.m_fLODMultiplier
+			*reinterpret_cast<float *>(0x008CD800) = g_worldOrigLodScale * lm;  // CRenderer::ms_lodDistScale
+		} else if (g_worldLodWasForced) {
+			*reinterpret_cast<float *>(0x008CD800) = g_worldOrigLodScale;
+			g_worldLodWasForced = false;
+		}
+		if (g_cfg.fovOverride) {
+			const float curFov = *reinterpret_cast<const float *>(0x008D5038); // CDraw::ms_fFOV
+			// Never interfere with sniper rifle / RPG / camera zoom (< 55 deg)
+			if (curFov >= 55.0f && curFov <= 125.0f) {
+				float baseFov = g_cfg.fovValue;
+				if (baseFov < 50.0f) baseFov = 50.0f;
+				if (baseFov > 115.0f) baseFov = 115.0f;
+				float targetFov = baseFov + (curFov - 70.0f);
+				if (targetFov < 50.0f) targetFov = 50.0f;
+				if (targetFov > 120.0f) targetFov = 120.0f;
+				*reinterpret_cast<float *>(0x008D5038) = targetFov;
+			}
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
+}
+
 static void __cdecl hkGameProcess()
 {
 	NotifyInputSample();
+	ApplyWorldOverridesPre();
 	((void(__cdecl *)())g_origGameProcess)();
+	ApplyWorldOverridesPost();
 }
 
 static void __cdecl hkRenderEffects()
 {
 	((void(__cdecl *)())g_origRenderEffects)();
 	NotifyBefore2dStuff();
+}
+
+static void ApplyAspectOverride(void *cam, float &aspectRatio)
+{
+	if (!g_cfg.aspectOverride || !cam || IsGameFrontendOpen()) return;
+	__try {
+		if (cam != *reinterpret_cast<void *const *>(0x00C1703C)) return;
+		float ar = g_cfg.aspectRatio;
+		if (ar < 0.75f) ar = 0.75f;
+		if (ar > 2.50f) ar = 2.50f;
+		aspectRatio = ar;
+		*reinterpret_cast<float *>(0x00C3EFA4) = ar; // CDraw::ms_fAspectRatio
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+	}
+}
+
+static void __cdecl hkCameraSizeHorizon(void *cam, void *rect, float viewWindow, float aspectRatio)
+{
+	ApplyAspectOverride(cam, aspectRatio);
+	((void(__cdecl *)(void *, void *, float, float))g_origCameraSizeHorizon)(cam, rect, viewWindow, aspectRatio);
+}
+
+static void __cdecl hkCameraSizeStart(void *cam, void *rect, float viewWindow, float aspectRatio)
+{
+	ApplyAspectOverride(cam, aspectRatio);
+	((void(__cdecl *)(void *, void *, float, float))g_origCameraSizeStart)(cam, rect, viewWindow, aspectRatio);
 }
 
 static bool IsSystemD3D9Path(const wchar_t *path)
@@ -609,6 +764,8 @@ static void HookGtaInputMarker()
 
 	tryHookCall(0x53E981, 0x53BEE0, true, (void *)hkGameProcess, &g_origGameProcess, "Reflex: input marker");
 	tryHookCall(0x53EAD3, 0x53E170, true, (void *)hkRenderEffects, &g_origRenderEffects, "Engine: 3D/2D boundary");
+	tryHookCall(0x53D7D3, 0x72FC70, true, (void *)hkCameraSizeHorizon, &g_origCameraSizeHorizon, "Engine: camera aspect (horizon)");
+	tryHookCall(0x53D708, 0x72FC70, true, (void *)hkCameraSizeStart, &g_origCameraSizeStart, "Engine: camera aspect (frame)");
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
