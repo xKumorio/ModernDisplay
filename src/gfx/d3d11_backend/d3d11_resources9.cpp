@@ -643,7 +643,7 @@ HRESULT STDMETHODCALLTYPE D11Surface9::LockRect(D3DLOCKED_RECT *pLockedRect, CON
 	const FormatInfo fi = GetFormatInfo(m_desc.Format, false, m_desc.Width, m_desc.Height);
 	const UINT pitch = CalcMipRowPitch(m_desc.Format, m_desc.Width);
 	const UINT bytes = CalcMipSliceSize(m_desc.Format, m_desc.Width, m_desc.Height);
-	const size_t keepLimit = fi.isBlockCompressed ? 524288u : (2u * 1024u * 1024u);
+	const size_t keepLimit = fi.isBlockCompressed ? 524288u : (4u * 1024u * 1024u);
 
 	// Fast path ONLY for large one-shot static textures whose CPU shadow would be discarded on UnlockRect
 	// (bytes > keepLimit). Surfaces <= keepLimit (ID3DXFont atlases, SA-MP material texts, car plates, UI,
@@ -785,7 +785,7 @@ HRESULT STDMETHODCALLTYPE D11Surface9::UnlockRect()
 	}
 
 	const FormatInfo fi = GetFormatInfo(m_desc.Format, (m_desc.Usage & D3DUSAGE_RENDERTARGET) != 0, m_desc.Width, m_desc.Height);
-	const size_t keepLimit = fi.isBlockCompressed ? 524288u : (2u * 1024u * 1024u);
+	const size_t keepLimit = fi.isBlockCompressed ? 524288u : (4u * 1024u * 1024u);
 
 	// Coalesce repeated LockRect/UnlockRect updates to resident uncompressed surfaces (e.g. d3dx9_25
 	// ID3DXFont locking a 256 KB glyph atlas 20-45 times in one frame for each new character) into

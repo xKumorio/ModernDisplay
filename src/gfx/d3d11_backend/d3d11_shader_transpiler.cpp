@@ -45,21 +45,35 @@ static bool GetShaderCacheDir(wchar_t (&outDir)[MAX_PATH])
 	static wchar_t s_dir[MAX_PATH] = {};
 	if (!s_init) {
 		s_init = true;
-		HMODULE mod = nullptr;
-		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-		                       reinterpret_cast<LPCWSTR>(&GetShaderCacheDir), &mod) && mod) {
-			wchar_t path[MAX_PATH] = {};
-			DWORD len = GetModuleFileNameW(mod, path, MAX_PATH);
-			if (len > 0 && len < MAX_PATH - 48) {
-				wchar_t *slash = wcsrchr(path, L'\\');
-				if (slash) {
-					*(slash + 1) = L'\0';
-					wchar_t mdDir[MAX_PATH] = {};
-					swprintf_s(mdDir, L"%sModernDisplay", path);
-					CreateDirectoryW(mdDir, nullptr);
-					swprintf_s(s_dir, L"%s\\shader_cache", mdDir);
-					if (CreateDirectoryW(s_dir, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS)
-						s_ok = true;
+		// Prefer %LOCALAPPDATA%\ModernDisplay\shader_cache so launcher auto-cleanups
+		// (e.g. Arizona RP wiping unknown folders in bin\arizona\) never erase compiled DXBC shaders.
+		wchar_t localApp[MAX_PATH] = {};
+		DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH);
+		if (envLen > 0 && envLen < MAX_PATH - 48) {
+			wchar_t mdDir[MAX_PATH] = {};
+			swprintf_s(mdDir, L"%s\\ModernDisplay", localApp);
+			CreateDirectoryW(mdDir, nullptr);
+			swprintf_s(s_dir, L"%s\\shader_cache", mdDir);
+			if (CreateDirectoryW(s_dir, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS)
+				s_ok = true;
+		}
+		if (!s_ok) {
+			HMODULE mod = nullptr;
+			if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			                       reinterpret_cast<LPCWSTR>(&GetShaderCacheDir), &mod) && mod) {
+				wchar_t path[MAX_PATH] = {};
+				DWORD len = GetModuleFileNameW(mod, path, MAX_PATH);
+				if (len > 0 && len < MAX_PATH - 48) {
+					wchar_t *slash = wcsrchr(path, L'\\');
+					if (slash) {
+						*(slash + 1) = L'\0';
+						wchar_t mdDir[MAX_PATH] = {};
+						swprintf_s(mdDir, L"%sModernDisplay", path);
+						CreateDirectoryW(mdDir, nullptr);
+						swprintf_s(s_dir, L"%s\\shader_cache", mdDir);
+						if (CreateDirectoryW(s_dir, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS)
+							s_ok = true;
+					}
 				}
 			}
 		}

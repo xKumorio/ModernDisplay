@@ -105,6 +105,7 @@ public:
 	                 double targetFps = 0.0, int64_t targetPresentQpc = 0);
 	void RunOnRenderThread(RenderThreadFn fn, void *user);
 	void DrainAsync();
+	void NotifyWindowRestored() { InterlockedExchange(&m_noTearFrames, 3); }
 
 	void SetGammaRamp(const D3DGAMMARAMP &ramp);
 	DisplayTelemetry SnapshotTelemetry(bool realBB, UINT refreshHz) const;
@@ -238,5 +239,5 @@ private:
 	UINT                      m_gameH = 0;
 	bool                      m_tearingSupported = false;
 	bool                      m_deviceLostLogged = false;
-	int                       m_noTearFrames = 2;
+	volatile LONG             m_noTearFrames = 2;
 };

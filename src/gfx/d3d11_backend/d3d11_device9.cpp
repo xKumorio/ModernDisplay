@@ -5508,6 +5508,11 @@ HRESULT D3D11Device9::FinishPresent()
 		const bool wasMinimized = m_isMinimized;
 		m_isMinimized = (IsIconic(m_gameHwnd) != FALSE);
 		m_isForeground = (GetForegroundWindow() == m_gameHwnd);
+		if (wasMinimized && !m_isMinimized) {
+			m_deactivating = false;
+			m_pendingActivateRefresh = true;
+			m_presenter.NotifyWindowRestored();
+		}
 		if (!m_isMinimized) {
 			if (m_borderless && !m_closing) {
 				LONG st = GetWindowLongA(m_gameHwnd, GWL_STYLE);
@@ -5534,6 +5539,7 @@ HRESULT D3D11Device9::FinishPresent()
 	if (m_deactivating && !m_isMinimized && m_isForeground) m_deactivating = false;
 	if (m_pendingActivateRefresh) {
 		m_pendingActivateRefresh = false;
+		m_presenter.NotifyWindowRestored();
 		if (m_borderless) {
 			m_presenter.DrainAsync();
 			if (IsIconic(m_gameHwnd)) {
@@ -5541,8 +5547,10 @@ HRESULT D3D11Device9::FinishPresent()
 				ShowWindow(m_gameHwnd, SW_RESTORE);
 				m_inOwnResize = false;
 			}
-			if (!IsIconic(m_gameHwnd))
+			if (!IsIconic(m_gameHwnd)) {
 				ApplyBorderless(false);
+				InvalidateRect(m_gameHwnd, nullptr, FALSE);
+			}
 		}
 	}
 	if (m_startupFrames < 30) {
@@ -6407,6 +6415,7 @@ LRESULT CALLBACK D3D11Device9::BorderlessWndProc(HWND hwnd, UINT msg, WPARAM wp,
 						self->m_desktopCursor = cur; self->m_hasDesktopCursor = true;
 					}
 					self->m_presenter.Pacer().Reset();
+					self->m_presenter.NotifyWindowRestored();
 					if (self->m_borderless) {
 						// Never call DrainAsync() synchronously inside WM_ACTIVATEAPP: on Win10,
 						// DXGI Present() on the async RenderThread can wait on Win32k activation

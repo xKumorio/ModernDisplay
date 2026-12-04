@@ -299,7 +299,7 @@ bool D3D11Presenter::Init(HWND hwnd, UINT swapW, UINT swapH, LUID adapterLuid, b
 		scFactory->Release();
 	}
 	m_swapFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
-	m_noTearFrames = 2;
+	InterlockedExchange(&m_noTearFrames, 2);
 
 	if (SUCCEEDED(m_dev->QueryInterface(__uuidof(IDXGIDevice1), (void **)&dxgiDev)) && dxgiDev) {
 		dxgiDev->SetMaximumFrameLatency(initMaxLat);
@@ -768,7 +768,7 @@ bool D3D11Presenter::ResizeSwapChain(UINT swapW, UINT swapH, bool forceResize)
 	}
 	m_swapW = swapW;
 	m_swapH = swapH;
-	m_noTearFrames = 2;
+	InterlockedExchange(&m_noTearFrames, 2);
 	m_lastPresentQpc.QuadPart = 0;
 	bool ok = AcquireBackBuffer();
 	if (ok) MenuOnResize(m_swapW, m_swapH);
@@ -929,8 +929,10 @@ void D3D11Presenter::SubmitFrame(int slot, uint64_t frameId, bool async, bool is
 	if (!m_swapChain || slot < 0 || slot >= kNumSlots || !m_sharedTex[slot])
 		return;
 	const bool skipPresent = isMinimized || !m_backBuffer || !m_backBufferRtv;
-	if (skipPresent)
+	if (skipPresent) {
 		m_lastPresentQpc.QuadPart = 0;
+		InterlockedExchange(&m_noTearFrames, 3);
+	}
 
 	if (skipPresent && !prePresent) {
 		if (isMinimized && g_cfg.bgFpsLimit <= 0)
@@ -1309,10 +1311,12 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 		ProfSlot(slot).paceMs += ProfTicksToMs(tPres0 - tPostEnd);
 
 	const UINT syncInterval = g_cfg.vsync ? 1u : 0u;
-	// On the first 2 frames after swapchain creation or ResizeBuffers, present without ALLOW_TEARING
-	// so DWM/MPO completes initial flip-surface handoff cleanly (fixes AMD RX 5700 / RDNA1 black screen).
-	const bool suppressTear = (m_noTearFrames > 0);
-	if (m_noTearFrames > 0) --m_noTearFrames;
+	// On the first 2-3 frames after swapchain creation, ResizeBuffers, or Alt+Tab restore from
+	// minimize/occlusion, present without ALLOW_TEARING so DWM/MPO completes flip-surface handoff
+	// cleanly (fixes black screen after Alt+Tab on NVIDIA/AMD).
+	LONG noTear = InterlockedCompareExchange(&m_noTearFrames, 0, 0);
+	const bool suppressTear = (noTear > 0);
+	if (noTear > 0) InterlockedCompareExchange(&m_noTearFrames, noTear - 1, noTear);
 	UINT flags = (!syncInterval && m_tearingSupported && !suppressTear) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
 	m_reflex.MarkFrame(qf.frameId, RM_PRESENT_START);
 	InterlockedExchange(&m_presentInFlight, 1);
@@ -1327,8 +1331,9 @@ void D3D11Presenter::PresentSlotOnD3D11(const QueuedFrame &qf, const PrePresentR
 	QueryPerformanceCounter(&nowQpc);
 	const int64_t tPres1 = prof ? nowQpc.QuadPart : 0;
 	m_ctx->ClearState();
-	if (hr == DXGI_STATUS_OCCLUDED && !g_cfg.vsync) {
-		Sleep(16);
+	if (hr == DXGI_STATUS_OCCLUDED) {
+		InterlockedExchange(&m_noTearFrames, 3);
+		if (!g_cfg.vsync) Sleep(16);
 	}
 	if (hr == S_OK && !suppressTear && m_lastSyncInterval != syncInterval) {
 		m_lastSyncInterval = syncInterval;
