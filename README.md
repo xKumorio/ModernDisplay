@@ -1,8 +1,12 @@
 # ModernDisplay 3.0 (Trilogy Engine)
 
+[![Latest Release](https://img.shields.io/github/v/release/xKumorio/ModernDisplay?style=flat-square)](https://github.com/xKumorio/ModernDisplay/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/xKumorio/ModernDisplay/total?style=flat-square)](https://github.com/xKumorio/ModernDisplay/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/xKumorio/ModernDisplay/build.yml?branch=trilogy&style=flat-square)](https://github.com/xKumorio/ModernDisplay/actions)
+
 **English** | [Русский](README_RU.md)
 
-Native **D3D9Ex -> D3D11 DXGI Flip Model** rendering bridge for **GTA: San Andreas 1.0 US** and **SA-MP (0.3.7 R1-R5, 0.3.DL)**.
+Native **D3D9Ex -> D3D11 DXGI Flip Model** rendering backend for **GTA: San Andreas 1.0 US**, **SA-MP (0.3.7 R1-R5, 0.3.DL)**, and **open.mp**.
 
 Removes 2004 DirectX 9 bottlenecks (doubles FPS in player crowds and cuts input lag via NVIDIA Reflex / ULL-DX11) and adds a modern 3D graphics pipeline on top of the stock engine without touching 2D chat, nametags, dialogs, or HUD.
 
@@ -27,6 +31,7 @@ Measured on an identical deterministic 6-location route (Pershing Square, Grove 
 | **ModernDisplay 2.0 Ultra (`1.50x SSAA`)** | **425** | **281** | **2.36 ms** | **+67%** |
 
 Where the speedup comes from:
+- **GPU->CPU Hi-Z Occlusion Culling (`hiz_cull=1`)** - 7-level conservative depth pyramid (`128x72`, async staging ring) culls 35-45% of occluded buildings, objects, vehicles, peds, and custom `RpAtomic` meshes before RenderWare/D3D11 submission (cutting draw calls in half in dense city areas and player crowds).
 - **D3D11 DXGI Flip Model (`FLIP_DISCARD` + `Allow Tearing`) + Async Present** - moves presentation off the game thread so the CPU never stalls on `Present()`.
 - **SSE2 State Cache** - caches D3D9 states, matrices, lights, and shader constants, eliminating tens of thousands of redundant RenderWare/SA-MP driver calls per second.
 - **Smart Managed Textures** - dirty-rectangle updates and skipping `D3DLOCK_READONLY` uploads (removes chat and 3D-text microstutters).
@@ -143,5 +148,9 @@ Output binary: `build\ModernDisplay.asi`.
 
 ## Links
 
+- **Companion CPU Optimizer:** [ModernFpsBoost](https://github.com/xKumorio/ModernFpsBoost) — 60+ SSE2/SSE4.1 engine optimizations and LuaJIT/SA-MP/stutter profilers (pairs directly with ModernDisplay)
 - **BlastHack Thread:** https://www.blast.hk/threads/259505/
-- **Author:** Softik Inquisitor - https://vk.ru/miurawr
+- **Discord (bugs & feedback):** https://discord.gg/zXYwGDajBh
+- **Telegram:** https://t.me/softik_inquisitor
+- **YouTube:** https://www.youtube.com/@softikq
+- **Author:** Softik Inquisitor — https://vk.ru/miurawr

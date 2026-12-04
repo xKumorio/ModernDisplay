@@ -1,8 +1,12 @@
 # ModernDisplay 3.0 (Trilogy Engine)
 
+[![Latest Release](https://img.shields.io/github/v/release/xKumorio/ModernDisplay?style=flat-square)](https://github.com/xKumorio/ModernDisplay/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/xKumorio/ModernDisplay/total?style=flat-square)](https://github.com/xKumorio/ModernDisplay/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/xKumorio/ModernDisplay/build.yml?branch=trilogy&style=flat-square)](https://github.com/xKumorio/ModernDisplay/actions)
+
 [English](README.md) | **Русский**
 
-Нативный рендер-мост **D3D9Ex -> D3D11 DXGI Flip Model** для **GTA: San Andreas 1.0 US** и **SA-MP (0.3.7 R1–R5, 0.3.DL)**.
+Нативный рендер-бэкенд **D3D9Ex -> D3D11 DXGI Flip Model** для **GTA: San Andreas 1.0 US**, **SA-MP (0.3.7 R1–R5, 0.3.DL)** и **open.mp**.
 
 Убирает узкие места DirectX 9 2004 года (удваивает FPS в толпе игроков и срезает инпут-лаг через NVIDIA Reflex / ULL-DX11) и добавляет современный 3D-пайплайн графики поверх оригинального движка — без влияния на 2D-чат, ники, диалоги и HUD.
 
@@ -142,5 +146,9 @@ build.bat
 
 ## Ссылки
 
+- **Оптимизация CPU и движка:** [ModernFpsBoost](https://github.com/xKumorio/ModernFpsBoost) — 60+ SSE2/SSE4.1 фиксов и встроенные профайлеры Lua/SA-MP/фризов (идеально работает в связке с ModernDisplay)
 - **Тема на BlastHack:** https://www.blast.hk/threads/259505/
+- **Discord (баги и предложения):** https://discord.gg/zXYwGDajBh
+- **Telegram:** https://t.me/softik_inquisitor
+- **YouTube:** https://www.youtube.com/@softikq
 - **Автор:** Softik Inquisitor — https://vk.ru/miurawr
