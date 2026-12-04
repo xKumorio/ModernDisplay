@@ -323,8 +323,9 @@ float3 EvalTrilogyWater(float3 surfacePosW, float3 floorPosW, float3 V, float su
 	float3 deepCol    = lerp(float3(0.008f, 0.052f, 0.095f), float3(0.012f, 0.032f, 0.048f), rainCloud) * nightScale;
 	deepCol *= lerp(float3(1.0f, 1.0f, 1.0f), saturate(skylightCol.rgb * 1.35f + 0.15f), 0.35f);
 
-	// Preserve GTA:SA's original water texture & submerged geometry near shore, smoothly transitioning into deep water
-	float depthT = 1.0f - exp(-max(waterDepth, 0.0f) * 0.24f);
+	// Keep original texture/floor clearly readable in shallows (0..5m), and fully absorb ugly deep
+	// GTA:SA seabed drop-off walls & world-edge polygons in deep ocean (>12m) via Beer-Lambert opacity!
+	float depthT = 1.0f - exp(-max(waterDepth, 0.0f) * 0.28f);
 	float3 bodyCol = lerp(shallowCol, deepCol, depthT);
 
 	// Subtle animated sunlight caustics visible through shallow water on floor/submerged objects
@@ -333,8 +334,7 @@ float3 EvalTrilogyWater(float3 surfacePosW, float3 floorPosW, float3 V, float su
 	float3 refractedBase = baseLin * lerp(float3(0.92f, 0.98f, 1.00f), float3(0.48f, 0.78f, 0.86f), depthT);
 	refractedBase += refractedBase * sunColor.rgb * (caustics * causticsMask * 0.75f);
 
-	// Keep original texture/floor clearly readable in shallows & moderate depth, blend gently toward deep ocean color
-	float waterOpacity = lerp(0.28f, 0.76f, depthT);
+	float waterOpacity = lerp(0.24f, 0.98f, depthT);
 	float3 col = lerp(refractedBase, bodyCol, waterOpacity);
 
 	// Subtle wave trough/crest shading so waves have tangible volume
@@ -435,7 +435,7 @@ float EvalRainPlaneAxis(float camAxis, float rayAxis, float3 camP, float3 rayDir
 float3 EvalRainStreaks(float3 rayDir, float viewZ, float rainAmt, float3 baseLit, float underW)
 {
 	float dryMask = 1.0f - saturate(underW * 2.0f);
-	if (rainAmt <= 0.05f || camPosW.w > 0.5f || ssrFlags.z > 0.5f || camPosW.z > 450.0f || dryMask <= 0.01f)
+	if (rainAmt <= 0.05f || camPosW.w > 0.5f || ssrFlags.z > 0.5f || camPosW.z > 950.0f || dryMask <= 0.01f)
 		return float3(0.0f, 0.0f, 0.0f);
 
 	float t = depthTime.z;
@@ -537,7 +537,7 @@ float3 EvalSunLightShafts(float2 uv, int2 pix, float underW)
 	float dryMask = 1.0f - saturate(underW * 2.0f);
 	float dirFade = smoothstep(0.12f, 0.48f, sunPosScreen.w);
 	if (csmWorldTexel.w <= 0.01f || sunPosScreen.z < 0.5f || dirFade <= 0.001f ||
-	    camPosW.w > 0.5f || ssrFlags.z > 0.5f || camPosW.z > 450.0f || lightMeta.w > 0.75f || dryMask <= 0.01f)
+	    camPosW.w > 0.5f || ssrFlags.z > 0.5f || camPosW.z > 950.0f || lightMeta.w > 0.75f || dryMask <= 0.01f)
 		return float3(0.0f, 0.0f, 0.0f);
 
 	float2 toSun = sunPosScreen.xy - uv;
@@ -598,7 +598,18 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	float3 rayDir  = relPosW / max(distW, 1e-4f);
 	float3 V       = -rayDir;
 
-	if (skyCov >= 0.995f) {
+	float4 matEnc = g_matMask.Load(int3(pix, 0));
+	uint packedMat = (uint)(matEnc.a * 65535.0f + 0.5f);
+	uint matTag    = packedMat >> 12u;
+	float tagCov   = (weatherParams.z > 0.5f) ? saturate((float)((packedMat >> 7u) & 31u) / 31.0f) : 1.0f;
+	float matRough = (float)(packedMat & 127u) / 127.0f;
+
+	// Open-ocean water renders with ZWRITE=0 over sky depth (no seabed mesh below):
+	// never early-out as sky; intersect the horizontal water plane Z = waterParams.x instead!
+	const bool isOpenOcean = (skyCov >= 0.995f) && (matTag == 3u) && (waterParams.y > 0.5f) &&
+	                         (underW < 0.5f) && (camPosW.z > waterParams.x + 0.02f) && (rayDir.z < -0.001f);
+
+	if (skyCov >= 0.995f && !isOpenOcean) {
 		int nLights = (int)(lightMeta.x + 0.5f);
 		if (nLights > 0 && featureFlags2.y > 0.001f) {
 			float nightBoost = lerp(0.50f, 1.05f, lightMeta.w);
@@ -655,11 +666,16 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 
 	float3 rawSrgb = rawCol.rgb;
 	float3 colorLin = SrgbToLinear(rawSrgb);
-	float4 matEnc = g_matMask.Load(int3(pix, 0));
-	uint packedMat = (uint)(matEnc.a * 65535.0f + 0.5f);
-	uint matTag    = packedMat >> 12u;
-	float tagCov   = (weatherParams.z > 0.5f) ? saturate((float)((packedMat >> 7u) & 31u) / 31.0f) : 1.0f;
-	float matRough = (float)(packedMat & 127u) / 127.0f;
+	if (isOpenOcean) {
+		float tOcean = min((waterParams.x - camPosW.z) / rayDir.z, depthTime.y * 0.99f);
+		relPosW = rayDir * max(tOcean, 0.1f);
+		posW    = camPosW.xyz + relPosW;
+		distW   = length(relPosW);
+		viewZ   = distW;
+		skyCov  = 0.0f;
+		fgCov   = 1.0f;
+		tagCov  = 1.0f;
+	}
 	float3 encN   = matEnc.rgb * 2.0f - 1.0f;
 	float  eLen2  = dot(encN, encN);
 	float3 geomN  = ReconstructNormalFromDepth(pix, relPosW);
@@ -693,7 +709,11 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		float  wDepth   = 2.2f;
 		// GTA:SA water renders with ZWRITEENABLE=0, so hwDepth holds the seabed/submerged object behind the water!
 		// Intersect the view ray with the horizontal water plane Z = waterParams.x to get exact surface pos & true water depth.
-		if (camPosW.z > waterParams.x + 0.02f && rayDir.z < -0.001f) {
+		if (isOpenOcean) {
+			surfDist = distW;
+			surfPosW = posW;
+			wDepth   = 40.0f;
+		} else if (camPosW.z > waterParams.x + 0.02f && rayDir.z < -0.001f) {
 			float tPlane = (waterParams.x - camPosW.z) / rayDir.z;
 			if (tPlane > 0.1f && tPlane <= distW + 1.5f) {
 				surfDist = tPlane;
@@ -863,10 +883,11 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 	}
 
 	// 4) Cinema Atmospheric Aerial Perspective + Seamless Far-Clip Horizon Dissolve
-	//    (Strictly outdoors: never melts SA-MP sky interiors Z > 450m into outdoor sky!)
+	//    (Strictly outdoors: keep fog active across full aircraft flight ceiling up to 950m,
+	//     only gating SA-MP sky-box interiors above Z > 950m!)
 	float farDissolveOut = 0.0f;
 	[branch]
-	if (fogColor.w > 0.001f && camPosW.w < 0.5f && camPosW.z <= 450.0f && underW < 0.99f) {
+	if (fogColor.w > 0.001f && camPosW.w < 0.5f && camPosW.z <= 950.0f && underW < 0.99f) {
 		float farZ = max(depthTime.y, 120.0f);
 		float dFog = max(distW - max(fogParams.z, 22.0f), 0.0f);
 

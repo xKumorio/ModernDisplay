@@ -131,8 +131,9 @@ public:
 	bool                      IsGpuWritten() const { return m_gpuWritten; }
 	bool                      AutogenMips() const { return m_autogenMips; }
 	D11Texture9              *OwnerTex() const { return m_ownerTex; }
+	D11CubeTexture9          *OwnerCube() const { return m_ownerCube; }
 	void                      MarkGpuWritten();
-	void                      SetDirtyCmdSeq(uint32_t seq) { m_dirtyCmdSeq = seq; }
+	void                      SetDirtyCmdSeq(uint32_t seq);
 	uint32_t                  DirtyCmdSeq() const { return m_dirtyCmdSeq; }
 	std::vector<uint8_t>     &CpuBuf() { return m_cpuBuf; }
 	int                       CpuPitch() const { return m_cpuPitch; }
@@ -225,6 +226,9 @@ public:
 	D3DPOOL                   Pool() const { return m_pool; }
 	DWORD                     Usage() const { return m_usage; }
 	bool                      NeedsCpuConv() const { return m_fi.needsCpuConv; }
+	bool                      AutogenMips() const { return m_autogenMips; }
+	void                      MarkMipGenDirty() { if (m_autogenMips) m_mipGenDirty = true; }
+	bool                      ConsumeMipGenDirty() { if (!m_mipGenDirty) return false; m_mipGenDirty = false; return true; }
 	uint32_t                  m_lastRetainFrame = 0;
 	inline static const void *s_vtbl = nullptr;
 
@@ -269,6 +273,7 @@ private:
 	D3DPOOL                   m_pool;
 	FormatInfo                m_fi;
 	bool                      m_autogenMips;
+	bool                      m_mipGenDirty = false;
 	bool                      m_poolable = false;
 	uint8_t                   m_texMatClass = 0xFFu;
 	bool                      m_allowAutoNormal = true;
@@ -283,7 +288,7 @@ private:
 class D11CubeTexture9 final : public IDirect3DCubeTexture9 {
 public:
 	D11CubeTexture9(D3D11Device9 *dev, UINT edge, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
-	                ID3D11Texture2D *d3dTex, ID3D11ShaderResourceView *srv, const FormatInfo &fi);
+	                ID3D11Texture2D *d3dTex, ID3D11ShaderResourceView *srv, const FormatInfo &fi, bool autogenMips = false);
 	~D11CubeTexture9();
 
 	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObj) override;
@@ -305,7 +310,7 @@ public:
 	DWORD   STDMETHODCALLTYPE GetLevelCount() override { return m_levels; }
 	HRESULT STDMETHODCALLTYPE SetAutoGenFilterType(D3DTEXTUREFILTERTYPE) override { return S_OK; }
 	D3DTEXTUREFILTERTYPE STDMETHODCALLTYPE GetAutoGenFilterType() override { return D3DTEXF_LINEAR; }
-	void    STDMETHODCALLTYPE GenerateMipSubLevels() override {}
+	void    STDMETHODCALLTYPE GenerateMipSubLevels() override;
 	HRESULT STDMETHODCALLTYPE GetLevelDesc(UINT Level, D3DSURFACE_DESC *pDesc) override;
 	HRESULT STDMETHODCALLTYPE GetCubeMapSurface(D3DCUBEMAP_FACES FaceType, UINT Level, IDirect3DSurface9 **ppCubeMapSurface) override;
 	HRESULT STDMETHODCALLTYPE LockRect(D3DCUBEMAP_FACES FaceType, UINT Level, D3DLOCKED_RECT *pLockedRect, CONST RECT *pRect, DWORD Flags) override;
@@ -314,6 +319,9 @@ public:
 
 	ID3D11Texture2D          *D3DTex() const { return m_tex; }
 	ID3D11ShaderResourceView *Srv() const { return m_srv; }
+	bool                      AutogenMips() const { return m_autogenMips; }
+	void                      MarkMipGenDirty() { if (m_autogenMips) m_mipGenDirty = true; }
+	bool                      ConsumeMipGenDirty() { if (!m_mipGenDirty) return false; m_mipGenDirty = false; return true; }
 	uint32_t                  m_lastRetainFrame = 0;
 	inline static const void *s_vtbl = nullptr;
 
@@ -325,6 +333,8 @@ private:
 	D3DFORMAT                 m_fmt;
 	D3DPOOL                   m_pool;
 	FormatInfo                m_fi;
+	bool                      m_autogenMips = false;
+	bool                      m_mipGenDirty = false;
 	ID3D11Texture2D          *m_tex = nullptr;
 	ID3D11ShaderResourceView *m_srv = nullptr;
 	std::vector<D11Surface9 *> m_surfaces; // 6 * m_levels

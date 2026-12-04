@@ -91,23 +91,45 @@ void cs_ssr_trace(uint3 dtid : SV_DispatchThreadID)
 		return;
 	}
 
-	float hwD = g_hwDepth.SampleLevel(g_smpPoint, uv, 0);
-	float viewZ = g_linDepth.SampleLevel(g_smpPoint, uv, 0);
-	if (hwD >= 0.9998f || viewZ > 220.0f) {
-		g_outSsr[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
-		return;
-	}
-
-	float3 relPosW = ReconstructRelWorldPos(uv, hwD);
-	float3 posW    = camPosW.xyz + relPosW;
 	float4 matEnc = g_matMask.SampleLevel(g_smpPoint, uv, 0);
 	uint   srcTag = ((uint)(matEnc.a * 65535.0f + 0.5f)) >> 12u;
+
+	float hwD = g_hwDepth.SampleLevel(g_smpPoint, uv, 0);
+	float viewZ = g_linDepth.SampleLevel(g_smpPoint, uv, 0);
+	float3 relPosW;
+	float3 posW;
+	float3 N;
+	if (srcTag == 3u && camPosW.z > 0.02f) {
+		// GTA:SA water renders with ZWRITE=0, so hwD holds the seabed (or sky on open ocean).
+		// Always start water SSR on the true horizontal water plane Z = 0.0, never on the seabed!
+		float3 wRay = normalize(ReconstructRelWorldPos(uv, 0.5f));
+		if (wRay.z >= -0.001f) {
+			g_outSsr[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+			return;
+		}
+		float tWater = -camPosW.z / wRay.z;
+		if (tWater <= 0.1f || tWater > 220.0f) {
+			g_outSsr[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+			return;
+		}
+		relPosW = wRay * tWater;
+		posW    = camPosW.xyz + relPosW;
+		viewZ   = tWater;
+		N       = float3(0.0f, 0.0f, 1.0f);
+	} else {
+		if (hwD >= 0.9998f || viewZ > 220.0f) {
+			g_outSsr[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+			return;
+		}
+		relPosW = ReconstructRelWorldPos(uv, hwD);
+		posW    = camPosW.xyz + relPosW;
+		float3 encN = matEnc.rgb * 2.0f - 1.0f;
+		float3 geomN = ReconstructNormalFromDepthUv(uv, relPosW);
+		N = (dot(encN, encN) > 0.15f) ? normalize(encN) : geomN;
+		if (dot(N, normalize(-relPosW)) < -0.25f) N = geomN;
+	}
 	bool   rejectPedHit = (srcTag == 1u || srcTag == 4u || srcTag == 7u);
-	float3 encN = matEnc.rgb * 2.0f - 1.0f;
-	float3 geomN = ReconstructNormalFromDepthUv(uv, relPosW);
-	float3 N = (dot(encN, encN) > 0.15f) ? normalize(encN) : geomN;
 	float3 V = normalize(-relPosW);
-	if (dot(N, V) < -0.25f) N = geomN;
 
 	// Subtle animated raindrop wobble ONLY on wet puddles/water (NEVER on car roofs/hoods/glass!)
 	if (!rejectPedHit && ssrParams.z > 0.04f && N.z > 0.85f && viewZ < 20.0f) {
@@ -476,9 +498,9 @@ void cs_ssr_composite(uint3 dtid : SV_DispatchThreadID)
 		float ndotv = 0.5f;
 		if (ssrParams.y < 0.5f && (conf < 0.99f || centerTag == 1u || centerTag == 7u)) {
 			float hwD = g_hwDepth.Load(int3(dtid.xy, 0));
-			float3 relPosW = ReconstructRelWorldPos(uv, hwD);
+			float3 relPosW = (centerTag == 3u) ? ReconstructRelWorldPos(uv, 0.5f) : ReconstructRelWorldPos(uv, hwD);
 			float3 encN = centerMat.rgb * 2.0f - 1.0f;
-			float3 N = (dot(encN, encN) > 0.15f) ? normalize(encN) : ReconstructNormalFromDepthUv(uv, relPosW);
+			float3 N = (centerTag == 3u) ? float3(0.0f, 0.0f, 1.0f) : ((dot(encN, encN) > 0.15f) ? normalize(encN) : ReconstructNormalFromDepthUv(uv, relPosW));
 			float3 V = normalize(-relPosW);
 			if (dot(N, V) < -0.25f) N = -N;
 			ndotv = saturate(dot(N, V));

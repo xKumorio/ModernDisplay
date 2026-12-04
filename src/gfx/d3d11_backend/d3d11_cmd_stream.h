@@ -670,7 +670,7 @@ private:
 	ID3D11DepthStencilState *ResolveDepthState();
 	ID3D11RasterizerState   *ResolveRastState();
 	ID3D11SamplerState      *ResolveSampler(UINT s);
-	ID3D11InputLayout       *ResolveInputLayout(bool batch2d);
+	ID3D11InputLayout       *ResolveInputLayout(bool batch2d, bool forceFfp3d = false);
 	ID3D11PixelShader       *SelectFfpPixelShader(uint32_t boundMask, uint32_t activeStages, uint32_t projMask, bool isRhw, uint32_t &outSmpMask) const;
 
 	void BuildFfpVsDrawCB(FfpVsDrawCBData &out, bool isRhw);
@@ -863,6 +863,8 @@ private:
 	bool                      m_msaaActive            = false;
 	bool                      m_repResolvedMsaa       = false;
 	bool                      m_repEverUsedMsaa       = false;
+	ID3D11Texture2D          *m_repSceneIntzDepth     = nullptr;
+	int                       m_extIntzFramesLeft     = 0;
 	uint32_t                  m_jitterPhase           = 0;
 	bool                      m_execJitterActive      = false;
 	float                     m_execJitterPxX         = 0.0f;
@@ -1028,6 +1030,8 @@ private:
 	bool m_dirtyInvVP     = true;
 	bool m_hasCachedInvVP = false;
 	float m_cachedInvVP[16] = {};
+	bool m_hasExecSceneInvVP = false;
+	float m_execSceneInvVP[16] = {};
 
 	CbSlice  m_curFfpFrameSlice;
 	CbSlice  m_curFfpDrawSlice;

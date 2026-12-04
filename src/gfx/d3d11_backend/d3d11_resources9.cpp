@@ -517,6 +517,15 @@ void D11Surface9::MarkGpuWritten()
 		m_dev->DropTexLockScratchOwner(this);
 }
 
+void D11Surface9::SetDirtyCmdSeq(uint32_t seq)
+{
+	m_dirtyCmdSeq = seq;
+	if (m_ownerTex && m_subresource == 0u)
+		m_ownerTex->MarkMipGenDirty();
+	else if (m_ownerCube)
+		m_ownerCube->MarkMipGenDirty();
+}
+
 void D11Surface9::UpdateMainTargets(ID3D11Texture2D *tex, ID3D11RenderTargetView *rtv,
                                     ID3D11DepthStencilView *dsv, ID3D11ShaderResourceView *srv,
                                     UINT w, UINT h)
@@ -1070,8 +1079,10 @@ HRESULT STDMETHODCALLTYPE D11Texture9::GetDevice(IDirect3DDevice9 **ppDevice)
 
 void STDMETHODCALLTYPE D11Texture9::GenerateMipSubLevels()
 {
-	if (m_autogenMips && m_dev && m_srv)
+	if (m_autogenMips && m_dev && m_srv) {
+		m_mipGenDirty = false;
 		m_dev->RecordGenerateMips(this, m_srv);
+	}
 }
 
 D11Surface9 *D11Texture9::Surface(UINT level)
@@ -1154,9 +1165,9 @@ HRESULT STDMETHODCALLTYPE D11Texture9::UnlockRect(UINT Level)
 // ============================================================================
 
 D11CubeTexture9::D11CubeTexture9(D3D11Device9 *dev, UINT edge, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
-                                 ID3D11Texture2D *d3dTex, ID3D11ShaderResourceView *srv, const FormatInfo &fi)
+                                 ID3D11Texture2D *d3dTex, ID3D11ShaderResourceView *srv, const FormatInfo &fi, bool autogenMips)
 	: m_dev(dev), m_edge(edge), m_levels(levels), m_usage(usage), m_fmt(fmt), m_pool(pool),
-	  m_fi(fi), m_tex(d3dTex), m_srv(srv)
+	  m_fi(fi), m_autogenMips(autogenMips), m_tex(d3dTex), m_srv(srv)
 {
 	if (!s_vtbl) s_vtbl = *(const void *const *)this;
 	m_surfaces.resize((size_t)m_levels * 6u, nullptr);
@@ -1202,6 +1213,14 @@ HRESULT STDMETHODCALLTYPE D11CubeTexture9::GetDevice(IDirect3DDevice9 **ppDevice
 	*ppDevice = m_dev;
 	m_dev->AddRef();
 	return S_OK;
+}
+
+void STDMETHODCALLTYPE D11CubeTexture9::GenerateMipSubLevels()
+{
+	if (m_autogenMips && m_dev && m_srv) {
+		m_mipGenDirty = false;
+		m_dev->RecordGenerateMipsCube(this, m_srv);
+	}
 }
 
 HRESULT STDMETHODCALLTYPE D11CubeTexture9::GetLevelDesc(UINT Level, D3DSURFACE_DESC *pDesc)

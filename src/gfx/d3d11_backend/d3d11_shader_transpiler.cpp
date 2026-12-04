@@ -28,7 +28,7 @@ struct CachedEntry {
 std::unordered_map<uint64_t, CachedEntry> g_shaderCache;
 
 constexpr uint32_t kDiskCacheMagic   = 0x4353444Du; // 'MDSC'
-constexpr uint32_t kDiskCacheVersion = 2u;
+constexpr uint32_t kDiskCacheVersion = 3u;
 
 struct DiskCacheHeader {
 	uint32_t magic;
@@ -497,6 +497,8 @@ std::string RegNameRead(const TranspileState &st, const ParsedParam &p)
 				snprintf(buf, sizeof(buf), (ui == 0) ? "inp.col0" : "inp.col1");
 			else if (u == D3DDECLUSAGE_TEXCOORD && ui < 8)
 				snprintf(buf, sizeof(buf), "inp.tex%u", ui);
+			else if (u == D3DDECLUSAGE_FOG)
+				snprintf(buf, sizeof(buf), "float4(inp.fog, inp.fog, inp.fog, 1.0f)");
 			else
 				snprintf(buf, sizeof(buf), "float4(0,0,0,1)");
 			return buf;
@@ -815,7 +817,8 @@ bool GenerateHlslFromD3D9(const std::vector<ParsedInst> &insts, TranspileState &
 	} else {
 		h += "cbuffer D3D9PsMeta : register(b13) {\n"
 		     "    float4 psFogColor;\n"
-		     "    uint4  psAlphaFog; // x=alphaFunc(0..8) | (fogEn<<8), y=asuint(alphaRef)\n"
+		     "    uint4  psAlphaFog;   // x=alphaFunc(0..8) | (fogEn<<8) | (matMaskMode<<9), y=asuint(alphaRef)\n"
+		     "    float4 psMatMaskVal; // (0.5, 0.5, 0.5, packedMatTag) when SV_TARGET4 is 3D MatMask\n"
 		     "};\n\n";
 		for (uint32_t s = 0; s < 16; ++s) {
 			if (!(st.samplerMask & (1u << s))) continue;
@@ -1238,10 +1241,10 @@ bool GenerateHlslFromD3D9(const std::vector<ParsedInst> &insts, TranspileState &
 			h += "    o.col0 = saturate(o.col0);\n"
 			     "    o.col1 = saturate(o.col1);\n";
 		}
-		// RenderWare D3D9 skinning VS (d3d9vertexshader.c) leaves the normalized local-space skinned normal in r5.xyz.
-		// Recover World = transpose(c[0..3]) * vsInvViewProj and export true smooth per-vertex world normal in o.tex7!
+		// RenderWare D3D9 SM 1.1 skinning VS (d3d9vertexshader.c) leaves the normalized local-space skinned normal in r5.xyz.
+		// Restrict strictly to SM 1.x so custom SM 2/3 shaders (e.g. Arizona PedSnow/VehicleRendering) never clobber o.tex7!
 		bool hasSkinNormal = false;
-		{
+		if (st.majorVer == 1) {
 			bool hasPos = false, hasIdx = false, hasNorm = false;
 			for (const auto &decl : metaOut.vsInputs) {
 				if (decl.usage == D3DDECLUSAGE_POSITION && decl.vReg == 0) hasPos = true;
@@ -1288,7 +1291,7 @@ bool GenerateHlslFromD3D9(const std::vector<ParsedInst> &insts, TranspileState &
 		     "    }\n";
 		h += "    PsOut _po;\n"
 		     "    _po.c0 = oC0;\n"
-		     "    _po.coverage = oC0;\n";
+		     "    _po.coverage = ((psAlphaFog.x & 512u) != 0u) ? psMatMaskVal : oC0;\n";
 		if (st.psColorOutSeen[1]) h += "    _po.c1 = oC1;\n";
 		if (st.psColorOutSeen[2]) h += "    _po.c2 = oC2;\n";
 		if (st.psColorOutSeen[3]) h += "    _po.c3 = oC3;\n";

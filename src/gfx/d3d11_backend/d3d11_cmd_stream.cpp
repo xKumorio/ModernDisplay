@@ -118,6 +118,7 @@ struct VsMetaCBData {
 struct PsMetaCBData {
 	float    psFogColor[4];
 	uint32_t psAlphaFog[4];
+	float    psMatMaskVal[4];
 };
 
 struct UtilCBData {
@@ -190,6 +191,32 @@ static inline void MatMul4x4_DoubleToFloat(const float a[16], const float b[16],
 			                         a3 * (double)b[12 + c]);
 		}
 	}
+}
+
+// Recover and validate a 3D affine World matrix from custom VS c0..c3 = transpose(WVP) using inv(View * Proj).
+// Rejects non-WVP shaders (skyboxes, fullscreen post-effects, custom param layouts) via strict 4th-column & scale checks.
+static inline bool RecoverCustomVsWorldMatrix(const float vsConstF[256][4], const float invVP[16], float outWorld[16])
+{
+	float wvp[16];
+	for (int r = 0; r < 4; ++r) {
+		for (int c = 0; c < 4; ++c) {
+			const float v = vsConstF[c][r];
+			if (!std::isfinite(v)) return false;
+			wvp[r * 4 + c] = v;
+		}
+	}
+	MatMul4x4_DoubleToFloat(wvp, invVP, outWorld);
+	for (int i = 0; i < 16; ++i)
+		if (!std::isfinite(outWorld[i])) return false;
+	const float colErr = fabsf(outWorld[3]) + fabsf(outWorld[7]) + fabsf(outWorld[11]) + fabsf(outWorld[15] - 1.0f);
+	if (colErr > 0.08f) return false;
+	const float sx = outWorld[0] * outWorld[0] + outWorld[1] * outWorld[1] + outWorld[2] * outWorld[2];
+	const float sy = outWorld[4] * outWorld[4] + outWorld[5] * outWorld[5] + outWorld[6] * outWorld[6];
+	const float sz = outWorld[8] * outWorld[8] + outWorld[9] * outWorld[9] + outWorld[10] * outWorld[10];
+	if (sx < 1e-6f || sy < 1e-6f || sz < 1e-6f || sx > 4e6f || sy > 4e6f || sz > 4e6f) return false;
+	outWorld[3] = outWorld[7] = outWorld[11] = 0.0f;
+	outWorld[15] = 1.0f;
+	return true;
 }
 
 // Fast upper 3x3 inverse-transpose with orthonormal & uniform-scale fast paths (~98% of GTA:SA objects).
@@ -1315,8 +1342,11 @@ ID3D11BlendState *D3D11Executor::ResolveBlendState()
 	                            ((m_mat.Diffuse.a < 0.99f) || (m_rs[D3DRS_SPECULARENABLE] != 0) || (m_tss[1][D3DTSS_COLOROP] > D3DTOP_DISABLE));
 	const bool useA2c = ShouldUseA2c();
 	const bool isSkinnedPed = (m_vs != nullptr && m_rs[D3DRS_ZWRITEENABLE] != 0);
-	const bool matMaskWrite = trackMatMask && !isRhw && !additiveBlend && m_ps == nullptr && (m0 & 7u) != 0 &&
-	                          (((!blendEn || useA2c) && m_rs[D3DRS_ZWRITEENABLE] != 0) || isVehicleGlass || isWaterDraw || isSkinnedPed);
+	const bool customPs3dMat = (m_ps != nullptr && m_rs[D3DRS_ZWRITEENABLE] != 0 &&
+	                            (!blendEn || isWaterDraw || isSkinnedPed || isVehicleGlass));
+	const bool matMaskWrite = trackMatMask && !isRhw && !additiveBlend && (m0 & 7u) != 0 &&
+	                          ((m_ps == nullptr && (((!blendEn || useA2c) && m_rs[D3DRS_ZWRITEENABLE] != 0) || isVehicleGlass || isWaterDraw || isSkinnedPed)) ||
+	                           customPs3dMat);
 
 	bool hudTrackActive = false;
 	if (trackHud && (m0 & 7u)) {
@@ -1510,6 +1540,18 @@ ID3D11RasterizerState *D3D11Executor::ResolveRastState()
 	return m_curRast;
 }
 
+static inline bool IsTexRtOrDepth(const D11Texture9 *t)
+{
+	if (!t) return true; // cubemap or unbound -> never force 16x AF upgrade
+	if ((t->Usage() & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) != 0) return true;
+	const D3DFORMAT f = t->Format();
+	return f == D3DFMT_D24S8 || f == D3DFMT_D24X8 || f == D3DFMT_D16 || f == D3DFMT_D32 ||
+	       f == (D3DFORMAT)MAKEFOURCC('I', 'N', 'T', 'Z') ||
+	       f == (D3DFORMAT)MAKEFOURCC('D', 'F', '2', '4') ||
+	       f == (D3DFORMAT)MAKEFOURCC('D', 'F', '1', '6') ||
+	       f == (D3DFORMAT)MAKEFOURCC('R', 'A', 'W', 'Z');
+}
+
 ID3D11SamplerState *D3D11Executor::ResolveSampler(UINT s)
 {
 	if (!(m_dirtySamplers & (1u << s)) && m_curSmp[s]) return m_curSmp[s];
@@ -1521,11 +1563,12 @@ ID3D11SamplerState *D3D11Executor::ResolveSampler(UINT s)
 	DWORD af   = m_ss[s][D3DSAMP_MAXANISOTROPY];
 	float lodBias = DwordToFloat(m_ss[s][D3DSAMP_MIPMAPLODBIAS]);
 
-	// Upgrade 3D world samplers to crisp 16x Anisotropic Filtering + trilinear mip filtering!
-	// Strictly gated to main 3D color target; clamp lodBias >= 0 at taa=0 so unmipped/fine textures never shimmer.
+	// Upgrade 3D world material samplers to crisp 16x Anisotropic Filtering + trilinear mip filtering!
+	// Strictly gated to regular 2D textures on the main 3D color target (never touch shadow depth maps,
+	// render-target textures, or cubemaps!); clamp lodBias >= 0 at taa=0 so fine textures never shimmer.
 	const bool is3dWorld = !m_sawSnapshot && !m_execFrontEnd && (!m_vdecl || !m_vdecl->IsRhw()) &&
 	                       m_execSlot >= 0 && m_execSlot < 2 && m_curRtTex[0] == m_slotColorTex[m_execSlot];
-	if (is3dWorld && g_cfg.trilogyEnabled && g_cfg.anisoLevel > 1 &&
+	if (is3dWorld && !IsTexRtOrDepth(m_texObj[s]) && g_cfg.trilogyEnabled && g_cfg.anisoLevel > 1 &&
 	    minF >= D3DTEXF_LINEAR && magF >= D3DTEXF_LINEAR) {
 		minF = D3DTEXF_ANISOTROPIC;
 		magF = D3DTEXF_ANISOTROPIC;
@@ -1585,15 +1628,17 @@ ID3D11SamplerState *D3D11Executor::ResolveSampler(UINT s)
 	return smp;
 }
 
-ID3D11InputLayout *D3D11Executor::ResolveInputLayout(bool batch2d)
+ID3D11InputLayout *D3D11Executor::ResolveInputLayout(bool batch2d, bool forceFfp3d)
 {
 	if (!m_vdecl) return nullptr;
-	if (!batch2d && !m_dirtyLayout && m_curIl) return m_curIl;
-	if (batch2d && !m_dirtyBatchLayout && m_curBatchIl) return m_curBatchIl;
+	if (!forceFfp3d) {
+		if (!batch2d && !m_dirtyLayout && m_curIl) return m_curIl;
+		if (batch2d && !m_dirtyBatchLayout && m_curBatchIl) return m_curBatchIl;
+	}
 
-	const bool customVS = (!batch2d && m_vs != nullptr);
+	const bool customVS = (!batch2d && !forceFfp3d && m_vs != nullptr);
 	const uint64_t vsKey = customVS ? m_vs->Compiled().hash :
-	                       (batch2d ? 3ULL : (m_vdecl->IsRhw() ? 2ULL : 1ULL));
+	                       (forceFfp3d ? 1ULL : (batch2d ? 3ULL : (m_vdecl->IsRhw() ? 2ULL : 1ULL)));
 	const uint64_t key = m_vdecl->Hash() ^ (vsKey * 0x9E3779B97F4A7C15ULL);
 
 	auto it = m_layoutCache.find(key);
@@ -1661,8 +1706,9 @@ ID3D11InputLayout *D3D11Executor::ResolveInputLayout(bool batch2d)
 				bc = kFfp2dBatchVS;
 				bcSize = sizeof(kFfp2dBatchVS);
 			} else {
-				bc = m_vdecl->IsRhw() ? (const void *)kFfp2dVS : (const void *)kFfp3dVS;
-				bcSize = m_vdecl->IsRhw() ? sizeof(kFfp2dVS) : sizeof(kFfp3dVS);
+				const bool use2d = !forceFfp3d && m_vdecl->IsRhw();
+				bc = use2d ? (const void *)kFfp2dVS : (const void *)kFfp3dVS;
+				bcSize = use2d ? sizeof(kFfp2dVS) : sizeof(kFfp3dVS);
 			}
 		}
 
@@ -1670,17 +1716,19 @@ ID3D11InputLayout *D3D11Executor::ResolveInputLayout(bool batch2d)
 			m_layoutCache.emplace(key, il);
 			++m_profPsoCreates;
 		} else {
-			Log("D3D11Backend: CreateInputLayout failed (customVS=%d, batch2d=%d, elems=%u)",
-			    customVS ? 1 : 0, batch2d ? 1 : 0, (unsigned)descs.size());
+			Log("D3D11Backend: CreateInputLayout failed (customVS=%d, batch2d=%d, forceFfp3d=%d, elems=%u)",
+			    customVS ? 1 : 0, batch2d ? 1 : 0, forceFfp3d ? 1 : 0, (unsigned)descs.size());
 		}
 	}
 
-	if (batch2d) {
-		m_dirtyBatchLayout = false;
-		m_curBatchIl = il;
-	} else {
-		m_dirtyLayout = false;
-		m_curIl = il;
+	if (!forceFfp3d) {
+		if (batch2d) {
+			m_dirtyBatchLayout = false;
+			m_curBatchIl = il;
+		} else {
+			m_dirtyLayout = false;
+			m_curIl = il;
+		}
 	}
 	return il;
 }
@@ -2160,6 +2208,39 @@ void D3D11Executor::EnsureCustomPsCbSlices()
 			g_cfg.trilogyEnabled && !m_sawSnapshot && !m_execFrontEnd &&
 			m_execCsmCam && !m_execCsmCam->inInterior && (g_cfg.fogIntensity > 0.01f);
 		if (m_rs[D3DRS_FOGENABLE] && !suppressVanillaFog && m_ps && m_ps->Compiled().majorVer < 3) af |= 256u;
+		if (g_cfg.trilogyEnabled && !m_sawSnapshot && !m_execFrontEnd) {
+			af |= 512u;
+			const uint8_t baseTag = m_matTag & 3u;
+			D11Texture9 *t0 = m_texObj[0];
+			const uint8_t texCls = (t0 && t0->IsTexClassified()) ? t0->TexMatClass() : 0u;
+			uint8_t effTag = baseTag;
+			if (m_vs && m_vs->Compiled().usesRelativeConst) {
+				effTag = 2u; // Skinned ped shader (e.g. PedSnow / custom skinned characters)
+			} else if ((m_matTag & 0x10u) != 0u) {
+				effTag = (texCls == 8u) ? 8u : 6u;
+			} else if (baseTag == 3u) {
+				effTag = 3u; // Water
+			} else if (baseTag == 1u && (m_matTag & 8u) == 0u) {
+				const bool blendEn = (m_rs[D3DRS_ALPHABLENDENABLE] != 0);
+				const bool addB = blendEn && (m_rs[D3DRS_DESTBLEND] == D3DBLEND_ONE);
+				if (blendEn && !addB && (texCls == 7u || m_mat.Diffuse.a < 0.96f)) effTag = 4u;
+				else if (texCls == 8u) effTag = 8u;
+				else if (texCls == 10u) effTag = 0u;
+				else if (texCls == 6u) effTag = 6u;
+				else effTag = 1u;
+			} else if (baseTag == 1u && (m_matTag & 8u) != 0u) {
+				effTag = 7u;
+			} else if ((m_matTag & 4u) != 0u) {
+				effTag = 9u;
+			} else if (texCls != 0u) {
+				effTag = texCls;
+			}
+			const uint32_t packed16 = (((uint32_t)(effTag & 0xFu)) << 12u) | (31u << 7u);
+			cb.psMatMaskVal[0] = 0.5f;
+			cb.psMatMaskVal[1] = 0.5f;
+			cb.psMatMaskVal[2] = 0.5f;
+			cb.psMatMaskVal[3] = (float)packed16 * (1.0f / 65535.0f);
+		}
 		float refA = (float)(m_rs[D3DRS_ALPHAREF] & 0xFFu) * (1.0f / 255.0f);
 		uint32_t refBits = 0; memcpy(&refBits, &refA, 4);
 		cb.psAlphaFog[0] = af;
@@ -3686,7 +3767,12 @@ void D3D11Executor::FlushChunk(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *c
 			break;
 		}
 		case ReplayKind::GenerateMips:
-			if (op.u.genMips.srv) ctx->GenerateMips(op.u.genMips.srv);
+			if (op.u.genMips.srv) {
+				ID3D11RenderTargetView *nullRtvs[5] = {};
+				ctx->OMSetRenderTargets(5, nullRtvs, nullptr);
+				ctx->GenerateMips(op.u.genMips.srv);
+				BindReplayTargets(ctx);
+			}
 			break;
 		case ReplayKind::SetTargets: {
 			const auto &p = op.u.targets;
@@ -3709,6 +3795,30 @@ void D3D11Executor::FlushChunk(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *c
 			m_repDsTex = p.dsTex;
 			m_repRtW = p.rtW ? p.rtW : 1u;
 			m_repRtH = p.rtH ? p.rtH : 1u;
+			// External full-resolution scene depth buffer (e.g. INTZ G-Buffer depth bound with main backbuffer):
+			// keep Color + MatMask + INTZ Depth coherently on 1x targets and record the INTZ depth for Snapshot3D copy.
+			if (!m_repAfter3dColor && m_execSlot >= 0 && m_execSlot < 2 &&
+			    m_repRtTex[0] == m_slotColorTex[m_execSlot] &&
+			    m_repDsTex != nullptr && m_slotDepthTex[m_execSlot] != nullptr &&
+			    m_repDsTex != m_slotDepthTex[m_execSlot]) {
+				D3D11_TEXTURE2D_DESC ddExt = {}, ddSlot = {};
+				m_repDsTex->GetDesc(&ddExt);
+				m_slotDepthTex[m_execSlot]->GetDesc(&ddSlot);
+				if (ddExt.Width == ddSlot.Width && ddExt.Height == ddSlot.Height &&
+				    ddExt.Format == ddSlot.Format && ddExt.SampleDesc.Count == 1u) {
+					if (m_msaaActive && !m_repResolvedMsaa) {
+						if (m_repEverUsedMsaa)
+							ResolveMsaaColorOnly(ctx, m_execSlot);
+						if (m_repMatMaskRtv) {
+							const float zeroMask[4] = { 0.5f, 0.5f, 0.5f, 0.0f };
+							ctx->ClearRenderTargetView(m_repMatMaskRtv, zeroMask);
+						}
+						m_repResolvedMsaa = true;
+					}
+					m_repSceneIntzDepth = m_repDsTex;
+					m_extIntzFramesLeft = 60;
+				}
+			}
 			BindReplayTargets(ctx);
 			ApplyReplayViewportAndScissor(ctx);
 			break;
@@ -3730,8 +3840,21 @@ void D3D11Executor::FlushChunk(ID3D11DeviceContext *ctx, ID3D11DeviceContext1 *c
 		case ReplayKind::Snapshot3D: {
 			const auto &p = op.u.snap;
 			if (p.slot >= 0 && p.slot < 2) {
-				if (m_msaaActive && !m_repResolvedMsaa)
+				if (m_msaaActive && m_repEverUsedMsaa && !m_repResolvedMsaa)
 					ResolveMsaaTargets(ctx, p.slot);
+				if (m_repSceneIntzDepth && m_slotDepthTex[p.slot]) {
+					ID3D11RenderTargetView *nullRtvs[5] = {};
+					ctx->OMSetRenderTargets(5, nullRtvs, nullptr);
+					for (int s = 0; s < 16; ++s) {
+						if (m_boundSrvTex[s] == m_slotDepthTex[p.slot]) {
+							ID3D11ShaderResourceView *nullSrv = nullptr;
+							ctx->PSSetShaderResources(s, 1, &nullSrv);
+							m_boundSrv[s] = nullptr;
+							m_boundSrvTex[s] = nullptr;
+						}
+					}
+					ctx->CopyResource(m_slotDepthTex[p.slot], m_repSceneIntzDepth);
+				}
 				if (p.copyColor && m_slotColorTex[p.slot] && m_slot3dTex[p.slot])
 					ctx->CopyResource(m_slot3dTex[p.slot], m_slotColorTex[p.slot]);
 				if (p.copyDepth && m_slotDepthTex[p.slot] && m_slotDepthSnapTex[p.slot])
@@ -4890,18 +5013,29 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	m_execResPtr = &execRes;
 	m_execSlot = (resolvedSlot >= 0 && resolvedSlot < 2) ? resolvedSlot : -1;
 	m_execFrontEnd = (csmCam != nullptr && csmCam->frontEnd);
+	m_hasExecSceneInvVP = false;
+	if (csmCam && csmCam->hasViewProj) {
+		double vpD[16], invD[16];
+		for (int k = 0; k < 16; ++k) vpD[k] = (double)csmCam->viewProj[k];
+		if (Invert4x4DoubleCsm(vpD, invD)) {
+			for (int k = 0; k < 16; ++k) m_execSceneInvVP[k] = (float)invD[k];
+			m_hasExecSceneInvVP = true;
+		}
+	}
 
-	m_msaaActive = (!m_execFrontEnd && m_slotMsaaSamples > 1u && m_execSlot >= 0 && m_execSlot < 2 &&
+	if (!isContinuation) {
+		m_repResolvedMsaa = false;
+		m_repEverUsedMsaa = false;
+		m_repSceneIntzDepth = nullptr;
+		if (m_extIntzFramesLeft > 0) --m_extIntzFramesLeft;
+	}
+	m_msaaActive = (!m_execFrontEnd && m_extIntzFramesLeft == 0 && m_slotMsaaSamples > 1u && m_execSlot >= 0 && m_execSlot < 2 &&
 	                m_slotMsaaColorTex[m_execSlot] != nullptr && m_slotMsaaColorRtv[m_execSlot] != nullptr &&
 	                m_slotMsaaDepthDsv[m_execSlot] != nullptr &&
 	                (!g_cfg.trilogyEnabled || (m_slotMsaaColorSrv[m_execSlot] != nullptr && m_slotColorRtv[m_execSlot] != nullptr &&
 	                                           m_slotMsaaDepthSrv[m_execSlot] != nullptr && m_msaaResolvePS != nullptr &&
 	                                           m_msaaResolveCB != nullptr && m_msaaResolveDs != nullptr)));
 	execRes.msaaActive = m_msaaActive;
-	if (!isContinuation) {
-		m_repResolvedMsaa = false;
-		m_repEverUsedMsaa = false;
-	}
 
 	if (csmCam && csmCam->jitterPhases > 0 && csmCam->renderW > 0 && csmCam->renderH > 0) {
 		m_jitterPhase = (m_jitterPhase + 1u) % (uint32_t)csmCam->jitterPhases;
@@ -5225,10 +5359,14 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 			if (p.stage < 16) {
 				bool boundChanged = ((m_texSrv[p.stage] != nullptr) != (p.srv != nullptr));
 				bool objChanged = (m_texObj[p.stage] != p.texObj);
+				const bool wasRtOrDs = IsTexRtOrDepth(m_texObj[p.stage]);
+				const bool nowRtOrDs = IsTexRtOrDepth(p.texObj);
 				AssignRefDeferred(m_texRes[p.stage], p.tex, m_deferredComRel);
 				AssignRefDeferred(m_texSrv[p.stage], p.srv, m_deferredComRel);
 				AssignPrivRefDeferred(m_texObj[p.stage], p.texObj, m_deferredPrivRel);
+				if (wasRtOrDs != nowRtOrDs) m_dirtySamplers |= (1u << p.stage);
 				if ((boundChanged && p.stage < 4) || (objChanged && p.stage == 0)) m_dirtyFfpPs = true;
+				if (objChanged && p.stage == 0) m_dirtyPsMeta = true;
 				if (boundChanged && p.stage == 0 && m_msaaActive) m_dirtyBlend = true;
 			}
 			break;
@@ -5316,9 +5454,11 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				AssignPrivRefDeferred(m_vs, p.vs, m_deferredPrivRel);
 				m_dirtyLayout = true;
 				m_dirtyBatchLayout = true;
+				m_dirtyBlend = true;
 				m_dirtyRast = true;
 				m_dirtyFfpPs = true;
 				m_dirtyVsMeta = true;
+				m_dirtyPsMeta = true;
 				if (m_vs) m_dirtyCustomVsF = true;
 				else { m_dirtyFfpFrame = true; m_dirtyFfpDraw = true; }
 			}
@@ -5572,11 +5712,13 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				m_drawStates.push_back(pkt);
 				m_ops.push_back(op);
 
-				// Record skinned peds / non-batched opaque 3D draws + alpha-tested Z-writing cutout foliage into CSM!
-				// Always include skinned meshes (custom HD ped skins often enable ALPHABLENDENABLE without ALPHATESTENABLE).
-				const bool isSkinnedDraw = (m_vs != nullptr && m_vs->Compiled().vs &&
-				                            m_vs->Compiled().maxConstF >= 4u &&
-				                            m_rs[D3DRS_DESTBLEND] != D3DBLEND_ONE);
+				// Record skinned peds / static custom-VS world meshes / non-batched opaque 3D draws + alpha-tested cutout foliage into CSM!
+				// Always include truly skinned meshes (usesRelativeConst) even if custom HD ped skins enable ALPHABLEND without ALPHATEST.
+				const bool hasCustomVs4 = (m_vs != nullptr && m_vs->Compiled().vs &&
+				                           m_vs->Compiled().maxConstF >= 4u &&
+				                           m_rs[D3DRS_DESTBLEND] != D3DBLEND_ONE);
+				const bool isSkinnedDraw = hasCustomVs4 && m_vs->Compiled().usesRelativeConst;
+				const bool isStaticCustomVs = hasCustomVs4 && !m_vs->Compiled().usesRelativeConst;
 				const bool isCutoutFoliage = (m_rs[D3DRS_ALPHABLENDENABLE] != 0 &&
 				                              m_rs[D3DRS_ALPHATESTENABLE] != 0 &&
 				                              m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS &&
@@ -5585,16 +5727,32 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				                              (m_matTag & 3u) != 1u);
 				if (m_worldRecActive && !m_sawSnapshot && m_csmSlot >= 0 && m_csmSlot < 2 &&
 				    m_curRtTex[0] == m_slotColorTex[m_csmSlot] && m_curDsv && iCnt > 0 &&
+				    (m_matTag & 3u) != 3u &&
 				    m_rs[D3DRS_ZENABLE] != D3DZB_FALSE && m_rs[D3DRS_ZWRITEENABLE] != 0 &&
 				    (m_rs[D3DRS_ALPHABLENDENABLE] == 0 || isCutoutFoliage || isSkinnedDraw) &&
 				    m_rs[D3DRS_FILLMODE] == D3DFILL_SOLID &&
 				    (m_rs[D3DRS_COLORWRITEENABLE] & 0x07u) == 0x07u &&
 				    m_csmDraws.size() < kCsmDrawCbMax && pkt.streamCount >= 1 && pkt.vbs[0]) {
+					if (hasCustomVs4 && !m_hasExecSceneInvVP && m_dirtyInvVP) {
+						m_dirtyInvVP = false;
+						float vpF[16];
+						MatMul4x4_DoubleToFloat(m_matView, m_matProj, vpF);
+						double vpD[16], invD[16];
+						for (int k = 0; k < 16; ++k) vpD[k] = (double)vpF[k];
+						m_hasCachedInvVP = Invert4x4DoubleCsm(vpD, invD);
+						if (m_hasCachedInvVP) {
+							for (int k = 0; k < 16; ++k) m_cachedInvVP[k] = (float)invD[k];
+						}
+					}
+					const bool hasInvVP = m_hasExecSceneInvVP || m_hasCachedInvVP;
+					const float *invVP = m_hasExecSceneInvVP ? m_execSceneInvVP : m_cachedInvVP;
+					float recWorld[16];
 					if (isSkinnedDraw) {
+						const bool validSkinWorld = !hasInvVP || RecoverCustomVsWorldMatrix(m_vsConstF, invVP, recWorld);
 						const bool needInline = (m_vs->Compiled().usesRelativeConst && !m_vs->Compiled().inlineConsts.empty());
 						const UINT nConst = needInline ? 256u : m_vs->Compiled().maxConstF;
 						const UINT offF4 = (UINT)(m_csmSkinConsts.size() / 4u);
-						if ((size_t)(offF4 + nConst) <= 256u * 256u) {
+						if (validSkinWorld && (size_t)(offF4 + nConst) <= 256u * 256u) {
 							m_csmSkinConsts.resize((size_t)(offF4 + nConst) * 4u);
 							float *dstC = m_csmSkinConsts.data() + (size_t)offF4 * 4u;
 							memcpy(dstC, m_vsConstF, (size_t)nConst * 16u);
@@ -5630,56 +5788,60 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 							cd.skinShortMask  = m_vdecl ? m_vdecl->ComputeShortMask(m_vs->Compiled().vsInputs) : 0u;
 							m_csmDraws.push_back(cd);
 						}
-					} else if (m_vs == nullptr && m_vdecl && !m_vdecl->IsRhw() && m_vdecl->IsSingleStream0() &&
+					} else if ((m_vs == nullptr || (isStaticCustomVs && hasInvVP && RecoverCustomVsWorldMatrix(m_vsConstF, invVP, recWorld))) &&
+					           m_vdecl && !m_vdecl->IsRhw() && m_vdecl->IsSingleStream0() &&
 					           (m_csmWorlds.size() / 16u) + 1u <= kCsmMaxWorlds) {
-						const UINT baseW = (UINT)(m_csmWorlds.size() / 16u);
-						m_csmWorlds.resize((size_t)(baseW + 1u) * 16u);
-						memcpy(m_csmWorlds.data() + (size_t)baseW * 16u, m_matWorld, 64);
-						const bool isCut = (m_rs[D3DRS_ALPHATESTENABLE] != 0 && m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS && pkt.srv[0] != nullptr);
-						const float aRefF = (float)(m_rs[D3DRS_ALPHAREF] & 0xFFu) * (1.0f / 255.0f);
-						uint32_t aRefBits = 0; memcpy(&aRefBits, &aRefF, 4);
-						CsmDrawItem cd = {};
-						cd.il           = pkt.il;
-						cd.vb0          = pkt.vbs[0];
-						cd.vbStride     = pkt.vbStrides[0];
-						cd.vbOff        = pkt.vbOffsets[0];
-						cd.ib           = pkt.ib;
-						cd.ibFmt        = pkt.ibFmt;
-						cd.topo         = pkt.topo;
-						cd.indexCount   = iCnt;
-						cd.startIndex   = p.startIndex;
-						cd.baseVertex   = p.baseVertex;
-						cd.baseWorld    = baseW;
-						cd.instCount    = 1;
-						cd.isCutout     = isCut;
-						cd.srv0         = pkt.srv[0];
-						cd.smp0         = pkt.smp[0];
-						cd.alphaRefBits = aRefBits;
-						const uint32_t attrMask = m_vdecl->FfpAttrMask();
-						const bool colorVert = (m_rs[D3DRS_COLORVERTEX] != 0);
-						const DWORD diffSrc  = m_rs[D3DRS_DIFFUSEMATERIALSOURCE] & 3u;
-						const DWORD ambSrc   = m_rs[D3DRS_AMBIENTMATERIALSOURCE] & 3u;
-						const DWORD emisSrc  = m_rs[D3DRS_EMISSIVEMATERIALSOURCE] & 3u;
-						uint32_t pf = 0u;
-						if (cd.srv0 != nullptr)          pf |= (1u << 0);
-						if (isCut)                       pf |= (1u << 1);
-						if (attrMask & (1u << 1))        pf |= (1u << 2); // kAttrDiffuse
-						if (m_rs[D3DRS_LIGHTING] != 0)   pf |= (1u << 3); // kStateLighting
-						if (attrMask & (1u << 0))        pf |= (1u << 4); // kAttrNormal
-						if (colorVert && diffSrc == 1u)  pf |= (1u << 5); // kPlanarDiffVert
-						if (colorVert && emisSrc == 1u)  pf |= (1u << 6); // kPlanarEmisVert
-						if (!colorVert || emisSrc == 0u) pf |= (1u << 7); // kPlanarEmisMat
-						if (colorVert && ambSrc == 1u)   pf |= (1u << 8); // kPlanarAmbVert
-						cd.planarFlags = pf;
-						cd.matDiff[0] = m_mat.Diffuse.r; cd.matDiff[1] = m_mat.Diffuse.g; cd.matDiff[2] = m_mat.Diffuse.b; cd.matDiff[3] = m_mat.Diffuse.a;
-						cd.matEmis[0] = m_mat.Emissive.r; cd.matEmis[1] = m_mat.Emissive.g; cd.matEmis[2] = m_mat.Emissive.b; cd.matEmis[3] = m_mat.Emissive.a;
-						float gAmb[4] = {};
-						UnpackD3DColor(m_rs[D3DRS_AMBIENT], gAmb);
-						cd.matAmb[0] = m_mat.Ambient.r * gAmb[0];
-						cd.matAmb[1] = m_mat.Ambient.g * gAmb[1];
-						cd.matAmb[2] = m_mat.Ambient.b * gAmb[2];
-						cd.matAmb[3] = 1.0f;
-						m_csmDraws.push_back(cd);
+						ID3D11InputLayout *csmIl = isStaticCustomVs ? ResolveInputLayout(false, true) : pkt.il;
+						if (csmIl) {
+							const UINT baseW = (UINT)(m_csmWorlds.size() / 16u);
+							m_csmWorlds.resize((size_t)(baseW + 1u) * 16u);
+							memcpy(m_csmWorlds.data() + (size_t)baseW * 16u, isStaticCustomVs ? recWorld : m_matWorld, 64);
+							const bool isCut = (m_rs[D3DRS_ALPHATESTENABLE] != 0 && m_rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS && pkt.srv[0] != nullptr);
+							const float aRefF = (float)(m_rs[D3DRS_ALPHAREF] & 0xFFu) * (1.0f / 255.0f);
+							uint32_t aRefBits = 0; memcpy(&aRefBits, &aRefF, 4);
+							CsmDrawItem cd = {};
+							cd.il           = csmIl;
+							cd.vb0          = pkt.vbs[0];
+							cd.vbStride     = pkt.vbStrides[0];
+							cd.vbOff        = pkt.vbOffsets[0];
+							cd.ib           = pkt.ib;
+							cd.ibFmt        = pkt.ibFmt;
+							cd.topo         = pkt.topo;
+							cd.indexCount   = iCnt;
+							cd.startIndex   = p.startIndex;
+							cd.baseVertex   = p.baseVertex;
+							cd.baseWorld    = baseW;
+							cd.instCount    = 1;
+							cd.isCutout     = isCut;
+							cd.srv0         = pkt.srv[0];
+							cd.smp0         = pkt.smp[0];
+							cd.alphaRefBits = aRefBits;
+							const uint32_t attrMask = m_vdecl->FfpAttrMask();
+							const bool colorVert = (m_rs[D3DRS_COLORVERTEX] != 0);
+							const DWORD diffSrc  = m_rs[D3DRS_DIFFUSEMATERIALSOURCE] & 3u;
+							const DWORD ambSrc   = m_rs[D3DRS_AMBIENTMATERIALSOURCE] & 3u;
+							const DWORD emisSrc  = m_rs[D3DRS_EMISSIVEMATERIALSOURCE] & 3u;
+							uint32_t pf = 0u;
+							if (cd.srv0 != nullptr)          pf |= (1u << 0);
+							if (isCut)                       pf |= (1u << 1);
+							if (attrMask & (1u << 1))        pf |= (1u << 2); // kAttrDiffuse
+							if (m_rs[D3DRS_LIGHTING] != 0)   pf |= (1u << 3); // kStateLighting
+							if (attrMask & (1u << 0))        pf |= (1u << 4); // kAttrNormal
+							if (colorVert && diffSrc == 1u)  pf |= (1u << 5); // kPlanarDiffVert
+							if (colorVert && emisSrc == 1u)  pf |= (1u << 6); // kPlanarEmisVert
+							if (!colorVert || emisSrc == 0u) pf |= (1u << 7); // kPlanarEmisMat
+							if (colorVert && ambSrc == 1u)   pf |= (1u << 8); // kPlanarAmbVert
+							cd.planarFlags = pf;
+							cd.matDiff[0] = m_mat.Diffuse.r; cd.matDiff[1] = m_mat.Diffuse.g; cd.matDiff[2] = m_mat.Diffuse.b; cd.matDiff[3] = m_mat.Diffuse.a;
+							cd.matEmis[0] = m_mat.Emissive.r; cd.matEmis[1] = m_mat.Emissive.g; cd.matEmis[2] = m_mat.Emissive.b; cd.matEmis[3] = m_mat.Emissive.a;
+							float gAmb[4] = {};
+							UnpackD3DColor(m_rs[D3DRS_AMBIENT], gAmb);
+							cd.matAmb[0] = m_mat.Ambient.r * gAmb[0];
+							cd.matAmb[1] = m_mat.Ambient.g * gAmb[1];
+							cd.matAmb[2] = m_mat.Ambient.b * gAmb[2];
+							cd.matAmb[3] = 1.0f;
+							m_csmDraws.push_back(cd);
+						}
 					}
 				}
 			}
@@ -5827,6 +5989,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				m_sawSnapshot = true;
 				m_dirtyBlend = true;
 				m_dirtyFfpPs = true;
+				m_dirtyPsMeta = true;
 				if (m_execJitterActive) {
 					m_dirtyFfpFrame = true;
 					m_dirtyFfpDraw = true;
@@ -5859,6 +6022,7 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				if ((m_matTag & 0xBu) != (p.tag & 0xBu)) m_dirtyBlend = true;
 				m_matTag = p.tag;
 				m_dirtyFfpPs = true;
+				m_dirtyPsMeta = true;
 			}
 			break;
 		}

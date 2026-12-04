@@ -485,8 +485,20 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 
 	float3 skyRay = normalize(ReconstructRelWorldPos(uv, 0.5f));
 
+	float4 matEnc = g_matMask.Load(int3(pix, 0));
+	uint packedMat = (uint)(matEnc.a * 65535.0f + 0.5f);
+	uint matTag    = packedMat >> 12u;
+	float tagCov   = saturate((float)((packedMat >> 7u) & 31u) / 31.0f);
+	float matRough = (float)(packedMat & 127u) / 127.0f;
+	if (weatherParams.z < 0.5f) tagCov = 1.0f;
+
 	[branch]
 	if (skyCov >= 0.995f) {
+		// Open-ocean water renders with ZWRITE=0 over sky depth: preserve colorLin for trilogy_fx EvalTrilogyWater!
+		if (matTag == 3u && waterParams.y > 0.5f && camFwdW.w < 0.5f && camPosW.z > waterParams.x + 0.02f && skyRay.z < -0.001f) {
+			g_outHdr[pix] = float4(max(colorLin, 0.0f), 1.0f);
+			return;
+		}
 		float3 skyCol = (camPosW.w < 0.5f) ? EvalTrilogySky(skyRay, colorLin) : colorLin;
 		g_outHdr[pix] = float4(max(skyCol, 0.0f), 1.0f); // a=1 encodes csmVis=1 for sky
 		return;
@@ -497,13 +509,6 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float  distW   = length(relPosW);
 	float3 rayDir  = relPosW / max(distW, 1e-4f);
 	float3 V       = -rayDir;
-
-	float4 matEnc = g_matMask.Load(int3(pix, 0));
-	uint packedMat = (uint)(matEnc.a * 65535.0f + 0.5f);
-	uint matTag    = packedMat >> 12u;
-	float tagCov   = saturate((float)((packedMat >> 7u) & 31u) / 31.0f);
-	float matRough = (float)(packedMat & 127u) / 127.0f;
-	if (weatherParams.z < 0.5f) tagCov = 1.0f;
 
 	float3 encN = matEnc.rgb * 2.0f - 1.0f;
 	float encLen2 = dot(encN, encN);
@@ -544,9 +549,13 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float3 lit = colorLin;
 
 	// 2) Trilogy UE4 GTAO Multi-Bounce (aligned strength/power for crisp architectural crevice grounding!)
-	float aoRaw = (featureFlags.x > 0.5f && matTag != 3u) ? g_aoTex.Load(int3(pix, 0)) : 1.0f;
+	// Disable GTAO on water surfaces and ALL underwater/submerged seabed geometry (posW.z <= waterLevel
+	// or camera underwater): GTA:SA water renders with ZWRITE=0, so hwDepth holds the seabed behind the
+	// ocean — computing GTAO on submerged seabed creates a dark shadow band through the water & horizon!
+	const bool isUnderwaterOrSeabed = (waterParams.y > 0.5f) && ((posW.z < waterParams.x + 0.08f) || (camFwdW.w > 0.01f));
+	float aoRaw = (featureFlags.x > 0.5f && matTag != 3u && !isUnderwaterOrSeabed) ? g_aoTex.Load(int3(pix, 0)) : 1.0f;
 	float aoEff = min(featureFlags.w * 0.88f, 1.0f);
-	float aoVal = (featureFlags.x > 0.5f && matTag != 3u)
+	float aoVal = (featureFlags.x > 0.5f && matTag != 3u && !isUnderwaterOrSeabed)
 		? saturate(1.0f - (1.0f - pow(saturate(aoRaw), max(lightMeta.y, 0.1f))) * aoEff)
 		: 1.0f;
 	// Fade AO smoothly to 1.0 well before the world far-clip horizon and on partial-sky MSAA edges

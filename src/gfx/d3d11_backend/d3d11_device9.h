@@ -168,6 +168,7 @@ public:
 	void FlushDeferredTexUploadsSlow();
 	void DiscardDeferredTexUploads();
 	void RecordGenerateMips(D11Texture9 *owner, ID3D11ShaderResourceView *srv);
+	void RecordGenerateMipsCube(D11CubeTexture9 *owner, ID3D11ShaderResourceView *srv);
 	bool ReadbackSurfaceToCpu(D11Surface9 *surf);
 	bool ReadbackBufferToCpu(ID3D11Buffer *buf, uint8_t *dst, UINT bytes);
 
@@ -286,6 +287,7 @@ private:
 		BoundTexPin &operator=(const BoundTexPin &) = delete;
 	};
 	bool TryPromoteDynamicDraw(D3DPRIMITIVETYPE type, UINT startVertex, UINT primCount);
+	void CaptureMainSceneCameraOnDraw(bool isRhw);
 	bool TryPromoteDynamicDrawIndexed(D3DPRIMITIVETYPE type, INT baseVertex, UINT startIndex, UINT primCount);
 	void SyncVertexStreams(int64_t first, UINT count);
 	void SyncIndexedVertexStreams(D3DPRIMITIVETYPE type, INT baseVertex, UINT startIndex, UINT primCount);
@@ -513,6 +515,8 @@ private:
 	UINT             m_refreshHz = 60;
 	UINT             m_startupFrames = 0;
 	DWORD            m_initTick = 0;
+	DWORD            m_lastAltEnterTick = 0;
+	DWORD            m_lastAltEnterFlipTick = 0;
 	bool             m_pendingForceWindowed = false;
 	bool             m_pendingActivateRefresh = false;
 	bool             m_forceWinInverted = false;
@@ -539,12 +543,14 @@ private:
 	HANDLE           m_mmcssGame = nullptr;
 	bool             m_captured3dThisFrame = false;
 	uint32_t         m_scene3dDrawsThisFrame = 0;
+	uint32_t         m_scene3dDrawsOnCurDs = 0;
 	bool             m_has3dMaskThisFrame = false;
 	bool             m_hasDepthThisFrame = false;
 	bool             m_hasCameraParamsThisFrame = false;
 	bool             m_hasSceneMats = false;
 	bool             m_hasSceneViewThisFrame = false;
 	bool             m_hasSceneProjThisFrame = false;
+	bool             m_hasSceneDrawMats = false;
 	bool             m_hizBegunThisFrame = false;
 	D3DMATRIX        m_sceneViewMat = {};
 	D3DMATRIX        m_sceneProjMat = {};

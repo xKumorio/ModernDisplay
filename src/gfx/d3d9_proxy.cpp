@@ -421,10 +421,15 @@ public:
 		// so GTA SA's GetClientRect (0x7F67A8) + CGame::InitialiseRenderWare (0x5BD600) succeed,
 		// then apply native 1:1 windowed mode cleanly on frame 1 right after WinMain sets WS_POPUP.
 		bool callerWindowed = (m_pp.Windowed != FALSE);
+		const LONG initStyle = IsWindow(m_gameHwnd) ? GetWindowLongA(m_gameHwnd, GWL_STYLE) : 0;
+		const bool initBorderlessWin = callerWindowed && !g_cfg.forceWindowed &&
+		                               ((initStyle & WS_CAPTION) == 0) &&
+		                               baseW >= monW && baseH >= monH;
 		m_lastCallerWindowed = callerWindowed;
 		m_pendingForceWindowed = g_cfg.forceWindowed && !callerWindowed;
 		m_forceWinInverted = m_pendingForceWindowed;
-		m_borderless = !callerWindowed;
+		m_startupBorderlessInvert = initBorderlessWin;
+		m_borderless = !callerWindowed || initBorderlessWin;
 		m_initTick = GetTickCount();
 		HookWindowProc();
 		if (m_borderless) {
@@ -933,18 +938,16 @@ public:
 					ss->styleNew = (ss->styleNew & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
 				} else if (wp == (WPARAM)GWL_STYLE) {
 					bool inGuard = (self->m_modeGuardUntil != 0 && (int)(self->m_modeGuardUntil - GetTickCount()) > 0);
-					if (inGuard) {
-						if (!self->m_borderless) {
-							ss->styleNew = (ss->styleNew & ~(WS_POPUP | WS_MINIMIZE | WS_MAXIMIZE)) | WS_OVERLAPPEDWINDOW | WS_VISIBLE;
-						} else {
-							ss->styleNew = (ss->styleNew & ~(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME | WS_MAXIMIZE))
-							               | WS_POPUP | WS_VISIBLE | WS_MINIMIZEBOX | WS_SYSMENU;
-						}
+					if (self->m_borderless) {
+						ss->styleNew = (ss->styleNew & ~(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME | WS_MAXIMIZE))
+						               | WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU;
+						if (self->m_hasPresented || inGuard)
+							ss->styleNew |= WS_VISIBLE;
+					} else if (inGuard) {
+						ss->styleNew = (ss->styleNew & ~(WS_POPUP | WS_MINIMIZE | WS_MAXIMIZE)) | WS_OVERLAPPEDWINDOW | WS_VISIBLE;
 					} else {
 						if (self->m_hasPresented)
 							ss->styleNew |= WS_VISIBLE;
-						if (self->m_borderless)
-							ss->styleNew |= (WS_MINIMIZEBOX | WS_SYSMENU);
 					}
 				}
 			}
@@ -1051,6 +1054,7 @@ public:
 			// Singleplayer Alt+Enter toggle between borderless fullscreen and native 1:1 windowed mode
 			// (when SA-MP is loaded, let SA-MP's own Alt+Enter -> Reset(Windowed) path handle it).
 			if (msg == WM_SYSKEYDOWN && wp == VK_RETURN && !(lp & 0x40000000)) {
+				self->m_lastAltEnterTick = GetTickCount() | 1u;
 				if (!GetModuleHandleA("samp.dll")) {
 					s_swallowSysMenu = true;
 					self->m_presenter.DrainAsync();
@@ -1112,7 +1116,7 @@ public:
 						// Defer SW_SHOWMINNOACTIVE via PostMessage instead of calling synchronous SW_MINIMIZE
 						// inside WM_ACTIVATEAPP: avoids nested activation races that can cause explorer.exe
 						// Taskband to drop the taskbar button after repeated Alt-Tabs / Win-D minimizes.
-						if (!self->m_closing)
+						if (!self->m_closing && !self->m_startupBorderlessInvert)
 							PostMessageA(hwnd, kMsgDeferMinimize, 0, 0);
 						ClipCursor(nullptr);
 						POINT after = {};
@@ -1241,6 +1245,20 @@ public:
 				if (GetRealClientRect(m_gameHwnd, &rc)) {
 					m_cachedClientW = (UINT)(rc.right - rc.left);
 					m_cachedClientH = (UINT)(rc.bottom - rc.top);
+				}
+			}
+			if (!m_closing && !m_isMinimized && m_borderless && IsWindow(m_gameHwnd)) {
+				LONG st = GetWindowLongA(m_gameHwnd, GWL_STYLE);
+				RECT wr = {}, monRc = {};
+				UINT hz = m_refreshHz;
+				QueryMonitorRect(m_gameHwnd, monRc, hz);
+				if (GetWindowRect(m_gameHwnd, &wr) &&
+				    ((st & (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME)) != 0 ||
+				     wr.left != monRc.left || wr.top != monRc.top ||
+				     (wr.right - wr.left) != (monRc.right - monRc.left) ||
+				     (wr.bottom - wr.top) != (monRc.bottom - monRc.top))) {
+					m_presenter.DrainAsync();
+					ApplyBorderless(false);
 				}
 			}
 			// Taskbar presence watchdog: if any mod/driver hid the game window or stripped WS_EX_APPWINDOW
@@ -1471,40 +1489,32 @@ public:
 
 		bool wasBorderless = m_borderless;
 		bool callerWin = (pPP->Windowed != FALSE);
-		bool inStartup = (m_startupFrames < 30) || ((GetTickCount() - m_initTick) < 2500);
-		if (m_forceWinInverted) {
-			if (inStartup) {
-				m_pendingForceWindowed = false;
-				m_borderless = false;
-				m_lastCallerWindowed = callerWin;
-			} else if (callerWin != m_lastCallerWindowed) {
-				// First Alt+Enter after startup windowed=1 toggles cleanly to borderless, and back on next press.
-				m_lastCallerWindowed = callerWin;
-				m_borderless = !m_borderless;
-			}
-		} else {
-			// Launchers such as Arizona RP implement borderless fullscreen by calling startup Reset()
-			// with Windowed=TRUE at full monitor resolution after CreateDevice used Windowed=FALSE.
-			// Keep borderless fullscreen instead of slapping WS_OVERLAPPEDWINDOW + shrinking the window.
-			const bool startupBorderlessReset = !m_hasPresented && inStartup && wasBorderless && callerWin &&
-			    (reqW == 0 || reqW >= monW) && (reqH == 0 || reqH >= monH);
-			if (startupBorderlessReset) {
+		const DWORD nowTick = GetTickCount();
+		const bool altEnterDown = ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) &&
+		                          ((GetAsyncKeyState(VK_RETURN) & 0x8000) != 0);
+		const bool altEnterDebounceOk = (m_lastAltEnterFlipTick == 0u) || ((nowTick - m_lastAltEnterFlipTick) >= 350u);
+		const bool recentAltEnter = altEnterDebounceOk &&
+		                            (altEnterDown || (m_lastAltEnterTick != 0u && (nowTick - m_lastAltEnterTick) < 1500u));
+		bool borderlessWindowedReset = false;
+		if (recentAltEnter) {
+			// Explicit user Alt+Enter toggle between borderless fullscreen and bordered window.
+			m_borderless = !m_borderless;
+			m_pendingForceWindowed = false;
+			m_lastAltEnterTick = 0;
+			m_lastAltEnterFlipTick = nowTick | 1u;
+		} else if (m_forceWinInverted && m_pendingForceWindowed) {
+			m_pendingForceWindowed = false;
+			m_borderless = false;
+		} else if (wasBorderless) {
+			// Non-Alt+Enter Reset (GTA Display Setup, SA-MP init, Arizona "Полноэкранный в окне",
+			// AIR Launcher "Window" / "Old Window" delayed Reset): stay borderless fullscreen!
+			m_borderless = true;
+			if (callerWin) {
 				m_startupBorderlessInvert = true;
-				m_lastCallerWindowed = callerWin;
-				m_borderless = true;
-			} else if (m_startupBorderlessInvert) {
-				if (inStartup) {
-					m_lastCallerWindowed = callerWin;
-					m_borderless = true;
-				} else if (callerWin != m_lastCallerWindowed) {
-					m_lastCallerWindowed = callerWin;
-					m_borderless = !m_borderless;
-				}
-			} else {
-				m_lastCallerWindowed = callerWin;
-				m_borderless = !callerWin;
+				borderlessWindowedReset = true;
 			}
 		}
+		m_lastCallerWindowed = callerWin;
 
 		// Preserve user's borderless/fullscreen resolution across Windowed <-> Borderless Alt+Enter toggles.
 		if (m_borderless) {
@@ -1528,10 +1538,10 @@ public:
 		m_pendingWinResizeTick = 0;
 
 		if (m_borderless) {
-			ApplyBorderless(!wasBorderless);
+			ApplyBorderless(!wasBorderless || borderlessWindowedReset);
 		} else {
 			ApplyWindowed(m_fullscreenW ? m_fullscreenW : newW, m_fullscreenH ? m_fullscreenH : newH,
-			              wasBorderless || (m_forceWinInverted && inStartup));
+			              wasBorderless || m_forceWinInverted);
 		}
 
 		RECT clientRc = {};
@@ -3254,6 +3264,8 @@ private:
 	bool                   m_forceWinInverted = false;
 	bool                   m_startupBorderlessInvert = false;
 	bool                   m_lastCallerWindowed = false;
+	DWORD                  m_lastAltEnterTick = 0;
+	DWORD                  m_lastAltEnterFlipTick = 0;
 	RECT                   m_wantWinRect = {};
 	bool                   m_hasWantWinRect = false;
 	RECT                   m_userWinRect = {};

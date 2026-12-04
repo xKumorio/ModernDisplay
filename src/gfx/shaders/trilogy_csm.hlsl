@@ -146,6 +146,12 @@ MsaaResOut ps_msaa_resolve(float4 pos : SV_POSITION)
 		uint avgR7 = (sameTag > 0u) ? ((rSum + (sameTag >> 1u)) / sameTag) : (bestPacked & 0x7Fu);
 		uint packedOut = ((bestTag & 0xFu) << 12u) | ((cov5 & 31u) << 7u) | (avgR7 & 0x7Fu);
 		o.matMask = float4(outN, (float)packedOut / 65535.0f);
+	} else if (hasMatMask != 0u) {
+		// GTA:SA open-ocean water renders with ZWRITE=0 over sky depth (fgCount == 0):
+		// preserve matTag == 3 (water) so trilogy_world & trilogy_fx shade open ocean seamlessly!
+		float4 m0 = g_msaaMatMask.Load(pix, 0);
+		uint p0 = (uint)(m0.a * 65535.0f + 0.5f);
+		o.matMask = ((p0 >> 12u) == 3u) ? m0 : float4(0.5f, 0.5f, 0.5f, (float)(31u << 7u) / 65535.0f);
 	} else {
 		o.matMask = float4(0.5f, 0.5f, 0.5f, (float)(31u << 7u) / 65535.0f);
 	}
