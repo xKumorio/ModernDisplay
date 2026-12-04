@@ -3,6 +3,7 @@
 #include <d3d9.h>
 #include <intrin.h>
 #include <algorithm>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -389,9 +390,13 @@ static BOOL WINAPI hkClipCursor(const RECT *lpRect)
 }
 
 static DWORD g_origGameProcess = 0;
+static DWORD g_origConstructRenderList = 0;
 static DWORD g_origRenderEffects = 0;
 static DWORD g_origCameraSizeHorizon = 0;
 static DWORD g_origCameraSizeStart = 0;
+typedef void(__cdecl *RwCameraSetFarClipPlane_t)(void *cam, float farClip);
+static RwCameraSetFarClipPlane_t g_origSetFarClip = nullptr;
+static float g_lastOrigFarClip = 0.0f;
 
 bool IsGameFrontendOpen()
 {
@@ -479,40 +484,37 @@ static void ApplyWorldOverridesPre()
 
 static void ApplyWorldOverridesPost()
 {
-	if (!g_origGameProcess || IsGameFrontendOpen()) return;
+	if ((!g_origGameProcess && !g_origConstructRenderList) || IsGameFrontendOpen()) return;
 	const bool anyPost = g_cfg.timeOverride || g_cfg.weatherOverride ||
 	                     g_cfg.drawDistOverride || g_cfg.fogDistOverride ||
-	                     g_cfg.lodDistOverride || g_worldLodWasForced || g_cfg.fovOverride;
+	                     g_cfg.lodDistOverride || g_worldLodWasForced;
 	if (!anyPost) return;
 
 	__try {
-		// Authoritative priority pass AFTER CClock/CWeather/CTheScripts/CCamera/CTimeCycle::Update:
-		// if SA-MP server or another script mutated time/weather during CGame::Process, enforce ours
-		// and refresh CTimeCycle::Update() immediately on the same frame (zero 1-frame flicker).
+		// Authoritative priority pass AFTER CGame::Process & Arizona/SA-MP hooks, right BEFORE
+		// CRenderer::ConstructRenderList / DoRWStuffStartOfFrame_Horizon / RenderScene:
+		// enforce our time/weather and refresh CTimeCycle::Update() on the same frame so Arizona's
+		// core.asi/arizona_configurator.asi cannot overwrite our overrides.
 		bool needTcRefresh = false;
 		if (g_cfg.timeOverride) {
 			const uint8_t h = (uint8_t)((g_cfg.timeHour < 0) ? 0 : (g_cfg.timeHour > 23 ? 23 : g_cfg.timeHour));
 			const uint8_t m = (uint8_t)((g_cfg.timeMinute < 0) ? 0 : (g_cfg.timeMinute > 59 ? 59 : g_cfg.timeMinute));
-			if (*reinterpret_cast<uint8_t *>(0x00B70153) != h ||
-			    *reinterpret_cast<uint8_t *>(0x00B70152) != m) {
-				*reinterpret_cast<uint8_t *>(0x00B70153) = h;
-				*reinterpret_cast<uint8_t *>(0x00B70152) = m;
-				needTcRefresh = true;
-			}
+			*reinterpret_cast<uint8_t *>(0x00B70153)  = h;
+			*reinterpret_cast<uint8_t *>(0x00B70152)  = m;
 			*reinterpret_cast<uint16_t *>(0x00B70150) = 0;
+			needTcRefresh = true;
 		}
 		if (g_cfg.weatherOverride) {
 			const int16_t wid = (int16_t)((g_cfg.weatherId < 0) ? 0 : (g_cfg.weatherId > 45 ? 45 : g_cfg.weatherId));
-			if (*reinterpret_cast<int16_t *>(0x00C81320) != wid ||
-			    *reinterpret_cast<int16_t *>(0x00C8131C) != wid ||
-			    *reinterpret_cast<int16_t *>(0x00C81318) != wid ||
-			    *reinterpret_cast<float *>(0x00C8130C) != 0.0f) {
-				*reinterpret_cast<int16_t *>(0x00C81318) = wid;
-				*reinterpret_cast<int16_t *>(0x00C81320) = wid;
-				*reinterpret_cast<int16_t *>(0x00C8131C) = wid;
-				*reinterpret_cast<float *>(0x00C8130C)   = 0.0f;
-				needTcRefresh = true;
-			}
+			*reinterpret_cast<int16_t *>(0x00C81318) = wid;
+			*reinterpret_cast<int16_t *>(0x00C81320) = wid;
+			*reinterpret_cast<int16_t *>(0x00C8131C) = wid;
+			*reinterpret_cast<float *>(0x00C8130C)   = 0.0f;
+			if (g_worldLastForcedWeather != (int)wid && wid != 8 && wid != 16)
+				*reinterpret_cast<float *>(0x00C81324) = 0.0f;
+			g_worldLastForcedWeather = (int)wid;
+			g_worldWeatherWasForced = true;
+			needTcRefresh = true;
 		}
 		if (needTcRefresh) {
 			((void(__cdecl *)())0x00561760)(); // CTimeCycle::Update()
@@ -524,7 +526,10 @@ static void ApplyWorldOverridesPost()
 			if (fc > 3600.0f) fc = 3600.0f;
 			*reinterpret_cast<float *>(0x00B7C4F0) = fc; // CTimeCycle::m_CurrentColours.m_fFarClip
 			void *rwCam = *reinterpret_cast<void *const *>(0x00C1703C);
-			if (rwCam) ((void(__cdecl *)(void *, float))0x007EE2A0)(rwCam, fc); // RwCameraSetFarClipPlane
+			if (rwCam) {
+				if (g_origSetFarClip) g_origSetFarClip(rwCam, fc);
+				else ((RwCameraSetFarClipPlane_t)0x007EE2A0)(rwCam, fc);
+			}
 		}
 		if (g_cfg.fogDistOverride) {
 			float fg = g_cfg.fogDist;
@@ -541,24 +546,14 @@ static void ApplyWorldOverridesPost()
 				g_worldOrigLodScale = (cur >= 0.25f && cur <= 10.0f) ? cur : 1.2f;
 				g_worldLodWasForced = true;
 			}
-			*reinterpret_cast<float *>(0x00B7C548) = lm;                        // CTimeCycle::m_CurrentColours.m_fLODMultiplier
-			*reinterpret_cast<float *>(0x008CD800) = g_worldOrigLodScale * lm;  // CRenderer::ms_lodDistScale
+			const float genDist = *reinterpret_cast<const float *>(0x00B6F11C); // TheCamera.m_fGenerationDistMultiplier
+			const float baseGen = (genDist >= 0.25f && genDist <= 8.0f) ? genDist : 1.0f;
+			*reinterpret_cast<float *>(0x00B7C548) = lm;                                // CTimeCycle::m_CurrentColours.m_fLODMultiplier
+			*reinterpret_cast<float *>(0x008CD800) = g_worldOrigLodScale * lm;          // CRenderer::ms_lodDistScale
+			*reinterpret_cast<float *>(0x00B6F118) = baseGen * g_worldOrigLodScale * lm; // TheCamera.m_fLODDistMultiplier
 		} else if (g_worldLodWasForced) {
 			*reinterpret_cast<float *>(0x008CD800) = g_worldOrigLodScale;
 			g_worldLodWasForced = false;
-		}
-		if (g_cfg.fovOverride) {
-			const float curFov = *reinterpret_cast<const float *>(0x008D5038); // CDraw::ms_fFOV
-			// Never interfere with sniper rifle / RPG / camera zoom (< 55 deg)
-			if (curFov >= 55.0f && curFov <= 125.0f) {
-				float baseFov = g_cfg.fovValue;
-				if (baseFov < 50.0f) baseFov = 50.0f;
-				if (baseFov > 115.0f) baseFov = 115.0f;
-				float targetFov = baseFov + (curFov - 70.0f);
-				if (targetFov < 50.0f) targetFov = 50.0f;
-				if (targetFov > 120.0f) targetFov = 120.0f;
-				*reinterpret_cast<float *>(0x008D5038) = targetFov;
-			}
 		}
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
@@ -569,7 +564,36 @@ static void __cdecl hkGameProcess()
 	NotifyInputSample();
 	ApplyWorldOverridesPre();
 	((void(__cdecl *)())g_origGameProcess)();
+	if (!g_origConstructRenderList)
+		ApplyWorldOverridesPost();
+}
+
+static void __cdecl hkConstructRenderList()
+{
 	ApplyWorldOverridesPost();
+	((void(__cdecl *)())g_origConstructRenderList)();
+}
+
+static void __cdecl hkRwCameraSetFarClipPlane(void *cam, float farClip)
+{
+	if (g_cfg.drawDistOverride && cam && !IsGameFrontendOpen()) {
+		__try {
+			if (cam == *reinterpret_cast<void *const *>(0x00C1703C)) {
+				float fc = g_cfg.drawDist;
+				if (fc < 100.0f) fc = 100.0f;
+				if (fc > 3600.0f) fc = 3600.0f;
+				// Preserve RenderScene's tiny shadow z-bias bump (< 1.0m) around the previous clip plane
+				const float delta = farClip - g_lastOrigFarClip;
+				g_lastOrigFarClip = farClip;
+				farClip = (delta > 0.0f && delta < 1.0f) ? (fc + delta) : fc;
+				*reinterpret_cast<float *>(0x00B7C4F0) = fc;
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+		}
+	} else {
+		g_lastOrigFarClip = farClip;
+	}
+	if (g_origSetFarClip) g_origSetFarClip(cam, farClip);
 }
 
 static void __cdecl hkRenderEffects()
@@ -578,29 +602,48 @@ static void __cdecl hkRenderEffects()
 	NotifyBefore2dStuff();
 }
 
-static void ApplyAspectOverride(void *cam, float &aspectRatio)
+static void ApplyCameraOverrides(void *cam, float &viewWindow, float &aspectRatio)
 {
-	if (!g_cfg.aspectOverride || !cam || IsGameFrontendOpen()) return;
+	if ((!g_cfg.aspectOverride && !g_cfg.fovOverride) || !cam || IsGameFrontendOpen()) return;
 	__try {
 		if (cam != *reinterpret_cast<void *const *>(0x00C1703C)) return;
-		float ar = g_cfg.aspectRatio;
-		if (ar < 0.75f) ar = 0.75f;
-		if (ar > 2.50f) ar = 2.50f;
-		aspectRatio = ar;
-		*reinterpret_cast<float *>(0x00C3EFA4) = ar; // CDraw::ms_fAspectRatio
+		if (g_cfg.aspectOverride) {
+			float ar = g_cfg.aspectRatio;
+			if (ar < 0.75f) ar = 0.75f;
+			if (ar > 2.50f) ar = 2.50f;
+			aspectRatio = ar;
+			*reinterpret_cast<float *>(0x00C3EFA4) = ar; // CDraw::ms_fAspectRatio
+		}
+		if (g_cfg.fovOverride && viewWindow > 0.05f && viewWindow < 5.0f) {
+			// Override viewWindow directly inside CameraSize so Arizona Launcher / WidescreenFix /
+			// CCamera::Process hooks on CDraw::ms_fFOV cannot undo it; keep sniper/RPG zoom (< 55 deg) intact.
+			constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+			constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+			const float curFov = 2.0f * atanf(viewWindow) * kRadToDeg;
+			if (curFov >= 55.0f && curFov <= 125.0f) {
+				float baseFov = g_cfg.fovValue;
+				if (baseFov < 50.0f) baseFov = 50.0f;
+				if (baseFov > 115.0f) baseFov = 115.0f;
+				float targetFov = baseFov + (curFov - 70.0f);
+				if (targetFov < 50.0f) targetFov = 50.0f;
+				if (targetFov > 120.0f) targetFov = 120.0f;
+				viewWindow = tanf(targetFov * 0.5f * kDegToRad);
+				*reinterpret_cast<float *>(0x008D5038) = targetFov; // CDraw::ms_fFOV
+			}
+		}
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
 }
 
 static void __cdecl hkCameraSizeHorizon(void *cam, void *rect, float viewWindow, float aspectRatio)
 {
-	ApplyAspectOverride(cam, aspectRatio);
+	ApplyCameraOverrides(cam, viewWindow, aspectRatio);
 	((void(__cdecl *)(void *, void *, float, float))g_origCameraSizeHorizon)(cam, rect, viewWindow, aspectRatio);
 }
 
 static void __cdecl hkCameraSizeStart(void *cam, void *rect, float viewWindow, float aspectRatio)
 {
-	ApplyAspectOverride(cam, aspectRatio);
+	ApplyCameraOverrides(cam, viewWindow, aspectRatio);
 	((void(__cdecl *)(void *, void *, float, float))g_origCameraSizeStart)(cam, rect, viewWindow, aspectRatio);
 }
 
@@ -763,9 +806,56 @@ static void HookGtaInputMarker()
 	};
 
 	tryHookCall(0x53E981, 0x53BEE0, true, (void *)hkGameProcess, &g_origGameProcess, "Reflex: input marker");
+	tryHookCall(0x53E9F9, 0x5556E0, true, (void *)hkConstructRenderList, &g_origConstructRenderList, "Engine: world override (pre-render)");
 	tryHookCall(0x53EAD3, 0x53E170, true, (void *)hkRenderEffects, &g_origRenderEffects, "Engine: 3D/2D boundary");
-	tryHookCall(0x53D7D3, 0x72FC70, true, (void *)hkCameraSizeHorizon, &g_origCameraSizeHorizon, "Engine: camera aspect (horizon)");
-	tryHookCall(0x53D708, 0x72FC70, true, (void *)hkCameraSizeStart, &g_origCameraSizeStart, "Engine: camera aspect (frame)");
+	tryHookCall(0x53D7D3, 0x72FC70, true, (void *)hkCameraSizeHorizon, &g_origCameraSizeHorizon, "Engine: camera FOV/aspect (horizon)");
+	tryHookCall(0x53D708, 0x72FC70, true, (void *)hkCameraSizeStart, &g_origCameraSizeStart, "Engine: camera FOV/aspect (frame)");
+
+	// Hook RwCameraSetFarClipPlane (0x7EE2A0) cleanly (supports both original 5-byte prologue and pre-chained E9)
+	// so Custom Draw Distance overrides Arizona Launcher / core.asi / RenderScene farClip writes authoritatively.
+	{
+		BYTE *fn = (BYTE *)(uintptr_t)0x007EE2A0;
+		MEMORY_BASIC_INFORMATION mbi = {};
+		if (VirtualQuery(fn, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+		    !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+			bool hooked = false;
+			if (fn[0] == 0xE9) {
+				int32_t rel = 0;
+				memcpy(&rel, fn + 1, 4);
+				g_origSetFarClip = (RwCameraSetFarClipPlane_t)(uintptr_t)(0x007EE2A5u + (DWORD)rel);
+				DWORD oldP = 0;
+				if (VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &oldP)) {
+					int32_t newRel = (int32_t)((uintptr_t)hkRwCameraSetFarClipPlane - (uintptr_t)(fn + 5));
+					memcpy(fn + 1, &newRel, 4);
+					FlushInstructionCache(GetCurrentProcess(), fn, 5);
+					VirtualProtect(fn, 5, oldP, &oldP);
+					hooked = true;
+					Log("Engine: farClip hooked at 0x007EE2A0 (chained)");
+				}
+			} else if (fn[0] == 0xD9 && fn[1] == 0x44 && fn[2] == 0x24 && fn[3] == 0x08 && fn[4] == 0x56) {
+				BYTE *tr = (BYTE *)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+				if (tr) {
+					memcpy(tr, fn, 5);
+					tr[5] = 0xE9;
+					int32_t backRel = (int32_t)((uintptr_t)(fn + 5) - (uintptr_t)(tr + 10));
+					memcpy(tr + 6, &backRel, 4);
+					FlushInstructionCache(GetCurrentProcess(), tr, 10);
+					DWORD oldP = 0;
+					if (VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &oldP)) {
+						fn[0] = 0xE9;
+						int32_t newRel = (int32_t)((uintptr_t)hkRwCameraSetFarClipPlane - (uintptr_t)(fn + 5));
+						memcpy(fn + 1, &newRel, 4);
+						FlushInstructionCache(GetCurrentProcess(), fn, 5);
+						VirtualProtect(fn, 5, oldP, &oldP);
+						g_origSetFarClip = (RwCameraSetFarClipPlane_t)tr;
+						hooked = true;
+						Log("Engine: farClip hooked at 0x007EE2A0");
+					}
+				}
+			}
+			(void)hooked;
+		}
+	}
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
