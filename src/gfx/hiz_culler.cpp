@@ -980,8 +980,28 @@ static inline bool ShouldSuppressVanillaShadows()
 static void __cdecl hkRenderStoredShadows()
 {
 	if (ShouldSuppressVanillaShadows()) {
-		__try { *reinterpret_cast<uint16_t *>(0x00C4035C) = 0; } __except (EXCEPTION_EXECUTE_HANDLER) {}
-		return;
+		// Suppress ONLY vanilla dark blob shadows (m_nType == 1 SHADOW_DEFAULT, m_nType == 3 SHADOW_INVCOLOUR)
+		// while preserving m_nType == 2 (SHADOW_ADDITIVE: car headlights, brake lights, sirens, explosions)
+		// and m_nType >= 4 (blood/oil decals) in CShadows::asShadowsStored (0x00C40430, stride 0x34, count at 0x00C403DC).
+		uint16_t kept = 0;
+		__try {
+			uint16_t *pCount = reinterpret_cast<uint16_t *>(0x00C403DC);
+			uint16_t count = *pCount;
+			if (count > 48u) count = 48u;
+			BYTE *arr = reinterpret_cast<BYTE *>(0x00C40430);
+			constexpr size_t kStride = 0x34;
+			for (uint16_t i = 0; i < count; ++i) {
+				const BYTE *src = arr + (size_t)i * kStride;
+				const uint8_t shType = src[0x2E];
+				if (shType == 1u || shType == 3u) continue;
+				if (kept != i) memcpy(arr + (size_t)kept * kStride, src, kStride);
+				++kept;
+			}
+			*pCount = kept;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			kept = 0;
+		}
+		if (kept == 0u) return;
 	}
 	if (g_origRenderStoredShadows) g_origRenderStoredShadows();
 }

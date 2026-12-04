@@ -410,7 +410,7 @@ struct CsmCameraInput {
 	bool  inInterior     = false;
 	bool  frontEnd       = false; // true on ESC pause/main menu (skip MSAA/16xAF/CSM!)
 	bool  isMoonLight    = false; // true at night (2 cascades up to 85m, ShadowAmount=0.50)
-	int   quality        = 0;     // 0=off, 1=1024, 2=2048
+	int   quality        = 0;     // 0=off, 1=1024, 2=2048, 3=4096, 4=8192
 	int   jitterPhases   = 0;     // 0=off, 4=Trilogy 4-phase Halton(2,3) subpixel jitter (3D-only)
 	UINT  renderW        = 0;
 	UINT  renderH        = 0;
@@ -671,13 +671,13 @@ private:
 	ID3D11RasterizerState   *ResolveRastState();
 	ID3D11SamplerState      *ResolveSampler(UINT s);
 	ID3D11InputLayout       *ResolveInputLayout(bool batch2d);
-	ID3D11PixelShader       *SelectFfpPixelShader(uint32_t boundMask, uint32_t activeStages, uint32_t projMask, uint32_t &outSmpMask) const;
+	ID3D11PixelShader       *SelectFfpPixelShader(uint32_t boundMask, uint32_t activeStages, uint32_t projMask, bool isRhw, uint32_t &outSmpMask) const;
 
 	void BuildFfpVsDrawCB(FfpVsDrawCBData &out, bool isRhw);
 	void EnsureFfpFrameCbSlice();
 	void EnsureFfpDrawCbSlice(bool isRhw);
 	void EnsureFfpTexCbSlice();
-	void EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveStages, uint32_t &outProjMask);
+	void EnsureFfpPsCbSlice(uint32_t boundMask, bool isRhw, uint32_t &outActiveStages, uint32_t &outProjMask);
 	void EnsureCustomVsCbSlices();
 	void EnsureCustomPsCbSlices();
 	void ResolveSrvHazard(UINT s, ID3D11ShaderResourceView *&outSrv, ID3D11Texture2D *&outTex) const;
@@ -1036,6 +1036,7 @@ private:
 	uint32_t m_curFfpPsBoundMask = 0xFFFFFFFFu;
 	uint32_t m_curFfpPsActiveStages = 0;
 	uint32_t m_curFfpPsProjMask = 0;
+	bool     m_curFfpPsIsRhw = false;
 	bool     m_curFfpPsHasAutoNorm = false;
 	uint32_t m_curFfpTtfPack = 0;
 	CbSlice  m_curCustomVsFSlice;

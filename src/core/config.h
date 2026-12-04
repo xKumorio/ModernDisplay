@@ -72,7 +72,7 @@ struct DisplayConfig {
 	float         lightShafts         = 0.85f; // 0.0..1.5 sun light shafts
 	float         fogIntensity        = 1.00f; // 0.0..1.5 2-layer Exponential Height Fog + VGD MovingFog
 	float         atmosphere          = 1.00f; // 0.0..1.5 Uplighting, SkyLight hemisphere & night CityGlow
-	int           shadowsQuality      = 2;     // 0 = off, 1 = 1024, 2 = 2048 (3-cascade sun / 2-cascade moon)
+	int           shadowsQuality      = 2;     // 0 = off, 1 = 1024, 2 = 2048, 3 = 4096, 4 = 8192 (3-cascade sun / 2-cascade moon)
 	float         shadowStrength      = 0.825f;// 0.0..1.0 (Trilogy BP_Exterior_DL_Sun = 0.825)
 	bool          contactShadows      = true;  // screen-space contact shadows
 	bool          waterEnabled        = true;  // MI_Water_SA + horizon anti-sparkle + shore froth + underwater

@@ -488,7 +488,7 @@ void ConfigSave()
 			"fog=%.2f\n"
 			"; Ground-bounce uplighting, SkyLight hemisphere & night City Glow (0.00..1.50)\n"
 			"atmosphere=%.2f\n"
-			"; 3-Cascade UE4 CSM Shadows (sun & moon): 0 = off, 1 = 1024, 2 = 2048\n"
+			"; 3-Cascade UE4 CSM Shadows (sun & moon): 0 = off, 1 = 1024, 2 = 2048, 3 = 4096, 4 = 8192\n"
 			"shadows=%d\n"
 			"shadow_strength=%.3f\n"
 			"contact_shadows=%d\n"
@@ -664,7 +664,7 @@ void ConfigSave()
 			"fog=%.2f\n"
 			"; Отражённый свет снизу (Uplighting), полусфера SkyLight и ночное зарево CityGlow (0.00..1.50)\n"
 			"atmosphere=%.2f\n"
-			"; 3-каскадные мягкие тени CSM (солнце и луна): 0 = выкл, 1 = 1024, 2 = 2048\n"
+			"; 3-каскадные мягкие тени CSM (солнце и луна): 0 = выкл, 1 = 1024, 2 = 2048, 3 = 4096, 4 = 8192\n"
 			"shadows=%d\n"
 			"shadow_strength=%.3f\n"
 			"contact_shadows=%d\n"
@@ -941,7 +941,7 @@ void ConfigLoad()
 			else if (_stricmp(key, "light_shafts") == 0) g_customSnap.lightShafts = clampF((float)atof(val), 0.0f, 1.5f);
 			else if (_stricmp(key, "fog") == 0) g_customSnap.fogIntensity = clampF((float)atof(val), 0.0f, 1.5f);
 			else if (_stricmp(key, "atmosphere") == 0) g_customSnap.atmosphere = clampF((float)atof(val), 0.0f, 1.5f);
-			else if (_stricmp(key, "shadows") == 0) { int n = atoi(val); g_customSnap.shadowsQuality = (n < 0) ? 0 : (n > 2 ? 2 : n); }
+			else if (_stricmp(key, "shadows") == 0) { int n = atoi(val); g_customSnap.shadowsQuality = (n < 0) ? 0 : (n > 4 ? 4 : n); }
 			else if (_stricmp(key, "shadow_strength") == 0) g_customSnap.shadowStrength = clampF((float)atof(val), 0.0f, 1.0f);
 			else if (_stricmp(key, "contact_shadows") == 0) g_customSnap.contactShadows = parseBool(val);
 			else if (_stricmp(key, "water") == 0) g_customSnap.waterEnabled = parseBool(val);
@@ -1075,7 +1075,7 @@ void ConfigLoad()
 			g_cfg.atmosphere = clampF((float)atof(val), 0.0f, 1.5f);
 		} else if (_stricmp(key, "shadows") == 0) {
 			int n = atoi(val);
-			g_cfg.shadowsQuality = (n < 0) ? 0 : (n > 2 ? 2 : n);
+			g_cfg.shadowsQuality = (n < 0) ? 0 : (n > 4 ? 4 : n);
 		} else if (_stricmp(key, "shadow_strength") == 0) {
 			g_cfg.shadowStrength = clampF((float)atof(val), 0.0f, 1.0f);
 		} else if (_stricmp(key, "contact_shadows") == 0) {

@@ -258,14 +258,10 @@ static void UpdateCursorLock()
 		return;
 	}
 
-	const bool cursorLost = !IsSystemCursorVisible();
-	if (want != g_cursorMode || cursorLost || (now - g_cursorTick) > 500) {
+	if (want != g_cursorMode) {
 		if (SampSetCursorMode(want)) {
 			if (g_spLocked) SetSingleplayerCursor(false);
 			InterlockedExchange(&g_sampCursorActive, 1);
-			if (cursorLost) {
-				EnsureSystemCursorVisible();
-			}
 			ClipCursor(nullptr);
 		} else {
 			InterlockedExchange(&g_sampCursorActive, 0);
@@ -681,13 +677,13 @@ static void DrawGraphicsTab()
 		true);
 
 	{
-		static const int vals[] = { 0, 1, 2 };
-		const char *lbls[] = { Tr("Выкл", "Off"), "1024", "2048" };
+		static const int vals[] = { 0, 1, 2, 3, 4 };
+		const char *lbls[] = { Tr("Выкл", "Off"), "1024", "2048", "4096", "8192" };
 		if (RowCycleInt("shadows",
 			Tr("Тени от солнца и луны", "Sun & Moon Shadows"),
-			g_cfg.shadowsQuality, vals, lbls, 3,
-			Tr("3-каскадные мягкие тени от зданий, деревьев и транспорта. 2048 чётче, 1024 быстрее для слабых GPU.",
-			   "3-cascade soft sun/moon shadows. 2048 is sharper, 1024 is faster."),
+			g_cfg.shadowsQuality, vals, lbls, 5,
+			Tr("3-каскадные мягкие тени от зданий, деревьев и транспорта. 4096/8192 максимально чёткие для мощных GPU, 2048 баланс, 1024 быстрее.",
+			   "3-cascade soft sun/moon shadows. 4096/8192 ultra-sharp for high-end GPUs, 2048 balanced, 1024 fastest."),
 			true) && g_cfg.shadowsQuality > 0 && g_cfg.shadowStrength <= 0.01f) {
 			g_cfg.shadowStrength = 0.825f;
 			SaveCustomGraphicsSnapshot();
@@ -1606,8 +1602,9 @@ void MenuRenderD3D11(ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv,
 	}
 
 	ImGuiIO &io = ImGui::GetIO();
-	const bool sampCur = (InterlockedCompareExchange(&g_sampCursorActive, 0, 0) != 0);
-	io.MouseDrawCursor = !sampCur || !IsSystemCursorVisible();
+	// Always render ImGui's D3D11 software cursor while F11 menu is open and hide the OS cursor in
+	// WM_SETCURSOR — prevents GTA/SA-MP/CEF/SAMPFUNCS from fighting over ShowCursor and flickering!
+	io.MouseDrawCursor = true;
 
 	ImGui_ImplDX11_NewFrame();
 	ImGui_ImplWin32_NewFrame();
@@ -1628,7 +1625,7 @@ bool MenuIsOpen()
 
 bool MenuUsesSoftwareCursor()
 {
-	return MenuIsOpen() && (InterlockedCompareExchange(&g_sampCursorActive, 0, 0) == 0);
+	return MenuIsOpen();
 }
 
 void MenuPollMainThread(HWND hwnd)

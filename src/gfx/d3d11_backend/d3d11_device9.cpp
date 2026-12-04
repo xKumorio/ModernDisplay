@@ -951,11 +951,16 @@ bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 
 	// Create 3D Hardware MSAA targets (2x / 4x / 8x, resolved cleanly at Snapshot3D before 2D HUD!)
 	if (reqMsaa > 1u) {
+		const bool needMsaaMat = g_cfg.trilogyEnabled;
 		UINT qCol = 0, qDep = 0, qMat = 0;
 		DXGI_FORMAT msaaMatFmt = matMaskFmt;
-		if (FAILED(dev->CheckMultisampleQualityLevels(msaaMatFmt, reqMsaa, &qMat)) || qMat == 0) {
-			msaaMatFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-			dev->CheckMultisampleQualityLevels(msaaMatFmt, reqMsaa, &qMat);
+		if (needMsaaMat) {
+			if (FAILED(dev->CheckMultisampleQualityLevels(msaaMatFmt, reqMsaa, &qMat)) || qMat == 0) {
+				msaaMatFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+				dev->CheckMultisampleQualityLevels(msaaMatFmt, reqMsaa, &qMat);
+			}
+		} else {
+			qMat = 1u;
 		}
 		if (SUCCEEDED(dev->CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM, reqMsaa, &qCol)) && qCol > 0 &&
 		    SUCCEEDED(dev->CheckMultisampleQualityLevels(DXGI_FORMAT_R24G8_TYPELESS, reqMsaa, &qDep)) && qDep > 0 &&
@@ -987,12 +992,17 @@ bool D3D11Device9::CreateGameTargets(UINT w, UINT h)
 				    FAILED(dev->CreateShaderResourceView(m_msaaColorTex[i], &mcsrv, &m_msaaColorSrv[i])) ||
 				    FAILED(dev->CreateTexture2D(&md, nullptr, &m_msaaDepthTex[i])) ||
 				    FAILED(dev->CreateDepthStencilView(m_msaaDepthTex[i], &mdsv, &m_msaaDepthDsv[i])) ||
-				    FAILED(dev->CreateShaderResourceView(m_msaaDepthTex[i], &mdsrv, &m_msaaDepthSrv[i])) ||
-				    FAILED(dev->CreateTexture2D(&mm, nullptr, &m_msaaMatMaskTex[i])) ||
-				    FAILED(dev->CreateRenderTargetView(m_msaaMatMaskTex[i], nullptr, &m_msaaMatMaskRtv[i])) ||
-				    FAILED(dev->CreateShaderResourceView(m_msaaMatMaskTex[i], &mmsrv, &m_msaaMatMaskSrv[i]))) {
+				    FAILED(dev->CreateShaderResourceView(m_msaaDepthTex[i], &mdsrv, &m_msaaDepthSrv[i]))) {
 					msaaOk = false;
 					break;
+				}
+				if (needMsaaMat) {
+					if (FAILED(dev->CreateTexture2D(&mm, nullptr, &m_msaaMatMaskTex[i])) ||
+					    FAILED(dev->CreateRenderTargetView(m_msaaMatMaskTex[i], nullptr, &m_msaaMatMaskRtv[i])) ||
+					    FAILED(dev->CreateShaderResourceView(m_msaaMatMaskTex[i], &mmsrv, &m_msaaMatMaskSrv[i]))) {
+						msaaOk = false;
+						break;
+					}
 				}
 			}
 			if (msaaOk) {
@@ -2673,7 +2683,7 @@ HRESULT D3D11Device9::EndSceneInternal()
 
 HRESULT STDMETHODCALLTYPE D3D11Device9::EndScene()
 {
-	if (g_detourEndScene && !m_inEndScene) {
+	if (g_detourEndScene && !m_inEndScene && !IsObsGameCaptureAttached()) {
 		m_inEndScene = true;
 		HRESULT hr = g_detourEndScene(this);
 		m_inEndScene = false;
@@ -5462,14 +5472,15 @@ HRESULT D3D11Device9::FinishPresent()
 	LONG cfgSeq = InterlockedCompareExchange(&g_cfgSeq, 0, 0);
 	const UINT reqMsaaNow = ResolveDesiredMsaaSamples(m_pp);
 	const int wantMsaaCfg = (reqMsaaNow >= 2u) ? (int)reqMsaaNow : 0;
-	if (cfgSeq != m_cfgSeq || wantMsaaCfg != m_appliedMsaaCfg || (outputSizeChanged && m_borderless && g_cfg.nativeResolution)) {
+	const bool needMsaaMatRebuild = (wantMsaaCfg >= 2) && (g_cfg.trilogyEnabled != (m_msaaMatMaskTex[0] != nullptr));
+	if (cfgSeq != m_cfgSeq || wantMsaaCfg != m_appliedMsaaCfg || needMsaaMatRebuild || (outputSizeChanged && m_borderless && g_cfg.nativeResolution)) {
 		if (cfgSeq != m_cfgSeq)
 			TrilogyPipeline::SyncTimeCycleOverride(g_cfg.trilogyEnabled && g_cfg.classicLighting);
 		m_cfgSeq = cfgSeq;
 		UINT wantW = m_logicalBaseW ? m_logicalBaseW : m_pp.BackBufferWidth;
 		UINT wantH = m_logicalBaseH ? m_logicalBaseH : m_pp.BackBufferHeight;
 		UseNativeOutputSize(m_borderless, m_presenter.SwapWidth(), m_presenter.SwapHeight(), wantW, wantH);
-		if (((wantW != m_pp.BackBufferWidth || wantH != m_pp.BackBufferHeight) || wantMsaaCfg != m_appliedMsaaCfg) &&
+		if (((wantW != m_pp.BackBufferWidth || wantH != m_pp.BackBufferHeight) || wantMsaaCfg != m_appliedMsaaCfg || needMsaaMatRebuild) &&
 		    wantW >= 320 && wantH >= 240) {
 			pendingScaleResize = true;
 			pendingScaleW = wantW;
@@ -5517,12 +5528,15 @@ HRESULT D3D11Device9::FinishPresent()
 		// ~BoundTexPin() calls RetainBoundTextures(m_cmdBuf[m_writeSlot]) before releasing the pin refs.
 		BoundTexPin boundPin(this);
 		// Single-device D3D11 context is strictly GPU FIFO-ordered -> needGpuSlotFence=false avoids redundant CPU GPU-wait.
-		m_presenter.SubmitFrame(slot, m_curFrameId, g_cfg.asyncPresent,
+		// When OBS graphics-hook32.dll is attached, present synchronously on the main window thread so OBS's
+		// DXGI Present/ResizeBuffers hooks never race or deadlock across threads during window/mode switches.
+		const bool useAsyncPresent = g_cfg.asyncPresent && !IsObsGameCaptureAttached();
+		m_presenter.SubmitFrame(slot, m_curFrameId, useAsyncPresent,
 		                        m_isMinimized || (m_deactivating && !m_startupBorderlessInvert), m_curInputQpc,
 		                        m_hasDepthThisFrame, &m_curCamParams, m_frontEndFrame,
 		                        ExecuteFrameCallback, this, false, m_curTargetFps, m_curTargetPresentQpc);
 		const float subMs = prof ? ProfTicksToMs(ProfQpcNow() - tSubStart) : 0.0f;
-		if (prof && !g_cfg.asyncPresent)
+		if (prof && !useAsyncPresent)
 			ProfSlot(slot).submitMs = subMs;
 
 		// Apply deferred force_windowed / live renderScale / native windowed resize AFTER presenting current frame (0 black-frame flash!)

@@ -1708,12 +1708,13 @@ void D3D11Executor::ResolveSrvHazard(UINT s, ID3D11ShaderResourceView *&outSrv, 
 }
 
 ID3D11PixelShader *D3D11Executor::SelectFfpPixelShader(uint32_t boundMask, uint32_t activeStages,
-                                                       uint32_t projMask, uint32_t &outSmpMask) const
+                                                       uint32_t projMask, bool isRhw, uint32_t &outSmpMask) const
 {
 	const bool specOn = (m_rs[D3DRS_SPECULARENABLE] != 0);
 	const bool suppressVanillaFog =
-		g_cfg.trilogyEnabled && !m_sawSnapshot && !m_execFrontEnd &&
-		m_execCsmCam && !m_execCsmCam->inInterior && (g_cfg.fogIntensity > 0.01f);
+		isRhw ||
+		(g_cfg.trilogyEnabled && !m_sawSnapshot && !m_execFrontEnd &&
+		 m_execCsmCam && !m_execCsmCam->inInterior && (g_cfg.fogIntensity > 0.01f));
 	const bool fogOn  = (m_rs[D3DRS_FOGENABLE] != 0) && !suppressVanillaFog;
 	const uint32_t alphaFunc = m_rs[D3DRS_ALPHATESTENABLE] ? (m_rs[D3DRS_ALPHAFUNC] & 0xFu) : 0u;
 	const bool alphaTestOn = (alphaFunc != 0u && alphaFunc != D3DCMP_ALWAYS);
@@ -1810,7 +1811,7 @@ void D3D11Executor::BuildFfpVsDrawCB(FfpVsDrawCBData &cb, bool isRhw)
 	if (m_rs[D3DRS_NORMALIZENORMALS]) f0 |= (1u << 10);
 	if (m_rs[D3DRS_LOCALVIEWER])      f0 |= (1u << 11);
 	DWORD fogMode = m_rs[D3DRS_FOGTABLEMODE] ? m_rs[D3DRS_FOGTABLEMODE] : m_rs[D3DRS_FOGVERTEXMODE];
-	if (m_rs[D3DRS_FOGENABLE])        f0 |= (1u << 12);
+	if (!isRhw && m_rs[D3DRS_FOGENABLE]) f0 |= (1u << 12);
 	if (m_rs[D3DRS_RANGEFOGENABLE])   f0 |= (1u << 13);
 	if (!isRhw && !m_sawSnapshot && !m_worldIsIdentity && ((m_matTag & 4u) != 0u) &&
 	    !m_execFrontEnd && g_cfg.trilogyEnabled && g_cfg.weatherFx) {
@@ -1893,21 +1894,28 @@ void D3D11Executor::EnsureFfpTexCbSlice()
 	m_curFfpTexSlice = AllocCbSliceDedup(&cb, sizeof(cb));
 }
 
-void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveStages, uint32_t &outProjMask)
+void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, bool isRhw, uint32_t &outActiveStages, uint32_t &outProjMask)
 {
-	if (!m_dirtyFfpPs && m_curFfpPsSlice.Valid() && m_curFfpPsBoundMask == boundMask) {
+	if (!m_dirtyFfpPs && m_curFfpPsSlice.Valid() && m_curFfpPsBoundMask == boundMask && m_curFfpPsIsRhw == isRhw) {
 		outActiveStages = m_curFfpPsActiveStages;
 		outProjMask = m_curFfpPsProjMask;
 		return;
 	}
 	m_dirtyFfpPs = false;
 	m_curFfpPsBoundMask = boundMask;
+	m_curFfpPsIsRhw = isRhw;
 
 	FfpPsCBData cb = {};
 	UnpackD3DColor(m_rs[D3DRS_TEXTUREFACTOR], cb.texFactor);
-	// Additive sprites (coronas, Hydra/police lights, rocket flares) must fog toward black (0,0,0),
-	// never toward fogColor — otherwise black billboard corners become glowing cyan/blue squares!
-	const bool additiveFogBlack = (m_rs[D3DRS_ALPHABLENDENABLE] != 0) && (m_rs[D3DRS_DESTBLEND] == D3DBLEND_ONE);
+	// Additive, screen, and premultiplied-alpha sprites (coronas, Hydra/police lights, rocket flares,
+	// FX particles) must fog toward black (0,0,0), never toward fogColor — otherwise black billboard
+	// corners become glowing cyan/mint squares!
+	const DWORD fogSrcB = m_rs[D3DRS_SRCBLEND];
+	const DWORD fogDstB = m_rs[D3DRS_DESTBLEND];
+	const bool additiveFogBlack = (m_rs[D3DRS_ALPHABLENDENABLE] != 0) &&
+		(fogDstB == D3DBLEND_ONE ||
+		 fogDstB == D3DBLEND_INVSRCCOLOR ||
+		 (fogSrcB == D3DBLEND_ONE && fogDstB == D3DBLEND_INVSRCALPHA));
 	if (additiveFogBlack) {
 		cb.fogColor[0] = cb.fogColor[1] = cb.fogColor[2] = cb.fogColor[3] = 0.0f;
 	} else {
@@ -2014,8 +2022,9 @@ void D3D11Executor::EnsureFfpPsCbSlice(uint32_t boundMask, uint32_t &outActiveSt
 	}
 	if (m_rs[D3DRS_SPECULARENABLE]) f |= (1u << 8);
 	const bool suppressVanillaFog =
-		g_cfg.trilogyEnabled && !m_sawSnapshot && !m_execFrontEnd &&
-		m_execCsmCam && !m_execCsmCam->inInterior && (g_cfg.fogIntensity > 0.01f);
+		isRhw ||
+		(g_cfg.trilogyEnabled && !m_sawSnapshot && !m_execFrontEnd &&
+		 m_execCsmCam && !m_execCsmCam->inInterior && (g_cfg.fogIntensity > 0.01f));
 	if (m_rs[D3DRS_FOGENABLE] && !suppressVanillaFog) {
 		f |= (1u << 9);
 		const DWORD tblFog = m_rs[D3DRS_FOGTABLEMODE] & 3u;
@@ -2135,7 +2144,12 @@ void D3D11Executor::EnsureCustomPsCbSlices()
 	if (m_dirtyPsMeta || !m_curPsMetaSlice.Valid()) {
 		m_dirtyPsMeta = false;
 		PsMetaCBData cb = {};
-		const bool additiveFogBlack = (m_rs[D3DRS_ALPHABLENDENABLE] != 0) && (m_rs[D3DRS_DESTBLEND] == D3DBLEND_ONE);
+		const DWORD fogSrcB = m_rs[D3DRS_SRCBLEND];
+		const DWORD fogDstB = m_rs[D3DRS_DESTBLEND];
+		const bool additiveFogBlack = (m_rs[D3DRS_ALPHABLENDENABLE] != 0) &&
+			(fogDstB == D3DBLEND_ONE ||
+			 fogDstB == D3DBLEND_INVSRCCOLOR ||
+			 (fogSrcB == D3DBLEND_ONE && fogDstB == D3DBLEND_INVSRCALPHA));
 		if (additiveFogBlack) {
 			cb.psFogColor[0] = cb.psFogColor[1] = cb.psFogColor[2] = cb.psFogColor[3] = 0.0f;
 		} else {
@@ -2205,8 +2219,8 @@ void D3D11Executor::CaptureDrawState(DrawStatePacket &pkt, bool isUpDraw)
 			if (m_texSrv[s] != nullptr) boundMask |= (1u << s);
 		}
 		uint32_t activeStages = 0, projMask = 0;
-		EnsureFfpPsCbSlice(boundMask, activeStages, projMask);
-		pkt.ps = SelectFfpPixelShader(boundMask, activeStages, projMask, smpMask);
+		EnsureFfpPsCbSlice(boundMask, isRhw, activeStages, projMask);
+		pkt.ps = SelectFfpPixelShader(boundMask, activeStages, projMask, isRhw, smpMask);
 		pkt.psCb0 = m_curFfpPsSlice;
 	}
 
@@ -2299,9 +2313,9 @@ bool D3D11Executor::TryAppendOpaque3D(const PayDrawIndexed &p, ID3D11DeviceConte
 	for (UINT s = 0; s < 4; ++s)
 		if (m_texSrv[s] != nullptr) boundMask |= (1u << s);
 	uint32_t activeStages = 0, projMask = 0;
-	EnsureFfpPsCbSlice(boundMask, activeStages, projMask);
+	EnsureFfpPsCbSlice(boundMask, false, activeStages, projMask);
 	item.psCb = m_curFfpPsSlice;
-	item.ps = SelectFfpPixelShader(boundMask, activeStages, projMask, item.smpMask);
+	item.ps = SelectFfpPixelShader(boundMask, activeStages, projMask, false, item.smpMask);
 	for (UINT s = 0; s < 4; ++s) {
 		if (!(item.smpMask & (1u << s))) continue;
 		item.smp[s] = ResolveSampler(s);
@@ -3792,7 +3806,7 @@ void D3D11Executor::ReleaseCsmTargets()
 
 bool D3D11Executor::EnsureCsmTargets(UINT res)
 {
-	if (!m_dev || res < 256u || res > 4096u) return false;
+	if (!m_dev || res < 256u || res > 8192u) return false;
 	if (m_csmTex && m_csmSrv && m_csmDsv[0] && m_csmDsv[1] && m_csmDsv[2] && m_csmRes == res)
 		return true;
 	ReleaseCsmTargets();
@@ -3808,6 +3822,7 @@ bool D3D11Executor::EnsureCsmTargets(UINT res)
 	td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
 	if (FAILED(m_dev->CreateTexture2D(&td, nullptr, &m_csmTex)) || !m_csmTex) {
 		ReleaseCsmTargets();
+		if (res > 2048u) return EnsureCsmTargets(res > 4096u ? 4096u : 2048u);
 		return false;
 	}
 	for (UINT c = 0; c < 3; ++c) {
@@ -4906,7 +4921,12 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 	const bool wantCsm = (csmCam != nullptr && !csmCam->frontEnd && csmCam->quality > 0 && csmCam->hasViewProj &&
 	                      !csmCam->inInterior && csmCam->sunDirWorld[2] > 0.03f && csmCam->rain < 0.88f &&
 	                      profSlot >= 0 && profSlot < 2 && m_csmInstVS && m_csmCutoutPS && m_csmWorldSrv);
-	const UINT csmRes = (csmCam && csmCam->quality >= 2) ? 2048u : 1024u;
+	UINT csmRes = 1024u;
+	if (csmCam) {
+		if (csmCam->quality >= 4)      csmRes = 8192u;
+		else if (csmCam->quality == 3) csmRes = 4096u;
+		else if (csmCam->quality == 2) csmRes = 2048u;
+	}
 	if (!wantCsm && profSlot >= 0 && !m_execFrontEnd && (!g_cfg.trilogyEnabled || g_cfg.shadowsQuality == 0) && m_csmTex)
 		ReleaseCsmTargets();
 	m_csmRecording = wantCsm && EnsureCsmTargets(csmRes);
@@ -5123,12 +5143,10 @@ ExecuteResult D3D11Executor::Execute(ID3D11DeviceContext *ctx, const FrameCmdBuf
 				m_rs[p.state] = p.val;
 				switch (p.state) {
 				case D3DRS_ALPHABLENDENABLE:
-					m_dirtyBlend = true;
-					if (m_msaaActive || m_rs[D3DRS_FOGENABLE] != 0) { m_dirtyFfpPs = true; m_dirtyPsMeta = true; }
-					break;
 				case D3DRS_SRCBLEND: case D3DRS_DESTBLEND:
 					m_dirtyBlend = true;
-					if (m_msaaActive || (m_matTag & 3u) == 1u || m_rs[D3DRS_FOGENABLE] != 0) { m_dirtyFfpPs = true; m_dirtyPsMeta = true; }
+					m_dirtyFfpPs = true;
+					m_dirtyPsMeta = true;
 					break;
 				case D3DRS_BLENDOP: case D3DRS_SEPARATEALPHABLENDENABLE:
 				case D3DRS_SRCBLENDALPHA: case D3DRS_DESTBLENDALPHA: case D3DRS_BLENDOPALPHA:

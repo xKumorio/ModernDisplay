@@ -1411,7 +1411,8 @@ public:
 		int64_t inQpc = m_curInputQpc;
 		m_curCamParams = {};
 		m_hasPresented = true;
-		m_presenter.SubmitFrame(slot, fid, g_cfg.asyncPresent, m_isMinimized, inQpc,
+		const bool useAsyncPresent = g_cfg.asyncPresent && !IsObsGameCaptureAttached();
+		m_presenter.SubmitFrame(slot, fid, useAsyncPresent, m_isMinimized, inQpc,
 		                        false, &m_curCamParams, m_frontEndFrame,
 		                        nullptr, nullptr, true, m_curTargetFps, m_curTargetPresentQpc);
 		m_writeSlot ^= 1;
@@ -2060,7 +2061,7 @@ public:
 	}
 	HRESULT STDMETHODCALLTYPE EndScene() override
 	{
-		if (g_d3d9EndSceneEntry && g_origD3D9EndScene && !m_inEndScene) {
+		if (g_d3d9EndSceneEntry && g_origD3D9EndScene && !m_inEndScene && !IsObsGameCaptureAttached()) {
 			m_inEndScene = true;
 			HRESULT hr = g_d3d9EndSceneEntry(this);
 			m_inEndScene = false;
@@ -3746,7 +3747,7 @@ bool IsObsGameCaptureAttached()
 	if (!GetModuleHandleW(L"graphics-hook32.dll")) return false;
 	static volatile LONG logged = 0;
 	if (InterlockedExchange(&logged, 1) == 0)
-		Log("Capture: OBS detected; Present and Reset use the DXGI output path");
+		Log("Capture: OBS detected; bypassing D3D9 detours and using synchronous DXGI Present");
 	return true;
 }
 
