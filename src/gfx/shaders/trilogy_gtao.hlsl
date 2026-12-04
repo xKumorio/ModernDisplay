@@ -188,8 +188,8 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 	const float fadeStart = g_depthParams.z;
 	const float fadeEnd   = g_depthParams.w;
 
-	// Immediate early-out for skybox / beyond fade distance
-	if (viewZ >= farZ * 0.985 || viewZ >= fadeEnd) {
+	// Immediate early-out for skybox / world-horizon / beyond fade distance
+	if (viewZ >= farZ * 0.85 || viewZ >= fadeEnd) {
 		u_aoOut[tid.xy] = 1.0;
 		return;
 	}
@@ -267,6 +267,7 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 				if (all(sUV >= 0.0) && all(sUV <= 1.0)) {
 					float2 sUvSnap = (floor(sUV * mipDims) + 0.5) * invMipDims;
 					float sZ = t_linDepth.SampleLevel(s_pointClamp, sUvSnap, (float)mipI);
+					if (sZ < farZ * 0.92) {
 					float3 sPos = ReconstructViewPos(sUvSnap, sZ);
 					float3 delta = sPos - viewPos;
 					float dist = length(delta);
@@ -278,6 +279,7 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 						float blended = lerp(hCos, lowCos1, atten);
 						maxCosPos = max(maxCosPos, blended);
 					}
+					}
 				}
 			}
 			// -omega direction
@@ -286,6 +288,7 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 				if (all(sUV >= 0.0) && all(sUV <= 1.0)) {
 					float2 sUvSnap = (floor(sUV * mipDims) + 0.5) * invMipDims;
 					float sZ = t_linDepth.SampleLevel(s_pointClamp, sUvSnap, (float)mipI);
+					if (sZ < farZ * 0.92) {
 					float3 sPos = ReconstructViewPos(sUvSnap, sZ);
 					float3 delta = sPos - viewPos;
 					float dist = length(delta);
@@ -296,6 +299,7 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID)
 						float atten = saturate(w * w * (0.75 + 0.25 * aoThickness) + thickFade);
 						float blended = lerp(hCos, lowCos0, atten);
 						maxCosNeg = max(maxCosNeg, blended);
+					}
 					}
 				}
 			}
@@ -337,7 +341,7 @@ void cs_denoise(uint3 tid : SV_DispatchThreadID)
 	if (tid.x >= fullW || tid.y >= fullH) return;
 
 	const float centerZ = t_fullDepth.Load(int3(tid.xy, 0));
-	if (centerZ >= g_depthParams.y * 0.985) {
+	if (centerZ >= g_depthParams.y * 0.85 || centerZ >= g_depthParams.w) {
 		u_aoDenoise[tid.xy] = 1.0;
 		return;
 	}
@@ -397,7 +401,7 @@ void cs_temporal(uint3 tid : SV_DispatchThreadID)
 	}
 
 	const float curZ = t_curLinDepth.Load(int3(tid.xy, 0));
-	if (curZ >= g_depthParams.y * 0.985) {
+	if (curZ >= g_depthParams.y * 0.85 || curZ >= g_depthParams.w) {
 		u_tempOut[tid.xy] = 1.0;
 		return;
 	}

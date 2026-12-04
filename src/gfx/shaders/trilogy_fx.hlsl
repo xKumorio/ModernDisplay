@@ -947,6 +947,16 @@ void cs_trilogy_fx(uint3 dtid : SV_DispatchThreadID)
 		float3 uwDeepCol = float3(0.012f, 0.075f, 0.115f) * lerp(0.28f, 1.0f, dayUW);
 		float uwFog = 1.0f - exp(-distW * 0.026f);
 		lit = lerp(uwTinted, uwDeepCol, uwFog * underW * 0.94f);
+		// Coverage-preserving 4x MSAA underwater silhouette composite: blend skyCov with exact uwSky
+		// (matches lines 638-648) so underwater player & fish edges have zero bright halo!
+		if (skyCov > 0.005f) {
+			float3 uwBright = float3(0.055f, 0.245f, 0.305f) * lerp(0.25f, 1.0f, dayUW);
+			float snell = smoothstep(0.18f, 0.72f, rayDir.z);
+			float2 surfUv = camPosW.xy + rayDir.xy * (abs(waterParams.x - camPosW.z) / max(rayDir.z, 0.15f));
+			float ripple = ValueNoise2D(surfUv * 0.35f + float2(depthTime.z * 0.25f, -depthTime.z * 0.18f));
+			float3 uwSky = lerp(uwDeepCol, uwBright * (0.82f + 0.28f * ripple), snell);
+			lit = lerp(lit, uwSky, skyCov * underW);
+		}
 		ssrMask = 0.0f;
 	}
 

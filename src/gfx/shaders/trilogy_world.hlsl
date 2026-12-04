@@ -549,6 +549,11 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	float aoVal = (featureFlags.x > 0.5f && matTag != 3u)
 		? saturate(1.0f - (1.0f - pow(saturate(aoRaw), max(lightMeta.y, 0.1f))) * aoEff)
 		: 1.0f;
+	// Fade AO smoothly to 1.0 well before the world far-clip horizon and on partial-sky MSAA edges
+	// so AO never leaves a dark band along the horizon or shows through distance fog.
+	float aoFarFade = smoothstep(depthTime.y * 0.45f, depthTime.y * 0.78f, viewZ);
+	aoVal = lerp(aoVal, 1.0f, aoFarFade);
+	aoVal = lerp(1.0f, aoVal, 1.0f - skyCov);
 	if (matTag == 1u) aoVal = lerp(1.0f, aoVal, 0.42f);
 	else if (matTag == 2u) aoVal = lerp(1.0f, aoVal, 0.45f);
 	else if (matTag == 4u) aoVal = lerp(1.0f, aoVal, 0.18f); // Translucent glass shouldn't darken driver ped inside!
@@ -790,9 +795,12 @@ void cs_trilogy_base(uint3 dtid : SV_DispatchThreadID)
 	}
 
 	// Coverage-preserving 4x MSAA Skyline Composite: blends shaded foreground cleanly with Trilogy Sky!
-	if (skyCov > 0.005f && camPosW.w < 0.5f) {
+	// Gate by (1 - underW) so underwater MSAA silhouettes (player & fish) never get bright daytime sky
+	// composited into their edge pixels (underwater sky is composited in trilogy_fx.hlsl).
+	float drySkyCov = skyCov * (1.0f - saturate(camFwdW.w));
+	if (drySkyCov > 0.005f && camPosW.w < 0.5f) {
 		float3 skyCol = EvalTrilogySky(skyRay, colorLin);
-		lit = lerp(lit, skyCol, skyCov);
+		lit = lerp(lit, skyCol, drySkyCov);
 	}
 
 	// Pass csmVis in alpha channel to Pass 2B (trilogy_fx.hlsl)

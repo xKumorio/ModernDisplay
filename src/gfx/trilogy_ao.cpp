@@ -297,8 +297,10 @@ ID3D11ShaderResourceView *TrilogyAO::ComputeDepthAndAO(ID3D11DeviceContext *ctx,
 	float projB = (cam.projB < -0.01f && cam.projB > -200.0f) ? cam.projB : (-nearZ * farZ / (farZ - nearZ));
 
 	const float effRadius = cam.inInterior ? (g_cfg.aoRadius * 1.12f) : g_cfg.aoRadius;
-	const float fadeEnd   = g_cfg.aoFadeDist;
-	const float fadeStart = fadeEnd * 0.65f;
+	// Clamp AO fade distance well inside farZ so GTAO never darkens the world boundary / fog horizon
+	const float maxSafeFade = farZ * 0.70f;
+	const float fadeEnd   = (g_cfg.aoFadeDist < maxSafeFade) ? g_cfg.aoFadeDist : maxSafeFade;
+	const float fadeStart = fadeEnd * 0.55f;
 
 	int numSlices = 2, stepsPerSide = 4;
 	if (quality == 1)      { numSlices = 2; stepsPerSide = 3; }

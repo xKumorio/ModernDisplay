@@ -1326,6 +1326,18 @@ void TrilogyPipeline::SyncTimeCycleOverride(bool active)
 	__try {
 		if (!g_tcOverride.captured) {
 			if (!active) return; // Never snapshot or touch before Trilogy is actually enabled!
+			// Guard against premature capture during intro/loading screen BEFORE GTA:SA's
+			// CTimeCycle::Initialise() (0x5BBAC0) loads timecyc.dat into .bss. Capturing zeros
+			// here would restore all-zero ambient/directional tables when switching to Standard,
+			// turning all peds and vehicles pitch black!
+			int nonZeroObj = 0, nonZeroDir = 0, nonZeroAmb = 0;
+			for (size_t i = 0; i < kTcTableSize; ++i) {
+				if ((pObjR[i] | pObjG[i] | pObjB[i]) != 0) ++nonZeroObj;
+				if ((pAmbR[i] | pAmbG[i] | pAmbB[i]) != 0) ++nonZeroAmb;
+				if (pDirM[i] != 0) ++nonZeroDir;
+			}
+			if (nonZeroObj < 16 || nonZeroAmb < 16 || nonZeroDir < 16)
+				return; // CTimeCycle::Initialise() has not populated timecyc.dat yet!
 			memcpy(g_tcOverride.origAmbR,  pAmbR,  kTcTableSize);
 			memcpy(g_tcOverride.origAmbG,  pAmbG,  kTcTableSize);
 			memcpy(g_tcOverride.origAmbB,  pAmbB,  kTcTableSize);

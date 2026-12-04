@@ -4,7 +4,7 @@
 #include <windows.h>
 
 #define MD_NAME        "ModernDisplay"
-#define MD_VERSION     "3.0.2"
+#define MD_VERSION     "3.0.3"
 #define MD_AUTHOR      "Softik Inquisitor"
 #define MD_AUTHOR_URL  "https://t.me/softik_inquisitor"
 #define MD_TG_URL      "https://t.me/softik_inquisitor"
